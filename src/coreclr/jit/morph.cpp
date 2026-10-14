@@ -194,9 +194,8 @@ GenTree* Compiler::fgMorphIntoHelperCall(GenTree* tree, int helper, bool morphAr
 #if DEBUG
     // Helper calls are never candidates.
     call->gtInlineObservation = InlineObservation::CALLSITE_IS_CALL_TO_HELPER;
-
-    call->callSig = nullptr;
 #endif // DEBUG
+    INDEBUG_OR_WASM(call->callSig = nullptr;)
 
 #ifdef FEATURE_READYTORUN
     call->gtEntryPoint.addr       = nullptr;
@@ -294,7 +293,7 @@ GenTree* Compiler::fgMorphExpandCast(GenTreeCast* tree)
             // consistent with the saturating float/double -> int behavior introduced
             // in .NET 9 (https://learn.microsoft.com/dotnet/core/compatibility/jit/9.0/fp-to-integer).
             //
-            // On xarch / Arm64 / WASM: clamp in the float domain using
+            // On xarch / Arm64 / WASM / interpreter: clamp in the float domain using
             // MinNative(smallMax, MaxNative(smallMin, x)) before the R -> int cast.
             // These platforms' min/max propagate NaN through the clamp so that the
             // subsequent saturating R -> int maps it to 0.
@@ -309,7 +308,7 @@ GenTree* Compiler::fgMorphExpandCast(GenTreeCast* tree)
             // Overflow-checked casts must NOT be clamped here: the outer
             // CAST_OVF(smallType <- int) is responsible for throwing OverflowException
             // when the value is out of range.
-#if defined(FEATURE_HW_INTRINSICS) || defined(TARGET_WASMARCH)
+#if defined(FEATURE_HW_INTRINSICS) || defined(TARGET_WASMARCH) || defined(TARGET_INTERP)
             if (!tree->gtOverflow())
             {
                 double smallMin;
