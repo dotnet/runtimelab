@@ -5044,6 +5044,10 @@ void Compiler::compCompile(void** methodCodePtr, uint32_t* methodCodeSize, JitFl
     activePhaseChecks = PhaseChecks::CHECK_NONE;
     activePhaseDumps  = PhaseDumps::DUMP_NONE;
 
+    if (m_dfsTree == nullptr)
+    {
+        m_dfsTree = fgComputeDfs();
+    }
     genInterpCode(methodCodePtr, methodCodeSize);
 #else // !TARGET_INTERP
     // Assign registers to variables, etc.
