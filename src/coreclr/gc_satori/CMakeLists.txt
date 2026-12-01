@@ -93,6 +93,7 @@ if (CLR_CMAKE_TARGET_WIN32)
     SatoriPage.h
     SatoriRegion.h
     SatoriRegion.inl
+    SatoriTrackingState.h
     SatoriObject.h
     SatoriObject.inl
     SatoriPrefetchQueue.h
