@@ -109,6 +109,51 @@ return IpcTraceTest.RunAndValidateEventCounts(
 | `Microsoft-Windows-DotNETRuntime` | CLR runtime events (GC, exceptions, JIT, etc.) |
 | `Microsoft-Windows-DotNETRuntimeRundown` | Rundown events (method symbols, modules) |
 
+## Comparing standard GC and Satori telemetry
+
+`eventsvalidation/GCTelemetry.csproj` captures GC events, System.Runtime
+EventCounters and Meter measurements, and `GC.GetGCMemoryInfo()` snapshots.
+Its ordinary test entry point checks capture completeness, not collector parity.
+The workload retains small, large, huge and pinned arrays, creates fragmentation,
+forces collections, and marks allocation-pressure and precise-allocation-query phases.
+
+On Windows, build CoreCLR and libraries with Satori enabled, generate Core_Root,
+then build the managed test:
+
+```powershell
+.\build.cmd clr.runtime+clr.jit+clr.hosts+clr.iltools+clr.corelib+clr.nativecorelib+clr.tools+libs -lc Release -rc Checked -cmakeargs "-DCLR_CMAKE_ENABLE_SATORI_GC=ON"
+src\tests\build.cmd -GenerateLayoutOnly x64 Checked
+src\tests\build.cmd -Test tracing\eventpipe\eventsvalidation\GCTelemetry.csproj x64 Checked -Priority 1 -SkipNative
+
+.\src\tests\tracing\eventpipe\eventsvalidation\Compare-GCTelemetry.ps1 `
+    -CoreRoot artifacts\tests\coreclr\windows.x64.Checked\Tests\Core_Root `
+    -TestAssembly artifacts\tests\coreclr\windows.x64.Checked\tracing\eventpipe\eventsvalidation\GCTelemetry\GCTelemetry.dll `
+    -SatoriPath artifacts\bin\coreclr\windows.x64.Checked\satorigc.dll `
+    -OutputDirectory artifacts\gc-telemetry
+```
+
+The PowerShell 7 runner starts separate processes using the same runtime, clears
+inherited runtime settings, and verifies the loaded Satori module. Each process
+has a 180-second limit. Use a new output directory for each run. Captures contain
+addresses and local module paths; do not commit them.
+
+`standard.json` and `satori.json` preserve event fields and raw bytes, counter
+payloads, measurement units/tags and snapshots. `comparison.json` summarizes
+each event field separately and reports probes tied to audit IDs F1-F16 and C1.
+Known differences include blank generation data, zero LOH/POH/budget counters,
+constant start reasons/types, missing GC history events and stale heap statistics.
+These observations do not fail the runner; invalid captures, dropped events,
+missing required signals and inconsistent collection timelines do. Fixes should
+change the findings, not require adding exceptions to the capture checks.
+
+To recompare saved captures, replace the three runtime/test path arguments with
+`-StandardCapture <standard.json> -SatoriCapture <satori.json>`.
+Byte counts and timing are not expected to match across collectors. Event absence
+is meaningful only when the standard-GC control emits it. Results explicitly leave
+unproven memory origins, timing semantics and huge-region attribution inconclusive.
+Satori reports server mode even though the runner requests workstation mode for
+the standard-GC control; the reported settings are preserved rather than equated.
+
 ## Subdirectory layout
 
 | Directory | Contents |
