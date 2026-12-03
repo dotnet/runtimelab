@@ -10,6 +10,7 @@ using System.Diagnostics.Tracing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -250,6 +251,8 @@ public static class GCTelemetry
                 UtcTicks = DateTime.UtcNow.Ticks,
                 Counts = CollectionCounts(),
                 AllocatedBytes = GC.GetTotalAllocatedBytes(),
+                TotalMemoryBytes = GC.GetTotalMemory(forceFullCollection: false),
+                Gen0BudgetBytes = Gen0Budget(),
                 TotalPauseTicks = GC.GetTotalPauseDuration().Ticks,
                 Records = records
             });
@@ -289,6 +292,7 @@ public static class GCTelemetry
                 Mark("stable/collect");
                 GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
                 Snapshot("stable");
+                capture.HeapGrowth = MeasureHeapGrowth();
 
                 for (int i = 2048; i < 2144; i += 2)
                 {
@@ -298,6 +302,22 @@ public static class GCTelemetry
                 GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
                 Snapshot("fragmented");
                 Thread.Sleep(2200);
+
+                Mark("background/collect");
+                GC.Collect(2, GCCollectionMode.Forced, blocking: false);
+                Thread.Sleep(1000);
+                Snapshot("background");
+
+                // Arrays of about 48 KiB are below the 85,000-byte LOH threshold (F22).
+                Mark("alloctick/start");
+                var mediumArrays = new List<byte[]>();
+                for (int i = 0; i < 256; i++)
+                {
+                    mediumArrays.Add(new byte[48 * 1024]);
+                }
+                Mark("alloctick/end");
+                GC.KeepAlive(mediumArrays);
+                mediumArrays = null;
 
                 int[] before = CollectionCounts();
                 Mark("precise/start");
@@ -334,7 +354,76 @@ public static class GCTelemetry
             Snapshot("released");
             Thread.Sleep(2200);
             Snapshot("finished");
+
+            Mark("apis");
+            capture.NoGCRegion = Probe(() =>
+            {
+                bool started = GC.TryStartNoGCRegion(Megabyte);
+                if (started)
+                {
+                    GC.EndNoGCRegion();
+                }
+                return started;
+            });
+            capture.FullGCNotification = Probe(() =>
+            {
+                GC.RegisterForFullGCNotification(10, 10);
+                GC.CancelFullGCNotification();
+                return true;
+            });
         }
+    }
+
+    private static long Gen0Budget()
+    {
+        // The gen-0-gc-budget counter truncates to whole MB; read the bytes instead.
+        MethodInfo method = typeof(GC).GetMethod("GetGenerationBudget", BindingFlags.NonPublic | BindingFlags.Static)
+            ?? throw new MissingMethodException(nameof(GC), "GetGenerationBudget");
+        return (long)method.Invoke(null, [0]);
+    }
+
+    private static string Probe(Func<bool> action)
+    {
+        try
+        {
+            return action().ToString();
+        }
+        catch (Exception ex)
+        {
+            return ex.GetType().Name;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static object MeasureHeapGrowth()
+    {
+        // Retain a known amount right after a full GC and see how much the running estimate grows (F20, M1).
+        const int Count = 512;
+        const int Size = 4096;
+        int[] countsBefore = CollectionCounts();
+        long heapBefore = GC.GetTotalMemory(forceFullCollection: false);
+        long allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
+        var retained = new byte[Count][];
+        for (int i = 0; i < Count; i++)
+        {
+            retained[i] = new byte[Size];
+        }
+        long heapAfter = GC.GetTotalMemory(forceFullCollection: false);
+        long impreciseAfter = GC.GetTotalAllocatedBytes(precise: false);
+        long preciseAfter = GC.GetTotalAllocatedBytes(precise: true);
+        int[] countsAfter = CollectionCounts();
+        GC.KeepAlive(retained);
+        return new
+        {
+            RetainedBytes = (long)Count * Size,
+            HeapBefore = heapBefore,
+            HeapAfter = heapAfter,
+            AllocatedBefore = allocatedBefore,
+            ImpreciseAllocatedAfter = impreciseAfter,
+            PreciseAllocatedAfter = preciseAfter,
+            CountsBefore = countsBefore,
+            CountsAfter = countsAfter
+        };
     }
 
     private static int[] CollectionCounts() => [GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2)];
@@ -368,7 +457,7 @@ public static class GCTelemetry
 
     private sealed class Capture
     {
-        public int SchemaVersion { get; set; } = 1;
+        public int SchemaVersion { get; set; } = 2;
         public int ValidationExitCode { get; set; }
         public string RuntimeVersion { get; set; } = Environment.Version.ToString();
         public string RuntimeDirectory { get; set; } = RuntimeEnvironment.GetRuntimeDirectory();
@@ -378,6 +467,9 @@ public static class GCTelemetry
         public int EventsLost { get; set; }
         public int[] PreciseQueryCountsBefore { get; set; }
         public int[] PreciseQueryCountsAfter { get; set; }
+        public object HeapGrowth { get; set; }
+        public string NoGCRegion { get; set; }
+        public string FullGCNotification { get; set; }
         public List<object> Events { get; } = new();
         public List<object> Snapshots { get; } = new();
         public List<CounterSample> Counters { get; set; }

@@ -138,22 +138,30 @@ has a 180-second limit. Use a new output directory for each run. Captures contai
 addresses and local module paths; do not commit them.
 
 `standard.json` and `satori.json` preserve event fields and raw bytes, counter
-payloads, measurement units/tags and snapshots. `comparison.json` summarizes
-each event field separately and reports probes tied to audit IDs F1-F16 and C1.
-Known differences include blank generation data, zero LOH/POH/budget counters,
-constant start reasons/types, missing GC history events and stale heap statistics.
-These observations do not fail the runner; invalid captures, dropped events,
-missing required signals and inconsistent collection timelines do. Fixes should
-change the findings, not require adding exceptions to the capture checks.
+payloads, measurement units/tags and snapshots.
+
+The comparison is a parity suite. Each audit finding (F1-F25, C1, M*) is a group
+of named sub-tests, such as `F3.promoted` or `F6.fragmented`. A finding passes
+only if all its sub-tests pass. A sub-test uses one check level:
+
+- presence: Satori emits every event, field, counter and API value the standard GC emits.
+- exact: values fixed by settings or the workload, such as the LOH threshold or the GC reason for `GC.Collect`.
+- consistency: Satori's values agree with each other, such as promoted bytes not exceeding the heap size.
+- closeness: workload-driven sizes are within ±25% of the standard GC.
+- policy: counts, budgets and pause times are present, non-zero and sensible.
+
+The standard GC is the control. If it does not meet a sub-test's rule, the result
+is INVALID instead of PASS or FAIL. Findings that cannot be probed are listed as
+NOT COVERED with a reason. There is no list of expected failures: until Satori
+reaches parity, its findings fail. The runner exits non-zero if any sub-test fails
+or is INVALID, and also if a capture is incomplete or inconsistent.
+
+`comparison.json` and the console list each sub-test with both values, followed
+by a per-finding summary. Use `-Finding F3` (or a list, such as `-Finding F3,F6`)
+to run only those groups.
 
 To recompare saved captures, replace the three runtime/test path arguments with
 `-StandardCapture <standard.json> -SatoriCapture <satori.json>`.
-Byte counts and timing are not expected to match across collectors. Event absence
-is meaningful only when the standard-GC control emits it. Results explicitly leave
-unproven memory origins, timing semantics and huge-region attribution inconclusive.
-Satori reports server mode even though the runner requests workstation mode for
-the standard-GC control; the reported settings are preserved rather than equated.
-
 ## Subdirectory layout
 
 | Directory | Contents |
