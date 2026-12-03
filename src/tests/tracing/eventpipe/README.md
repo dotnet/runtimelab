@@ -109,6 +109,59 @@ return IpcTraceTest.RunAndValidateEventCounts(
 | `Microsoft-Windows-DotNETRuntime` | CLR runtime events (GC, exceptions, JIT, etc.) |
 | `Microsoft-Windows-DotNETRuntimeRundown` | Rundown events (method symbols, modules) |
 
+## Comparing standard GC and Satori telemetry
+
+`eventsvalidation/GCTelemetry.csproj` captures GC events, System.Runtime
+EventCounters and Meter measurements, and `GC.GetGCMemoryInfo()` snapshots.
+Its ordinary test entry point checks capture completeness, not collector parity.
+The workload retains small, large, huge and pinned arrays, creates fragmentation,
+forces collections, and marks allocation-pressure and precise-allocation-query phases.
+
+On Windows, build CoreCLR and libraries with Satori enabled, generate Core_Root,
+then build the managed test:
+
+```powershell
+.\build.cmd clr.runtime+clr.jit+clr.hosts+clr.iltools+clr.corelib+clr.nativecorelib+clr.tools+libs -lc Release -rc Checked -cmakeargs "-DCLR_CMAKE_ENABLE_SATORI_GC=ON"
+src\tests\build.cmd -GenerateLayoutOnly x64 Checked
+src\tests\build.cmd -Test tracing\eventpipe\eventsvalidation\GCTelemetry.csproj x64 Checked -Priority 1 -SkipNative
+
+.\src\tests\tracing\eventpipe\eventsvalidation\Compare-GCTelemetry.ps1 `
+    -CoreRoot artifacts\tests\coreclr\windows.x64.Checked\Tests\Core_Root `
+    -TestAssembly artifacts\tests\coreclr\windows.x64.Checked\tracing\eventpipe\eventsvalidation\GCTelemetry\GCTelemetry.dll `
+    -SatoriPath artifacts\bin\coreclr\windows.x64.Checked\satorigc.dll `
+    -OutputDirectory artifacts\gc-telemetry
+```
+
+The PowerShell 7 runner starts separate processes using the same runtime, clears
+inherited runtime settings, and verifies the loaded Satori module. Each process
+has a 180-second limit. Use a new output directory for each run. Captures contain
+addresses and local module paths; do not commit them.
+
+`standard.json` and `satori.json` preserve event fields and raw bytes, counter
+payloads, measurement units/tags and snapshots.
+
+The comparison is a parity suite. Each audit finding (F1-F25, C1, M*) is a group
+of named sub-tests, such as `F3.promoted` or `F6.fragmented`. A finding passes
+only if all its sub-tests pass. A sub-test uses one check level:
+
+- presence: Satori emits every event, field, counter and API value the standard GC emits.
+- exact: values fixed by settings or the workload, such as the LOH threshold or the GC reason for `GC.Collect`.
+- consistency: Satori's values agree with each other, such as promoted bytes not exceeding the heap size.
+- closeness: workload-driven sizes are within ±25% of the standard GC.
+- policy: counts, budgets and pause times are present, non-zero and sensible.
+
+The standard GC is the control. If it does not meet a sub-test's rule, the result
+is INVALID instead of PASS or FAIL. Findings that cannot be probed are listed as
+NOT COVERED with a reason. There is no list of expected failures: until Satori
+reaches parity, its findings fail. The runner exits non-zero if any sub-test fails
+or is INVALID, and also if a capture is incomplete or inconsistent.
+
+`comparison.json` and the console list each sub-test with both values, followed
+by a per-finding summary. Use `-Finding F3` (or a list, such as `-Finding F3,F6`)
+to run only those groups.
+
+To recompare saved captures, replace the three runtime/test path arguments with
+`-StandardCapture <standard.json> -SatoriCapture <satori.json>`.
 ## Subdirectory layout
 
 | Directory | Contents |
