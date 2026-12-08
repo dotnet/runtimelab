@@ -52,6 +52,10 @@ The settings are read from `DOTNET_LXR*` environment variables. Size settings ar
 - `DOTNET_LXRNativePlaneLimitMB`: the limit of the side metadata memory.
 - `DOTNET_LXRConcGCThreads`, `DOTNET_LXRGCThreads`: the number of GC worker threads.
 - `DOTNET_LXRPolicyTrace=1`: prints the collection policy decisions.
+- `DOTNET_LXRTraceFragmentation`: adds the free lines of reusable blocks to the pages the trace trigger counts as
+  reclaimable (default 1). A trace reclaims dead cycles and empties fragmented reusable blocks into whole free blocks by
+  evacuating their live objects; only a trace can do the latter. `0` restores the old trigger, which counts only the
+  dead cycles.
 - `DOTNET_LXRLookupStats=1`: collects interior-lookup timing and counters and prints cumulative `LXRLOOKUP` statistics
   at each pause. Collection is off by default, independently of `DOTNET_LXRPhaseTimers`.
 - `DOTNET_LXRTraceStats=1`: counts the diagnostic trace and remembered-set statistics (remembered and replayed entries,

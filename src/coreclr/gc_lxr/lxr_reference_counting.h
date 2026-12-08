@@ -625,6 +625,8 @@ public:
     // Immix bytes that hold live data or are unavailable to the allocator: whole non-free blocks minus the free lines of
     // reusable blocks. Use it after a lazy sweep to estimate the mature live size.
     size_t GetImmixOccupiedBytes() const;
+    // The free lines of the reusable Immix blocks, in bytes (the Immix part of the fragmentation).
+    size_t GetReusableFreeBytes() const;
     LxrRcResult GetGrowthResult() const;
     size_t GetImmixReservationBytes() const;
     bool GrowDeadLarge();

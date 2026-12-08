@@ -8523,6 +8523,11 @@ size_t LxrReferenceCounting::GetImmixOccupiedBytes() const
     return blockBytes > freeBytes ? blockBytes - freeBytes : 0;
 }
 
+size_t LxrReferenceCounting::GetReusableFreeBytes() const
+{
+    return m_blocks.GetReusableFreeLines() * ImmixBlockGeometry::LineBytes;
+}
+
 size_t LxrReferenceCounting::GetCleanNurseryBlocks() const
 {
     return m_allocation.GetFreshBlocksAcquired() - m_epoch_fresh_blocks.load(std::memory_order_acquire);

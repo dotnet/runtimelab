@@ -14,13 +14,20 @@ struct LxrPolicyConfiguration
 {
     size_t traceThreshold = 20;
     // Port-specific trace pacing (N1). 0 switches each rule off; at most one of them may be set.
-    // traceLivePercent (LXRTraceLivePercent): start a trace when garbage >= this percent of the predicted mature live pages.
+    // traceLivePercent (LXRTraceLivePercent): start a trace when the reclaimable pages >= this percent of the predicted
+    // mature live pages.
     // traceLiveFactor (LXRTraceLiveFactor): the oracle rule with total = max(admitted pages, factor * predicted live pages).
     // traceGuardPercent (LXRTraceGuardPercent): when the admitted pages are within this percent of the admission limit (the
     // hard limit, or the admitted size at which Immix fills its reserve if that is lower), the oracle rule is used again.
     size_t traceLivePercent = 0;
     size_t traceLiveFactor = 0;
     size_t traceGuardPercent = 25;
+    // traceFragmentation (LXRTraceFragmentation): add the free lines of reusable blocks to the pages a trace can
+    // reclaim. A trace reclaims two things into whole free blocks: dead cycles, which it sweeps, and the free lines of
+    // reusable blocks, which it empties by evacuating their live objects. Reference counting frees lines in place, so
+    // the occupied pages stay near the live size and only count the dead cycles; without this setting the trigger
+    // never sees the free lines. Only a trace can evacuate those blocks.
+    bool traceFragmentation = true;
     size_t rcStopPercent = 15;
     size_t maxSurvivalMB = 128;
     size_t incrementsLimit = SIZE_MAX;
@@ -198,9 +205,11 @@ public:
 
     // limitPages: the admission limit in pages for the pacing guard: the hard limit of the managed heap, or the admitted
     // size at which Immix fills its reserve if that is lower. SIZE_MAX means no limit.
+    // fragmentedPages: the free lines of reusable blocks, in pages. They are not in maturePages. A trace reclaims them
+    // into whole free blocks by evacuating the live objects of those blocks.
     bool FinishLazySweep(
         LxrPauseKind pause, size_t totalPages, size_t maturePages, bool marking,
-        bool concurrentEnabled, bool drained, size_t limitPages)
+        bool concurrentEnabled, bool drained, size_t limitPages, size_t fragmentedPages = 0)
     {
         if (!drained || totalPages == 0 || totalPages > SIZE_MAX / 100 ||
             maturePages > SIZE_MAX / 100)
@@ -218,8 +227,17 @@ public:
             m_mature_updated.store(true, std::memory_order_release);
         }
         size_t predicted = static_cast<size_t>(MatureLivePages());
-        size_t garbage = maturePages > predicted ? maturePages - predicted : 0;
-        m_cycle.store(!marking && concurrentEnabled && CycleWanted(garbage, predicted, totalPages, limitPages),
+        // The pages a trace can reclaim into whole free blocks: the dead cycles (occupied pages above the live
+        // prediction) and, with traceFragmentation, the free lines of reusable blocks.
+        size_t reclaimablePages = maturePages > predicted ? maturePages - predicted : 0;
+        if (m_configuration.traceFragmentation)
+        {
+            // Clamp reclaimablePages + fragmentedPages to totalPages without unsigned overflow.
+            size_t maxAdditionalPages = totalPages > reclaimablePages ? totalPages - reclaimablePages : 0;
+            reclaimablePages += fragmentedPages < maxAdditionalPages ? fragmentedPages : maxAdditionalPages;
+        }
+        m_cycle.store(!marking && concurrentEnabled &&
+            CycleWanted(reclaimablePages, predicted, totalPages, limitPages),
             std::memory_order_release);
         size_t minimum = totalPages * m_configuration.rcStopPercent / 100;
         size_t cap = size_t{1} << (30 - 12);
@@ -294,16 +312,16 @@ public:
     static constexpr size_t OvershootFreePages = 8;
 
 private:
-    // The oracle (plan/lxr/global.rs next_gc_is_cycle_gc) starts a trace when garbage >= traceThreshold percent of the
-    // total heap pages. Its total is the fixed -Xmx heap of the gc_trigger. The port has no -Xmx: the heap sizer keeps the
-    // admitted capacity near live + nursery budget (lxr_heap_sizing.h), so the same percent of a smaller total starts a
-    // trace after less garbage, and the trace runs more often relative to the live data. The pacing rules measure the
-    // garbage against the predicted live pages instead. They are off by default, and the guard returns to the oracle rule
-    // near the admission limit, where a late trace could end in a heap-full or emergency collection. Before the first live
-    // prediction (no FinalMark or Full pause yet) the oracle rule is used.
-    bool CycleWanted(size_t garbage, size_t predicted, size_t totalPages, size_t limitPages)
+    // The oracle (plan/lxr/global.rs next_gc_is_cycle_gc) starts a trace when the reclaimable pages >= traceThreshold
+    // percent of the total heap pages. Its total is the fixed -Xmx heap of the gc_trigger. The port has no -Xmx: the heap
+    // sizer keeps the admitted capacity near live + nursery budget (lxr_heap_sizing.h), so the same percent of a smaller
+    // total starts a trace after fewer reclaimable pages, and the trace runs more often relative to the live data. The
+    // pacing rules measure the reclaimable pages against the predicted live pages instead. They are off by default, and
+    // the guard returns to the oracle rule near the admission limit, where a late trace could end in a heap-full or
+    // emergency collection. Before the first live prediction (no FinalMark or Full pause yet) the oracle rule is used.
+    bool CycleWanted(size_t reclaimablePages, size_t predicted, size_t totalPages, size_t limitPages)
     {
-        bool oracle = garbage * 100 >= m_configuration.traceThreshold * totalPages;
+        bool oracle = reclaimablePages * 100 >= m_configuration.traceThreshold * totalPages;
         size_t livePercent = m_configuration.traceLivePercent;
         size_t liveFactor = m_configuration.traceLiveFactor;
         bool guard = limitPages != SIZE_MAX && limitPages <= SIZE_MAX / 100 &&
@@ -317,12 +335,12 @@ private:
         m_paced.store(true, std::memory_order_release);
         if (livePercent != 0)
         {
-            return garbage * 100 >= livePercent * predicted;
+            return reclaimablePages * 100 >= livePercent * predicted;
         }
         size_t total = liveFactor * predicted;
         total = total > totalPages ? total : totalPages;
         total = total < limitPages ? total : limitPages;
-        return garbage * 100 >= m_configuration.traceThreshold * total;
+        return reclaimablePages * 100 >= m_configuration.traceThreshold * total;
     }
 
     bool CopyReserveExhausted(const LxrPolicyPressure& pressure) const
