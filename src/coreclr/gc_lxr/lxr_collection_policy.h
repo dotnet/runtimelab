@@ -228,8 +228,7 @@ public:
         // The pages a trace can reclaim into whole free blocks: the dead cycles (occupied pages above the live
         // prediction) and the free lines of reusable blocks.
         size_t reclaimablePages = maturePages > predicted ? maturePages - predicted : 0;
-        size_t maxAdditionalPages = totalPages > reclaimablePages ? totalPages - reclaimablePages : 0;
-        reclaimablePages += reusableFreePages < maxAdditionalPages ? reusableFreePages : maxAdditionalPages;
+        reclaimablePages += reusableFreePages;
         m_cycle.store(!marking && concurrentEnabled &&
             CycleWanted(reclaimablePages, predicted, totalPages, limitPages),
             std::memory_order_release);

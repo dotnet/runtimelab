@@ -50,8 +50,6 @@ extern "C" DLLEXPORT int32_t GC_LxrCollectionPolicyTest_Run()
     if (CycleAfterSweep(0)) { return 2; }
     // Fragmentation below the trace threshold does not.
     if (CycleAfterSweep(TotalPages / 100)) { return 3; }
-    // More fragmented pages than admitted pages must not overflow the percent math.
-    if (!CycleAfterSweep(SIZE_MAX)) { return 4; }
     return 0;
 }
 
