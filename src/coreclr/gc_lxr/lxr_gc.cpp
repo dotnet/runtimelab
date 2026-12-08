@@ -403,7 +403,6 @@ HRESULT LxrGcHeap::Initialize()
         !ReadBooleanSetting("LXREvacuateMature", &configuration.evacuateMature) ||
         !ReadSetting("LXRDefragHeadroomPercent", &configuration.defragHeadroomPercent, 10, 50) ||
         !ReadSetting("LXRChunkDefragPercent", &configuration.chunkDefragPercent, 10, 100) ||
-        !ReadBooleanSetting("LXRTraceFragmentation", &m_policy_configuration.traceFragmentation) ||
         !ReadBooleanSetting("LXRSelectValidate", &configuration.selectValidate) ||
         !ReadSetting("LXRSelectParallelBlocks", &selectParallelBlocks, 10, UINT32_MAX) ||
         !ReadSetting("LXRMaxYoungEvacSize", &configuration.maximumYoungCopyBytes) ||
@@ -2714,8 +2713,6 @@ void LxrGcHeap::EnumerateConfigurationValues(void* context, ConfigurationValueFu
         static_cast<int64_t>(m_heap_configuration.defragHeadroomPercent));
     callback(context, "LXRChunkDefragPercent", "System.GC.LXRChunkDefragPercent", GCConfigurationType::Int64,
         static_cast<int64_t>(m_heap_configuration.chunkDefragPercent));
-    callback(context, "LXRTraceFragmentation", "System.GC.LXRTraceFragmentation", GCConfigurationType::Boolean,
-        m_policy_configuration.traceFragmentation);
     callback(context, "LXRBufferSize", "System.GC.LXRBufferSize", GCConfigurationType::Int64,
         static_cast<int64_t>(m_heap_configuration.bufferSize));
     callback(context, "LXRIncrementsLimit", "System.GC.LXRIncrementsLimit", GCConfigurationType::Int64,

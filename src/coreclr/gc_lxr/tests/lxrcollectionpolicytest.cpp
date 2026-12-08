@@ -22,10 +22,9 @@ namespace
     constexpr size_t MaturePages = 50000;
     constexpr size_t FragmentedPages = 40000;
 
-    bool CycleAfterSweep(bool traceFragmentation, size_t fragmentedPages)
+    bool CycleAfterSweep(size_t fragmentedPages)
     {
         LxrPolicyConfiguration configuration;
-        configuration.traceFragmentation = traceFragmentation;
         LxrCollectionPolicy policy;
         policy.Configure(configuration);
         // A Full pause sets the live prediction to the mature pages.
@@ -46,13 +45,13 @@ namespace
 extern "C" DLLEXPORT int32_t GC_LxrCollectionPolicyTest_Run()
 {
     // Fragmentation alone starts a trace.
-    if (!CycleAfterSweep(true, FragmentedPages)) { return 1; }
-    // The previous trigger ignored it.
-    if (CycleAfterSweep(false, FragmentedPages)) { return 2; }
+    if (!CycleAfterSweep(FragmentedPages)) { return 1; }
+    // No dead cycles and no fragmentation: no trace.
+    if (CycleAfterSweep(0)) { return 2; }
     // Fragmentation below the trace threshold does not.
-    if (CycleAfterSweep(true, TotalPages / 100)) { return 3; }
+    if (CycleAfterSweep(TotalPages / 100)) { return 3; }
     // More fragmented pages than admitted pages must not overflow the percent math.
-    if (!CycleAfterSweep(true, SIZE_MAX)) { return 4; }
+    if (!CycleAfterSweep(SIZE_MAX)) { return 4; }
     return 0;
 }
 

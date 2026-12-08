@@ -22,15 +22,6 @@ struct LxrPolicyConfiguration
     size_t traceLivePercent = 0;
     size_t traceLiveFactor = 0;
     size_t traceGuardPercent = 25;
-    // traceFragmentation (LXRTraceFragmentation): add the free lines of reusable blocks to the pages a trace can
-    // reclaim. A trace reclaims two things into whole free blocks: dead cycles, which it sweeps, and the free lines of
-    // reusable blocks, which it empties by evacuating their live objects. Reference counting frees lines in place, so
-    // the occupied pages stay near the live size and only count the dead cycles; without this setting the trigger
-    // never sees the free lines. Those lines often stay unused: the hole finder skips the first free line after a
-    // live line, and objects larger than a line that do not fit a hole, copies larger than a line, and returning
-    // memory to the OS all need whole free blocks. Only a trace can evacuate those blocks, because reference counts do
-    // not record where the incoming pointers are.
-    bool traceFragmentation = true;
     size_t rcStopPercent = 15;
     size_t maxSurvivalMB = 128;
     size_t incrementsLimit = SIZE_MAX;
@@ -208,8 +199,12 @@ public:
 
     // limitPages: the admission limit in pages for the pacing guard: the hard limit of the managed heap, or the admitted
     // size at which Immix fills its reserve if that is lower. SIZE_MAX means no limit.
-    // fragmentedPages: the free lines of reusable blocks, in pages. They are not in maturePages. A trace reclaims them
-    // into whole free blocks by evacuating the live objects of those blocks.
+    // fragmentedPages: the free lines of reusable blocks, in pages. They are not in maturePages, which only counts the
+    // dead cycles above the live size because reference counting frees lines in place. Those lines often stay unused:
+    // the hole finder skips the first free line after a live line, and objects larger than a line that do not fit a
+    // hole, copies larger than a line, and returning memory to the OS all need whole free blocks. Only a trace can
+    // evacuate the live objects of those blocks, because reference counts do not record where the incoming pointers
+    // are.
     bool FinishLazySweep(
         LxrPauseKind pause, size_t totalPages, size_t maturePages, bool marking,
         bool concurrentEnabled, bool drained, size_t limitPages, size_t fragmentedPages = 0)
@@ -231,14 +226,11 @@ public:
         }
         size_t predicted = static_cast<size_t>(MatureLivePages());
         // The pages a trace can reclaim into whole free blocks: the dead cycles (occupied pages above the live
-        // prediction) and, with traceFragmentation, the free lines of reusable blocks.
+        // prediction) and the free lines of reusable blocks.
         size_t reclaimablePages = maturePages > predicted ? maturePages - predicted : 0;
-        if (m_configuration.traceFragmentation)
-        {
-            // Clamp reclaimablePages + fragmentedPages to totalPages without unsigned overflow.
-            size_t maxAdditionalPages = totalPages > reclaimablePages ? totalPages - reclaimablePages : 0;
-            reclaimablePages += fragmentedPages < maxAdditionalPages ? fragmentedPages : maxAdditionalPages;
-        }
+        // Clamp reclaimablePages + fragmentedPages to totalPages without unsigned overflow.
+        size_t maxAdditionalPages = totalPages > reclaimablePages ? totalPages - reclaimablePages : 0;
+        reclaimablePages += fragmentedPages < maxAdditionalPages ? fragmentedPages : maxAdditionalPages;
         m_cycle.store(!marking && concurrentEnabled &&
             CycleWanted(reclaimablePages, predicted, totalPages, limitPages),
             std::memory_order_release);
