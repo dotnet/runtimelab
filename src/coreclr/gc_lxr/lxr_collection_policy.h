@@ -26,7 +26,10 @@ struct LxrPolicyConfiguration
     // reclaim. A trace reclaims two things into whole free blocks: dead cycles, which it sweeps, and the free lines of
     // reusable blocks, which it empties by evacuating their live objects. Reference counting frees lines in place, so
     // the occupied pages stay near the live size and only count the dead cycles; without this setting the trigger
-    // never sees the free lines. Only a trace can evacuate those blocks.
+    // never sees the free lines. Those lines often stay unused: the hole finder skips the first free line after a
+    // live line, and objects larger than a line that do not fit a hole, copies larger than a line, and returning
+    // memory to the OS all need whole free blocks. Only a trace can evacuate those blocks, because reference counts do
+    // not record where the incoming pointers are.
     bool traceFragmentation = true;
     size_t rcStopPercent = 15;
     size_t maxSurvivalMB = 128;

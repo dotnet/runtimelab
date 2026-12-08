@@ -15,7 +15,9 @@ namespace
 {
     // A heap whose occupied pages match the live prediction: reference counting has freed every dead object and there
     // are no dead cycles. 40% of the admitted pages are free lines of reusable blocks, which a trace can reclaim into
-    // whole free blocks by evacuating the live objects of those blocks.
+    // whole free blocks by evacuating the live objects of those blocks. Without a trace, those lines often stay
+    // unused: single-line gaps are skipped, and large objects, large copies and returning memory to the OS need whole
+    // free blocks.
     constexpr size_t TotalPages = 100000;
     constexpr size_t MaturePages = 50000;
     constexpr size_t FragmentedPages = 40000;
