@@ -199,15 +199,15 @@ public:
 
     // limitPages: the admission limit in pages for the pacing guard: the hard limit of the managed heap, or the admitted
     // size at which Immix fills its reserve if that is lower. SIZE_MAX means no limit.
-    // fragmentedPages: the free lines of reusable blocks, in pages. They are not in maturePages, which only counts the
-    // dead cycles above the live size because reference counting frees lines in place. Those lines often stay unused:
-    // the hole finder skips the first free line after a live line, and objects larger than a line that do not fit a
-    // hole, copies larger than a line, and returning memory to the OS all need whole free blocks. Only a trace can
-    // evacuate the live objects of those blocks, because reference counts do not record where the incoming pointers
-    // are.
+    // reusableFreePages: the free lines of reusable blocks, in pages. They are not in maturePages, which only counts
+    // the dead cycles above the live size because reference counting frees lines in place. Those lines often stay
+    // unused: the hole finder skips the first free line after a live line, and objects larger than a line that do not
+    // fit a hole, copies larger than a line, and returning memory to the OS all need whole free blocks. Only a trace
+    // can evacuate the live objects of those blocks, because reference counts do not record where the incoming
+    // pointers are.
     bool FinishLazySweep(
         LxrPauseKind pause, size_t totalPages, size_t maturePages, bool marking,
-        bool concurrentEnabled, bool drained, size_t limitPages, size_t fragmentedPages = 0)
+        bool concurrentEnabled, bool drained, size_t limitPages, size_t reusableFreePages = 0)
     {
         if (!drained || totalPages == 0 || totalPages > SIZE_MAX / 100 ||
             maturePages > SIZE_MAX / 100)
@@ -228,9 +228,9 @@ public:
         // The pages a trace can reclaim into whole free blocks: the dead cycles (occupied pages above the live
         // prediction) and the free lines of reusable blocks.
         size_t reclaimablePages = maturePages > predicted ? maturePages - predicted : 0;
-        // Clamp reclaimablePages + fragmentedPages to totalPages without unsigned overflow.
+        // Clamp reclaimablePages + reusableFreePages to totalPages without unsigned overflow.
         size_t maxAdditionalPages = totalPages > reclaimablePages ? totalPages - reclaimablePages : 0;
-        reclaimablePages += fragmentedPages < maxAdditionalPages ? fragmentedPages : maxAdditionalPages;
+        reclaimablePages += reusableFreePages < maxAdditionalPages ? reusableFreePages : maxAdditionalPages;
         m_cycle.store(!marking && concurrentEnabled &&
             CycleWanted(reclaimablePages, predicted, totalPages, limitPages),
             std::memory_order_release);

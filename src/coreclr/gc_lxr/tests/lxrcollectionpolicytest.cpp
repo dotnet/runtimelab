@@ -20,9 +20,9 @@ namespace
     // free blocks.
     constexpr size_t TotalPages = 100000;
     constexpr size_t MaturePages = 50000;
-    constexpr size_t FragmentedPages = 40000;
+    constexpr size_t ReusableFreePages = 40000;
 
-    bool CycleAfterSweep(size_t fragmentedPages)
+    bool CycleAfterSweep(size_t reusableFreePages)
     {
         LxrPolicyConfiguration configuration;
         LxrCollectionPolicy policy;
@@ -37,7 +37,7 @@ namespace
             return true;
         }
         policy.FinishLazySweep(
-            LxrPauseKind::RefCount, TotalPages, MaturePages, false, true, true, SIZE_MAX, fragmentedPages);
+            LxrPauseKind::RefCount, TotalPages, MaturePages, false, true, true, SIZE_MAX, reusableFreePages);
         return policy.CycleHint();
     }
 }
@@ -45,7 +45,7 @@ namespace
 extern "C" DLLEXPORT int32_t GC_LxrCollectionPolicyTest_Run()
 {
     // Fragmentation alone starts a trace.
-    if (!CycleAfterSweep(FragmentedPages)) { return 1; }
+    if (!CycleAfterSweep(ReusableFreePages)) { return 1; }
     // No dead cycles and no fragmentation: no trace.
     if (CycleAfterSweep(0)) { return 2; }
     // Fragmentation below the trace threshold does not.
