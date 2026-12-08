@@ -228,7 +228,6 @@ public:
         // The pages a trace can reclaim into whole free blocks: the dead cycles (occupied pages above the live
         // prediction) and the free lines of reusable blocks.
         size_t reclaimablePages = maturePages > predicted ? maturePages - predicted : 0;
-        // Clamp reclaimablePages + reusableFreePages to totalPages without unsigned overflow.
         size_t maxAdditionalPages = totalPages > reclaimablePages ? totalPages - reclaimablePages : 0;
         reclaimablePages += reusableFreePages < maxAdditionalPages ? reusableFreePages : maxAdditionalPages;
         m_cycle.store(!marking && concurrentEnabled &&
