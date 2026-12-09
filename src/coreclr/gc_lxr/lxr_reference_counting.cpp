@@ -6120,14 +6120,21 @@ LxrRcResult LxrReferenceCounting::RefreshBlock(uintptr_t block, size_t index, co
     {
         return result;
     }
-    if (freeLines == 0 || freeLines >= ImmixBlockGeometry::LinesPerBlock)
+    if (freeLines >= ImmixBlockGeometry::LinesPerBlock)
+    {
+        return LxrRcResult::Success;
+    }
+    if (freeLines == 0 && state != ImmixBlockState::Reusable)
     {
         return LxrRcResult::Success;
     }
 #if !defined(LXR_SIDE_METADATA_TEST_PLATFORM) || !defined(LXR_S4_NO_REFRESH_CONTROL)
     ImmixBlockOperationStatus status;
-    result = FromMetadata(m_blocks.TrySetReusableLazily(
-        block, &guard, static_cast<uint8_t>(ImmixBlockGeometry::LinesPerBlock - freeLines), &status));
+    // A Reusable block whose holes were all filled by an allocator must stop counting its old holes as free.
+    result = FromMetadata(freeLines == 0
+        ? m_blocks.TryClearReusableLazily(block, &guard, &status)
+        : m_blocks.TrySetReusableLazily(
+            block, &guard, static_cast<uint8_t>(ImmixBlockGeometry::LinesPerBlock - freeLines), &status));
     if (result != LxrRcResult::Success)
     {
         return result;
