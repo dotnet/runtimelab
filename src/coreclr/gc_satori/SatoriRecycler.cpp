@@ -160,6 +160,12 @@ void SatoriRecycler::Initialize(SatoriHeap* heap)
     m_occupancy[2] = m_occupancyAcc[2] = 0;
     m_demotedOccupancyAcc = 0;
     m_occupancyReportingEnabled = false;
+    m_size[0] = m_sizeAcc[0] = 0;
+    m_size[1] = m_sizeAcc[1] = 0;
+    m_size[2] = m_sizeAcc[2] = 0;
+    m_hugeLive = 0;
+    m_hugeLiveToRetire = 0;
+    m_heapStatsPending = 0;
 
     m_gen1CountAtLastGen2 = 0;
     m_gen1Budget = MIN_GEN1_BUDGET;
@@ -489,6 +495,8 @@ void SatoriRecycler::AddTenuredRegion(SatoriRegion* region)
     _ASSERTE(region->Generation() == 2);
     // only huge regions come here. Nothing else can use the space after the object, so charge the whole region.
     Interlocked::ExchangeAdd64(&m_gen2AddedSinceLastCollection, region->Size());
+    // Reported as Gen2 size right away, until the next Gen2 rebuild accounts for the region.
+    Interlocked::ExchangeAdd64(&m_hugeLive, region->Occupancy());
     region->RearmCardsForTenured();
 }
 
@@ -1566,6 +1574,20 @@ void SatoriRecycler::UpdateGenerationOccupancies()
     m_occupancy[1] = m_occupancyAcc[1] - m_demotedOccupancyAcc;
     m_occupancy[2] = m_occupancyAcc[2] + m_demotedOccupancyAcc;
 
+    // Sizes follow the same rules. Demoted objects are Gen2 objects living in Gen1 regions,
+    // move the same amount from Gen1 span to Gen2.
+    m_size[0] = m_sizeAcc[0];
+    m_sizeAcc[0] = 0;
+    m_size[1] = m_sizeAcc[1] - m_demotedOccupancyAcc;
+    m_size[2] = m_sizeAcc[2] + m_demotedOccupancyAcc;
+
+    // Huge objects allocated before Gen2 was rebuilt are now part of the published Gen2 values.
+    if (m_hugeLiveToRetire != 0)
+    {
+        Interlocked::ExchangeAdd64(&m_hugeLive, (size_t)(-(ptrdiff_t)m_hugeLiveToRetire));
+        m_hugeLiveToRetire = 0;
+    }
+
     // No more reporting or accumulating untill enabled again
     m_occupancyReportingEnabled = false;
 }
@@ -1574,7 +1596,6 @@ void SatoriRecycler::BlockingCollectImpl()
 {
     _ASSERTE(!m_nextGcIsFullGc || m_condemnedGeneration ==2);
 
-    FIRE_EVENT(GCStart_V2, (uint32_t)GlobalGcIndex() + 1, (uint32_t)m_condemnedGeneration, (uint32_t)reason_empty, (uint32_t)gc_etw_type_ngc);
     m_gcStartMillis[m_condemnedGeneration] = GetNowMillis();
     m_activeWorkerFn = nullptr;
     if (IsWorkerThread())
@@ -1616,13 +1637,28 @@ void SatoriRecycler::BlockingCollectImpl()
     DrainReusableQueue();
     m_reusableRegions->ResetAfterUnsafeDrain();
 
-    // all sweeping should be done by now
+    // all sweeping should be done by now. If the previous GC's deferred sweep was still pending,
+    // this publishes its sizes and fires its GCHeapStats before this GC's GCStart.
+    TryPublishGenerationStats();
     if (m_occupancyReportingEnabled)
     {
         UpdateGenerationOccupancies();
     }
 
     _ASSERTE(m_deferredSweepRegions->IsEmpty());
+
+    for (int i = 0; i < 3; i++)
+    {
+        m_CurrentGcInfo->m_genSizeBefore[i] = GetGenerationSize(i);
+        m_CurrentGcInfo->m_genFragmentationBefore[i] = GetGenerationFragmentation(i);
+    }
+
+    // a GC that leaves sweeping to run concurrently is reported as background, the same as in the stock GC,
+    // where the matching GCHeapStats fires only after that concurrent part completes.
+    uint32_t gcType = (SatoriUtil::IsConcurrentEnabled() && !m_forceCompact && !m_forceBlocking) ?
+        (uint32_t)gc_etw_type_bgc :
+        (uint32_t)gc_etw_type_ngc;
+    FIRE_EVENT(GCStart_V2, (uint32_t)GlobalGcIndex() + 1, (uint32_t)m_condemnedGeneration, (uint32_t)reason_empty, gcType);
 
     // now we know survivorship after the last GC
     // and we can figure what we want to do in this GC and when we will do the next one
@@ -1708,34 +1744,6 @@ void SatoriRecycler::BlockingCollectImpl()
 
     FIRE_EVENT(GCEnd_V1, (uint32_t)GlobalGcIndex(), (uint32_t)m_condemnedGeneration);
 
-//void FireGCHeapStats_V2(uint64_t generationSize0,
-//    uint64_t totalPromotedSize0,
-//    uint64_t generationSize1,
-//    uint64_t totalPromotedSize1,
-//    uint64_t generationSize2,
-//    uint64_t totalPromotedSize2,
-//    uint64_t generationSize3,
-//    uint64_t totalPromotedSize3,
-//    uint64_t generationSize4,
-//    uint64_t totalPromotedSize4,
-//    uint64_t finalizationPromotedSize,
-//    uint64_t finalizationPromotedCount,
-//    uint32_t pinnedObjectCount,
-//    uint32_t sinkBlockCount,
-//    uint32_t gcHandleCount);
-
-    FIRE_EVENT(GCHeapStats_V2,
-        m_occupancy[0], m_occupancy[0],
-        m_occupancy[1], m_occupancy[1],
-        m_occupancy[2], m_occupancy[2],
-        (size_t)0, (size_t)0,
-        (size_t)0, (size_t)0,
-        (size_t)0,
-        (size_t)m_heap->FinalizationQueue()->Count(),
-        (uint32_t)0,
-        (uint32_t)0,
-        (uint32_t)0);
-
     if (m_forceCompact)
     {
         VolatileStore(&m_compactionRequests[0].m_completed, m_compactionRequests[0].m_started);
@@ -1761,6 +1769,8 @@ void SatoriRecycler::BlockingCollectImpl()
     m_condemnedGeneration = 0;
     m_gcState = GC_STATE_NONE;
 
+    // GCHeapStats for this GC fires once its sizes are published, which is after the deferred sweep, if any.
+    m_heapStatsPending = 1;
     if (SatoriUtil::IsConcurrentEnabled() && !m_deferredSweepRegions->IsEmpty())
     {
         m_deferredSweepCount = m_deferredSweepRegions->Count();
@@ -1769,8 +1779,8 @@ void SatoriRecycler::BlockingCollectImpl()
     }
     else
     {
-        // no deferred sweep, can update occupancy earlier (this is optional)
-        UpdateGenerationOccupancies();
+        // no deferred sweep, can publish now
+        TryPublishGenerationStats();
     }
 
     m_trimmer->SetOkToRun();
@@ -4253,6 +4263,7 @@ void SatoriRecycler::Plan()
 
     // gen1 is always rebuilt, clear counters
     m_occupancyAcc[1] = 0;
+    m_sizeAcc[1] = 0;
     m_estimatedEphemeralReclaim = 0;
 
     if (m_promoteAllRegions)
@@ -4260,6 +4271,9 @@ void SatoriRecycler::Plan()
         // Direct Gen2 allocations enter occupancy when Gen2 is rebuilt.
         m_gen2AddedSinceLastCollection = 0;
         m_occupancyAcc[2] = 0;
+        m_sizeAcc[2] = 0;
+        // EE is stopped, no huge allocations until the rebuild is published.
+        m_hugeLiveToRetire = m_hugeLive;
         m_estimatedTenuredReclaim = 0;
         m_demotedOccupancyAcc = 0;
     }
@@ -4734,6 +4748,8 @@ void SatoriRecycler::Update()
     // We will be rebuilding these counters, possibly in deferred sweep.
     _ASSERTE(m_occupancyAcc[0] == 0);
     _ASSERTE(m_occupancyAcc[1] == 0);
+    _ASSERTE(m_sizeAcc[0] == 0);
+    _ASSERTE(m_sizeAcc[1] == 0);
     _ASSERTE(m_estimatedEphemeralReclaim == 0);
     _ASSERTE(m_gen1AddedSinceLastCollection == 0);
 
@@ -4744,6 +4760,7 @@ void SatoriRecycler::Update()
         _ASSERTE(m_tenuredFinalizationTrackingRegions->IsEmpty());
         _ASSERTE(m_gen2AddedSinceLastCollection == 0);
         _ASSERTE(m_occupancyAcc[2] == 0);
+        _ASSERTE(m_sizeAcc[2] == 0);
         _ASSERTE(m_demotedOccupancyAcc == 0);
         _ASSERTE(m_estimatedTenuredReclaim == 0);
     }
@@ -4985,7 +5002,7 @@ void SatoriRecycler::UpdateRegions(SatoriShardedRegionQueue* queue, SatoriSharde
                 }
                 else
                 {
-                    RecordOccupancy(curRegion->Generation(), curRegion->Occupancy());
+                    RecordOccupancy(curRegion->Generation(), curRegion->Occupancy(), curRegion->UsedSpan());
                     curRegion->DoNotSweep() = false;
                 }
 
@@ -5091,7 +5108,7 @@ void SatoriRecycler::KeepRegion(SatoriRegion* curRegion)
     // finally return the region back into recycler queues
     //
 
-    RecordOccupancy(curRegion->Generation(), curRegion->Occupancy());
+    RecordOccupancy(curRegion->Generation(), curRegion->Occupancy(), curRegion->UsedSpan());
     if (curRegion->Generation() >= 2)
     {
         PushToTenuredQueues(curRegion);
@@ -5223,7 +5240,7 @@ bool SatoriRecycler::DrainDeferredSweepQueueConcurrent(int64_t deadline)
             do
             {
                 SweepAndReturnRegion(curRegion);
-                Interlocked::Decrement(&m_deferredSweepCount);
+                OnDeferredSweepRegionDone();
 
                 // ignore deadline on worker threads, we can't do anything else anyways.
                 if (!isWorkerGCThread && deadline && (SatoriUtil::GetTimeStamp() - deadline > 0))
@@ -5271,9 +5288,49 @@ void SatoriRecycler::DrainDeferredSweepQueueWorkerFn()
         do
         {
             SweepAndReturnRegion(curRegion);
-            Interlocked::Decrement(&m_deferredSweepCount);
+            OnDeferredSweepRegionDone();
         } while (m_activeWorkerFn && (curRegion = m_deferredSweepRegions->TryPop()));
     }
+}
+
+void SatoriRecycler::OnDeferredSweepRegionDone()
+{
+    // SweepAndReturnRegion has recorded the region's sizes, so the last region done completes the cycle.
+    if (Interlocked::Decrement(&m_deferredSweepCount) == 0)
+    {
+        TryPublishGenerationStats();
+    }
+}
+
+void SatoriRecycler::TryPublishGenerationStats()
+{
+    // claims the pending publish, so it happens once per GC regardless of which thread finishes sweeping.
+    if (Interlocked::CompareExchange(&m_heapStatsPending, 0, 1) == 1)
+    {
+        if (m_occupancyReportingEnabled)
+        {
+            UpdateGenerationOccupancies();
+        }
+
+        FireHeapStats();
+    }
+}
+
+void SatoriRecycler::FireHeapStats()
+{
+    // Gen3/Gen4 are reported as 0, their objects are included in Gen2.
+    // TODO: Satori: promoted sizes are approximated by occupancy.
+    FIRE_EVENT(GCHeapStats_V2,
+        GetGenerationSize(0), m_occupancy[0],
+        GetGenerationSize(1), m_occupancy[1],
+        GetGenerationSize(2), m_occupancy[2],
+        (size_t)0, (size_t)0,
+        (size_t)0, (size_t)0,
+        (size_t)0,
+        (size_t)m_heap->FinalizationQueue()->Count(),
+        (uint32_t)0,
+        (uint32_t)0,
+        (uint32_t)0);
 }
 
 void SatoriRecycler::SweepAndReturnRegion(SatoriRegion* curRegion)
@@ -5293,10 +5350,12 @@ void SatoriRecycler::SweepAndReturnRegion(SatoriRegion* curRegion)
     }
 }
 
-void SatoriRecycler::RecordOccupancy(int generation, size_t occupancy)
+void SatoriRecycler::RecordOccupancy(int generation, size_t occupancy, size_t usedSpan)
 {
     _ASSERTE(m_occupancyReportingEnabled);
+    _ASSERTE(usedSpan >= occupancy);
     Interlocked::ExchangeAdd64(&m_occupancyAcc[generation], occupancy);
+    Interlocked::ExchangeAdd64(&m_sizeAcc[generation], usedSpan);
 }
 
 void SatoriRecycler::RecordDemotedOccupancy(ptrdiff_t demotedOccupancy)
@@ -5321,6 +5380,54 @@ size_t SatoriRecycler::GetTotalOccupancy()
     return m_occupancy[0] +
            m_occupancy[1] +
            m_occupancy[2];
+}
+
+// Live objects as of the last published GC, plus huge objects allocated since the last Gen2 rebuild.
+size_t SatoriRecycler::GetTotalBytesInUse()
+{
+    return GetTotalOccupancy() + VolatileLoad(&m_hugeLive);
+}
+
+// Generation size is the span from the first object to the end of the last object in each region.
+// The unused tail of a region is not included; free space inside the span is fragmentation.
+// Huge objects (LOH/POH) are reported in Gen2 as soon as they are allocated.
+size_t SatoriRecycler::GetGenerationSize(int i)
+{
+    switch (i)
+    {
+    case 0:
+    case 1:
+        return m_size[i];
+    case 2:
+        return m_size[2] + VolatileLoad(&m_hugeLive);
+    default:
+        return 0;
+    }
+}
+
+size_t SatoriRecycler::GetGenerationFragmentation(int i)
+{
+    if (i < 0 || i > 2)
+        return 0;
+
+    // huge objects are counted in neither published value, they have no fragmentation.
+    size_t size = m_size[i];
+    size_t occupancy = m_occupancy[i];
+    return size > occupancy ? size - occupancy : 0;
+}
+
+size_t SatoriRecycler::GetTotalHeapSize()
+{
+    return GetGenerationSize(0) +
+           GetGenerationSize(1) +
+           GetGenerationSize(2);
+}
+
+size_t SatoriRecycler::GetTotalFragmentation()
+{
+    return GetGenerationFragmentation(0) +
+           GetGenerationFragmentation(1) +
+           GetGenerationFragmentation(2);
 }
 
 size_t SatoriRecycler::GetGcStartMillis(int generation)
