@@ -232,7 +232,7 @@ size_t SatoriGC::GetTotalBytesInUse()
     // Returns the total number of bytes currently in use by live objects in
     // the GC heap.  This does not return the total size of the GC heap, but
     // only the live objects in the GC heap.
-    return m_heap->Recycler()->GetTotalOccupancy();
+    return m_heap->Recycler()->GetTotalBytesInUse();
 }
 
 size_t SatoriGC::GetCurrentObjSize()
@@ -327,7 +327,7 @@ int SatoriGC::GetLastGCPercentTimeInGC()
 
 size_t SatoriGC::GetLastGCGenerationSize(int gen)
 {
-    return m_heap->Recycler()->GetOccupancy(gen);
+    return m_heap->Recycler()->GetGenerationSize(gen);
 }
 
 // FastGCFunctions::is_in_gc_heap. The VM calls this with words that need not be object references:
@@ -947,10 +947,13 @@ void SatoriGC::GetMemoryInfo(uint64_t* highMemLoadThresholdBytes, uint64_t* tota
     uint32_t memLoad = GetMemoryLoad();
     *lastRecordedMemLoadBytes = memLoad * totalLimit / 100;
 
-    *lastRecordedHeapSizeBytes = GetTotalBytesInUse();
+    SatoriRecycler* recycler = m_heap->Recycler();
+
+    // heap size and fragmentation are read live rather than captured at the end of the GC.
+    *lastRecordedHeapSizeBytes = recycler->GetTotalHeapSize();
     *finalizationPendingCount = GetNumberOfFinalizable();
 
-    *lastRecordedFragmentationBytes = 0;
+    *lastRecordedFragmentationBytes = recycler->GetTotalFragmentation();
     *totalCommittedBytes = m_heap->GetBytesCommitted();
     *promotedBytes = 0;
     *pinnedObjectCount = 0;
@@ -960,7 +963,18 @@ void SatoriGC::GetMemoryInfo(uint64_t* highMemLoadThresholdBytes, uint64_t* tota
     *pauseTimePct = lastGcInfo->m_pausePercentage;
     *isCompaction = lastGcInfo->m_compaction;
     *isConcurrent = lastGcInfo->m_concurrent;
-    *genInfoRaw = 0;
+    // {size_before, fragmentation_before, size_after, fragmentation_after} for each of total_generation_count generations.
+    // Satori reports LOH and POH objects in Gen2, so Gen3 and Gen4 are always 0.
+    int genInfoIndex = 0;
+    for (int i = 0; i < total_generation_count; i++)
+    {
+        bool reported = i <= 2;
+        genInfoRaw[genInfoIndex++] = reported ? lastGcInfo->m_genSizeBefore[i] : 0;
+        genInfoRaw[genInfoIndex++] = reported ? lastGcInfo->m_genFragmentationBefore[i] : 0;
+        genInfoRaw[genInfoIndex++] = recycler->GetGenerationSize(i);
+        genInfoRaw[genInfoIndex++] = recycler->GetGenerationFragmentation(i);
+    }
+
     for (int i = 0; i < 2; i++)
     {
         // convert it to 100-ns units that TimeSpan needs.

@@ -46,6 +46,8 @@ struct LastRecordedGcInfo
     uint8_t m_condemnedGeneration;
     bool m_compaction;
     bool m_concurrent;
+    size_t m_genSizeBefore[3];
+    size_t m_genFragmentationBefore[3];
 };
 
 class SatoriRecycler
@@ -101,11 +103,16 @@ public:
     SatoriRegion* TryGetReusable(size_t minFree);
     SatoriRegion* TryGetReusableForLarge();
 
-    void RecordOccupancy(int generation, size_t size);
+    void RecordOccupancy(int generation, size_t occupancy, size_t usedSpan);
     void RecordDemotedOccupancy(ptrdiff_t demotedOccupancy);
     void UpdateGenerationOccupancies();
     size_t GetTotalOccupancy();
     size_t GetOccupancy(int i);
+    size_t GetTotalBytesInUse();
+    size_t GetGenerationSize(int i);
+    size_t GetGenerationFragmentation(int i);
+    size_t GetTotalHeapSize();
+    size_t GetTotalFragmentation();
     size_t GetGcStartMillis(int generation);
     size_t GetGcDurationMillis(int generation);
     size_t GetGcAccumulatingDurationMillis(int generation);
@@ -299,6 +306,19 @@ private:
     size_t m_demotedOccupancyAcc;
     bool m_occupancyReportingEnabled;
 
+    // generation sizes: from the first object to the end of the last live object in each region,
+    // so they include free space between objects (fragmentation), but not the unused tail.
+    size_t m_size[3];
+    size_t m_sizeAcc[3];
+
+    // huge regions are tenured directly and enter m_occupancyAcc[2] only when gen2 is rebuilt.
+    // they are counted here from allocation until a gen2 rebuild publishes them.
+    size_t m_hugeLive;
+    size_t m_hugeLiveToRetire;
+
+    // set when a GC completes, cleared when its generation sizes are published and GCHeapStats fired.
+    int32_t m_heapStatsPending;
+
     size_t m_estimatedEphemeralReclaim;
     size_t m_estimatedTenuredReclaim;
     size_t m_promotionEstimate;
@@ -452,6 +472,9 @@ private:
     bool DrainDeferredSweepQueueConcurrent(int64_t deadline = 0);
     void DrainDeferredSweepQueueWorkerFn();
     void SweepAndReturnRegion(SatoriRegion* curRegion);
+    void OnDeferredSweepRegionDone();
+    void TryPublishGenerationStats();
+    void FireHeapStats();
 
     void UpdateGcCounters(int64_t blockingStart);
 
