@@ -199,18 +199,21 @@ public:
 
     // limitPages: the admission limit in pages for the pacing guard: the hard limit of the managed heap, or the admitted
     // size at which Immix fills its reserve if that is lower. SIZE_MAX means no limit.
-    // reusableFreePages: the free lines of reusable blocks, in pages. They are not in maturePages, which only counts
-    // the dead cycles above the live size because reference counting frees lines in place. Those lines often stay
-    // unused: the hole finder skips the first free line after a live line, and objects larger than a line that do not
-    // fit a hole, copies larger than a line, and returning memory to the OS all need whole free blocks. Only a trace
-    // can evacuate the live objects of those blocks, because reference counts do not record where the incoming
-    // pointers are.
+    // evacuableFreePages: the free lines of the unpinned Reusable blocks (the blocks that a trace may evacuate), in
+    // pages. They are not in maturePages, which only counts the dead cycles above the live size because
+    // reference counting frees lines in place. Those lines hold up whole 32 KB blocks: objects larger than a line that
+    // do not fit a hole, copies larger than a line, fresh nursery blocks and returning memory to the OS all need whole
+    // free blocks. Only a trace can evacuate the live objects of those blocks, because reference counts do not record
+    // where the incoming pointers are.
+    // evacuatedBlocks: for Full and FinalMark, whether the trace released at least one evacuated block. When it did not,
+    // the evacuable pages that it left do not start another trace; only pages above them do.
     bool FinishLazySweep(
         LxrPauseKind pause, size_t totalPages, size_t maturePages, bool marking,
-        bool concurrentEnabled, bool drained, size_t limitPages, size_t reusableFreePages = 0)
+        bool concurrentEnabled, bool drained, size_t limitPages, size_t evacuableFreePages = 0,
+        bool evacuatedBlocks = true)
     {
         if (!drained || totalPages == 0 || totalPages > SIZE_MAX / 100 ||
-            maturePages > SIZE_MAX / 100)
+            maturePages > SIZE_MAX / 100 || evacuableFreePages > SIZE_MAX / 100)
         {
             return false;
         }
@@ -223,12 +226,17 @@ public:
             m_mature.store((3.0 * static_cast<double>(maturePages) + MatureLivePages()) / 4.0,
                 std::memory_order_release);
             m_mature_updated.store(true, std::memory_order_release);
+            size_t floor = m_no_progress_free_pages.load(std::memory_order_acquire);
+            m_no_progress_free_pages.store(
+                evacuatedBlocks ? 0 : (evacuableFreePages > floor ? evacuableFreePages : floor),
+                std::memory_order_release);
         }
         size_t predicted = static_cast<size_t>(MatureLivePages());
         // The pages a trace can reclaim into whole free blocks: the dead cycles (occupied pages above the live
-        // prediction) and the free lines of reusable blocks.
+        // prediction) and the evacuable free lines above those that the last trace failed to evacuate.
         size_t reclaimablePages = maturePages > predicted ? maturePages - predicted : 0;
-        reclaimablePages += reusableFreePages;
+        size_t noProgressPages = m_no_progress_free_pages.load(std::memory_order_acquire);
+        reclaimablePages += evacuableFreePages > noProgressPages ? evacuableFreePages - noProgressPages : 0;
         m_cycle.store(!marking && concurrentEnabled &&
             CycleWanted(reclaimablePages, predicted, totalPages, limitPages),
             std::memory_order_release);
@@ -355,6 +363,8 @@ private:
     std::atomic<double> m_reserve_survival{1.0};
     bool m_reserve_measured = false;
     std::atomic<bool> m_cycle{false};
+    // Evacuable free pages that the last trace left without releasing any evacuated block (0 after a trace that did).
+    std::atomic<size_t> m_no_progress_free_pages{0};
     std::atomic<bool> m_emergency{false};
     std::atomic<bool> m_mature_updated{false};
     std::atomic<bool> m_paced{false};

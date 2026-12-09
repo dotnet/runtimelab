@@ -1658,10 +1658,20 @@ LxrRcResult LxrGcHeap::FinishLazy(LxrReferenceCounting* engine, void* context)
     size_t immixReserve = heap->m_heap_configuration.immixReservationBytes;
     size_t immixRoom = immixReserve > immixCapacity ? immixReserve - immixCapacity : 0;
     size_t limit = admitted + immixRoom < heap->m_hard_limit ? admitted + immixRoom : heap->m_hard_limit;
+    // A Full or FinalMark pause releases its evacuated blocks before its lazy sweep ends here, so the change since the
+    // last such sweep tells whether this trace evacuated anything.
+    bool evacuatedBlocks = true;
+    if (heap->m_current_pause_kind == LxrPauseKind::Full || heap->m_current_pause_kind == LxrPauseKind::FinalMark)
+    {
+        uint64_t released = engine->GetReleasedSourceBlocks();
+        evacuatedBlocks = released != heap->m_released_source_blocks;
+        heap->m_released_source_blocks = released;
+    }
     if (!heap->m_policy.FinishLazySweep(
             heap->m_current_pause_kind, admitted / LxrLargeObjectSpace::PageBytes, mature,
             engine->GetTracePhase() == LxrTracePhase::Concurrent, heap->m_concurrent_enabled.load(), true,
-            limit / LxrLargeObjectSpace::PageBytes, engine->GetReusableFreeBytes() / LxrLargeObjectSpace::PageBytes))
+            limit / LxrLargeObjectSpace::PageBytes,
+            engine->GetEvacuableReusableFreeBytes() / LxrLargeObjectSpace::PageBytes, evacuatedBlocks))
     {
         return LxrRcResult::InvariantViolation;
     }

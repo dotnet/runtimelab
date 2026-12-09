@@ -625,8 +625,11 @@ public:
     // Immix bytes that hold live data or are unavailable to the allocator: whole non-free blocks minus the free lines of
     // reusable blocks. Use it after a lazy sweep to estimate the mature live size.
     size_t GetImmixOccupiedBytes() const;
-    // The free lines of the reusable Immix blocks, in bytes (the Immix part of the fragmentation).
-    size_t GetReusableFreeBytes() const;
+    // The free lines of the Reusable Immix blocks that a trace may evacuate (unpinned), in bytes. 0
+    // when mature evacuation is off (LXREvacuateMature=0) or has no headroom (LXRDefragHeadroomPercent=0).
+    size_t GetEvacuableReusableFreeBytes() const;
+    // Evacuated source blocks released so far (the releasedBlocks mature metric).
+    uint64_t GetReleasedSourceBlocks() const;
     LxrRcResult GetGrowthResult() const;
     size_t GetImmixReservationBytes() const;
     bool GrowDeadLarge();

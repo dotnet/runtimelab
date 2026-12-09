@@ -334,6 +334,9 @@ private:
     std::atomic<uint64_t> m_memory_info[4][MemoryFields];
     std::atomic<uint64_t> m_memory_sequence[4];
     LxrPauseKind m_current_pause_kind;
+    // The released evacuated blocks (engine GetReleasedSourceBlocks) at the end of the last Full or FinalMark lazy sweep.
+    // FinishLazy runs on one thread at a time.
+    uint64_t m_released_source_blocks = 0;
     bool m_forced_blocking = false;
     uint64_t m_heap_before;
     uint64_t m_fragmentation_before;

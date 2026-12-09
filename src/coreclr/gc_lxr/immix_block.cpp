@@ -334,6 +334,7 @@ SideMetadataResult ImmixBlockManager::Initialize(SideMetadataManager* metadata)
     m_phase_transition.store(false, std::memory_order_seq_cst);
     m_non_free_blocks.store(0, std::memory_order_relaxed);
     m_reusable_free_lines.store(0, std::memory_order_relaxed);
+    m_evacuable_free_lines.store(0, std::memory_order_relaxed);
     return SideMetadataResult::Success;
 }
 
@@ -345,6 +346,7 @@ void ImmixBlockManager::Shutdown()
         accessor = SideMetadataAccessor();
     }
     m_reference_count = SideMetadataAccessor();
+    m_pinned_flags = nullptr;
     m_global_phase_epoch.store(InitialPhaseEpoch, std::memory_order_seq_cst);
     for (OperationStripe& stripe : m_operation_stripes)
     {
@@ -353,6 +355,7 @@ void ImmixBlockManager::Shutdown()
     m_phase_transition.store(false, std::memory_order_seq_cst);
     m_non_free_blocks.store(0, std::memory_order_relaxed);
     m_reusable_free_lines.store(0, std::memory_order_relaxed);
+    m_evacuable_free_lines.store(0, std::memory_order_relaxed);
 }
 
 SideMetadataResult ImmixBlockManager::RegisterBlockRange(uintptr_t start, size_t size)
@@ -717,7 +720,7 @@ SideMetadataResult ImmixBlockManager::TryAcquire(
         result = StoreByte(LxrSideMetadataKind::BlockMark, block, rawState);
         if (result == SideMetadataResult::Success)
         {
-            NoteRawStateChange(EncodeState(state, unavailableLines), rawState);
+            NoteRawStateChange(block, EncodeState(state, unavailableLines), rawState);
         }
     }
     if (result == SideMetadataResult::Success && fresh)
@@ -839,7 +842,7 @@ SideMetadataResult ImmixBlockManager::TryRelease(
         result = StoreByte(LxrSideMetadataKind::BlockMark, block, RawUnallocated);
         if (result == SideMetadataResult::Success)
         {
-            NoteRawStateChange(EncodeState(state, unavailableLines), RawUnallocated);
+            NoteRawStateChange(block, EncodeState(state, unavailableLines), RawUnallocated);
         }
     }
     if (result == SideMetadataResult::Success)
@@ -1168,7 +1171,7 @@ SideMetadataResult ImmixBlockManager::TryReleaseIfRcDead(
         result = StoreByte(LxrSideMetadataKind::BlockMark, block, RawUnallocated);
         if (result == SideMetadataResult::Success)
         {
-            NoteRawStateChange(EncodeState(state, unavailable), RawUnallocated);
+            NoteRawStateChange(block, EncodeState(state, unavailable), RawUnallocated);
         }
     }
     if (result == SideMetadataResult::Success)
@@ -1475,7 +1478,7 @@ SideMetadataResult ImmixBlockManager::TryPromoteInPlace(
 #ifndef LXR_S4_COUNTER_CONTROL
         if (result == SideMetadataResult::Success)
         {
-            NoteRawStateChange(RawUnallocated, RawUnmarked);
+            NoteRawStateChange(block, RawUnallocated, RawUnmarked);
         }
 #endif // !LXR_S4_COUNTER_CONTROL
     }
@@ -1840,13 +1843,28 @@ SideMetadataResult ImmixBlockManager::TransitionLocked(
             : ImmixBlockOperationStatus::Stale;
         if (exchanged)
         {
-            NoteRawStateChange(expectedRaw, desiredRaw);
+            NoteRawStateChange(block, expectedRaw, desiredRaw);
         }
     }
     return result;
 }
 
-void ImmixBlockManager::NoteRawStateChange(uint8_t oldRaw, uint8_t newRaw)
+size_t ImmixBlockManager::EvacuableFreeLines(uintptr_t block, ImmixBlockState state, uint8_t unavailable) const
+{
+    if (state != ImmixBlockState::Reusable)
+    {
+        return 0;
+    }
+    if (m_pinned_flags != nullptr && block >= m_pinned_arena_start &&
+        (m_pinned_flags[(block - m_pinned_arena_start) / ImmixBlockGeometry::BlockBytes].load(
+            std::memory_order_acquire) & m_pinned_flag) != 0)
+    {
+        return 0;
+    }
+    return ImmixBlockGeometry::LinesPerBlock - unavailable;
+}
+
+void ImmixBlockManager::NoteRawStateChange(uintptr_t block, uint8_t oldRaw, uint8_t newRaw)
 {
     ImmixBlockState oldState;
     ImmixBlockState newState;
@@ -1871,6 +1889,16 @@ void ImmixBlockManager::NoteRawStateChange(uint8_t oldRaw, uint8_t newRaw)
     else if (oldFree > newFree)
     {
         m_reusable_free_lines.fetch_sub(oldFree - newFree, std::memory_order_acq_rel);
+    }
+    size_t oldEvacuable = EvacuableFreeLines(block, oldState, oldUnavailable);
+    size_t newEvacuable = EvacuableFreeLines(block, newState, newUnavailable);
+    if (newEvacuable > oldEvacuable)
+    {
+        m_evacuable_free_lines.fetch_add(newEvacuable - oldEvacuable, std::memory_order_acq_rel);
+    }
+    else if (oldEvacuable > newEvacuable)
+    {
+        m_evacuable_free_lines.fetch_sub(oldEvacuable - newEvacuable, std::memory_order_acq_rel);
     }
     if (newState == ImmixBlockState::Reusable)
     {
