@@ -4,6 +4,7 @@
 #include "common.h"
 #include "gcenv.h"
 #include "immix_block.h"
+#include "lxr_completion_counter.h"
 
 #ifndef DLLEXPORT
 #ifdef _MSC_VER
@@ -26,6 +27,28 @@ namespace
         ImmixBlockOperationStatus expectedStatus)
     {
         return (result == SideMetadataResult::Success) && (status == expectedStatus);
+    }
+
+    bool HasState(ImmixBlockManager& blocks, uintptr_t block, ImmixBlockState expectedState)
+    {
+        ImmixBlockState state;
+        uint8_t unavailableLines;
+        return (blocks.GetState(block, &state, &unavailableLines) == SideMetadataResult::Success) &&
+            (state == expectedState);
+    }
+
+    // A lazy sweep may only change blocks while the mature sweep of its generation holds a release guard.
+    LxrCompletionCallbackResult RegisterSweep(LxrMatureSweepContinuation* continuation, void* context)
+    {
+        return continuation->RegisterSweep(static_cast<LxrLazyCompletionRegistration*>(context)) ==
+            LxrCompletionResult::Success
+            ? LxrCompletionCallbackResult::Success
+            : LxrCompletionCallbackResult::Failure;
+    }
+
+    LxrCompletionCallbackResult IgnoreOverallDrained(uint64_t, void*)
+    {
+        return LxrCompletionCallbackResult::Success;
     }
 }
 
@@ -165,6 +188,127 @@ extern "C" DLLEXPORT int32_t GC_ImmixBlockStateTest_Run()
         (blockEpoch != 0))
     {
         return 22;
+    }
+
+    // A mutator that fills every hole of a Reusable block leaves no free line. The lazy sweep after the next pause
+    // must then make the block Unmarked so its old holes stop counting as reusable.
+    constexpr uintptr_t FilledBlock = TestDataStart + ImmixBlockGeometry::BlockBytes;
+    constexpr uint8_t FilledUnavailableLines = 28;
+    result = blocks.TryAcquire(FilledBlock, Owner, ImmixBlockAcquireKind::MutatorFresh, &status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Updated))
+    {
+        return 23;
+    }
+    result = blocks.TryReturn(FilledBlock, Owner, &status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Updated))
+    {
+        return 24;
+    }
+    size_t reusableFreeLines = blocks.GetReusableFreeLines();
+    result = blocks.StartGcPause(&status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Updated))
+    {
+        return 25;
+    }
+    result = blocks.TryPromoteInPlace(FilledBlock, &status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Updated))
+    {
+        return 26;
+    }
+    result = blocks.Mark(FilledBlock, &status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Updated))
+    {
+        return 27;
+    }
+    result = blocks.SetReusable(FilledBlock, FilledUnavailableLines, &status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Updated))
+    {
+        return 28;
+    }
+    result = blocks.ReleaseGcPause(&status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Updated))
+    {
+        return 29;
+    }
+    if (blocks.GetReusableFreeLines() !=
+        reusableFreeLines + ImmixBlockGeometry::LinesPerBlock - FilledUnavailableLines)
+    {
+        return 30;
+    }
+
+    LxrLazyCompletionGenerationState completion;
+    LxrLazyCompletionRegistration decrements;
+    LxrLazyCompletionRegistration sweep;
+    LxrBlockReleaseGuard guard;
+    if ((completion.Initialize(1, RegisterSweep, IgnoreOverallDrained, &sweep, &decrements) !=
+            LxrCompletionResult::Success) ||
+        (completion.Seal(1) != LxrCompletionResult::Success) ||
+        (decrements.Complete() != LxrCompletionResult::Success) ||
+        (sweep.CreateReleaseGuard(&guard) != LxrCompletionResult::Success) ||
+        !guard.IsValid())
+    {
+        return 31;
+    }
+
+    LxrBlockReleaseGuard invalidGuard;
+    if (blocks.TryClearReusableLazily(FilledBlock, &invalidGuard, &status) != SideMetadataResult::InvalidArgument)
+    {
+        return 32;
+    }
+    result = blocks.TryAcquire(FilledBlock, Owner, ImmixBlockAcquireKind::MutatorReusable, &status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Updated))
+    {
+        return 33;
+    }
+    result = blocks.TryClearReusableLazily(FilledBlock, &guard, &status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Contended) ||
+        !HasState(blocks, FilledBlock, ImmixBlockState::Reusable))
+    {
+        return 34;
+    }
+    result = blocks.TryReturn(FilledBlock, Owner, &status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Updated))
+    {
+        return 35;
+    }
+    result = blocks.TryClearReusableLazily(FilledBlock, &guard, &status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Stale) ||
+        !HasState(blocks, FilledBlock, ImmixBlockState::Reusable))
+    {
+        return 36;
+    }
+    result = blocks.StartGcPause(&status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Updated))
+    {
+        return 37;
+    }
+    result = blocks.ReleaseGcPause(&status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Updated))
+    {
+        return 38;
+    }
+    result = blocks.TryClearReusableLazily(FilledBlock, &guard, &status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Updated) ||
+        !HasState(blocks, FilledBlock, ImmixBlockState::Unmarked) ||
+        (blocks.GetReusableFreeLines() != reusableFreeLines))
+    {
+        return 39;
+    }
+    result = blocks.TryClearReusableLazily(FilledBlock, &guard, &status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Unchanged))
+    {
+        return 40;
+    }
+    result = blocks.TryClearReusableLazily(TestDataStart, &guard, &status);
+    if (!IsSuccess(result, status, ImmixBlockOperationStatus::Updated) ||
+        !HasState(blocks, TestDataStart, ImmixBlockState::Unmarked) ||
+        (blocks.GetReusableFreeLines() != 0))
+    {
+        return 41;
+    }
+    if (sweep.Complete() != LxrCompletionResult::Success)
+    {
+        return 42;
     }
 
     blocks.Shutdown();

@@ -1202,6 +1202,27 @@ SideMetadataResult ImmixBlockManager::TrySetReusableLazily(
     {
         return SideMetadataResult::InvalidArgument;
     }
+    return TransitionLazily(block, ImmixBlockState::Reusable, unavailableLines, status);
+}
+
+SideMetadataResult ImmixBlockManager::TryClearReusableLazily(
+    uintptr_t block,
+    const LxrBlockReleaseGuard* guard,
+    ImmixBlockOperationStatus* status)
+{
+    if (status == nullptr || guard == nullptr || !guard->IsValid())
+    {
+        return SideMetadataResult::InvalidArgument;
+    }
+    return TransitionLazily(block, ImmixBlockState::Unmarked, 0, status);
+}
+
+SideMetadataResult ImmixBlockManager::TransitionLazily(
+    uintptr_t block,
+    ImmixBlockState desired,
+    uint8_t desiredUnavailableLines,
+    ImmixBlockOperationStatus* status)
+{
     *status = ImmixBlockOperationStatus::Contended;
     BlockOperationScope operation(this);
     if ((GetGlobalPhaseEpoch() & 1) == 0)
@@ -1243,10 +1264,14 @@ SideMetadataResult ImmixBlockManager::TrySetReusableLazily(
             // An allocator took the block in this epoch and put young objects in it. The pause counts them.
             *status = ImmixBlockOperationStatus::Stale;
         }
+        else if (desired == ImmixBlockState::Unmarked && state != ImmixBlockState::Reusable)
+        {
+            // Only a Reusable block has free lines to drop.
+            *status = ImmixBlockOperationStatus::Unchanged;
+        }
         else
         {
-            result = TransitionLocked(
-                block, state, unavailable, ImmixBlockState::Reusable, unavailableLines, status);
+            result = TransitionLocked(block, state, unavailable, desired, desiredUnavailableLines, status);
         }
     }
     SideMetadataResult unlocked = Unlock(block);

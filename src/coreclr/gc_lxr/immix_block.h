@@ -266,6 +266,12 @@ public:
         const LxrBlockReleaseGuard* guard,
         uint8_t unavailableLines,
         ImmixBlockOperationStatus* status);
+    // Mutator phase, inside a lazy sweep. Makes a Reusable block whose holes are all filled Unmarked, so its lines no
+    // longer count as reusable. The same owner and epoch rules as TrySetReusableLazily apply.
+    SideMetadataResult TryClearReusableLazily(
+        uintptr_t block,
+        const LxrBlockReleaseGuard* guard,
+        ImmixBlockOperationStatus* status);
 #endif
     SideMetadataResult PrepareForTrace(
         uintptr_t block,
@@ -376,6 +382,14 @@ private:
         ImmixBlockState desired,
         uint8_t desiredUnavailableLines,
         ImmixBlockOperationStatus* status);
+#ifdef LXR_ENABLE_LAZY_COMPLETION_COUNTER
+    // The shared body of TrySetReusableLazily and TryClearReusableLazily. The caller has checked the guard.
+    SideMetadataResult TransitionLazily(
+        uintptr_t block,
+        ImmixBlockState desired,
+        uint8_t desiredUnavailableLines,
+        ImmixBlockOperationStatus* status);
+#endif
     // Keeps the block counters in step with a change of the raw state byte of one block.
     void NoteRawStateChange(uint8_t oldRaw, uint8_t newRaw);
     size_t BeginBlockOperation() const;
