@@ -165,23 +165,9 @@ SatoriRegion* SatoriRegion::InitializeAt(SatoriPage* containingPage, size_t addr
 
     SatoriRegion* result = (SatoriRegion*)address;
 
-    committed = max(address, committed);
+    // The claim has committed what the region needs. (see SatoriPage::FormatClaimed)
+    _ASSERTE(committed >= address + offsetof(SatoriRegion, m_firstObject));
     used = max(address, used);
-
-    // Cover the first commit granule when a huge allocation left a page-aligned tail.
-    size_t minCommitted = address + MinCommitSize(regionSize);
-    if (committed < minCommitted)
-    {
-        size_t toCommit = minCommitted - committed;
-        if (!GCToOSInterface::VirtualCommit((void*)committed, toCommit))
-        {
-            // OOM
-            return nullptr;
-        }
-
-        containingPage->Heap()->IncBytesCommitted(toCommit);
-        committed = minCommitted;
-    }
 
     _ASSERTE(BITMAP_START * sizeof(size_t) == offsetof(SatoriRegion, m_firstObject) / sizeof(size_t) / 8);
 
@@ -778,7 +764,8 @@ SatoriRegion* SatoriRegion::NextInPage()
 }
 
 // What every region has committed from its start: the header, and the memory that its first allocations zero.
-// InitializeAt commits it, and nothing decommits it while the region is a region. (see TryDecommitAbove)
+// The claim commits it, and nothing decommits it while the region is a region. (see SatoriPage::FormatClaimed and TryDecommitAbove)
+// The exception is a region that AllocOnHeap allocates from, which nothing else uses: it commits only what it uses. (see TryDecommitTightAbove)
 // Regions are aligned to 2 MB, which the commit granularity divides, so this is the same from the start of any region.
 size_t SatoriRegion::MinCommitSize(size_t regionSize)
 {
@@ -787,8 +774,8 @@ size_t SatoriRegion::MinCommitSize(size_t regionSize)
 
 // Decommits what the region has committed above the address, rounded up to the commit granularity,
 // but not what every region keeps committed. (see MinCommitSize)
-// The finalization queue and the incremental relocation summary do that with their regions: a claimed region can come
-// committed beyond what they need.
+// The finalization queue does that with its regions: a claimed region can come
+// committed beyond what it needs.
 bool SatoriRegion::TryDecommitAbove(size_t address)
 {
     _ASSERTE(address >= (size_t)&m_syncBlock && address <= End());
@@ -798,7 +785,15 @@ bool SatoriRegion::TryDecommitAbove(size_t address)
         return false;
     }
 
-    // The decommit stays inside the last granule, above its start, at a multiple of the commit granularity, so the start of every granule
+    return TryDecommitFrom(decommitStart);
+}
+
+// Decommits what the region has committed from decommitStart.
+bool SatoriRegion::TryDecommitFrom(size_t decommitStart)
+{
+    _ASSERTE(decommitStart < m_committed);
+
+    // The decommit stays inside the last granule, above its start, so the start of every granule
     // of the region stays committed. A granule start is where the header of a region that was freed could have been, and a thread may still
     // be reading it. (see SatoriPage::EnterUnownedHeaderRead, and TryPopDrainOnly in SatoriQueue.h)
     _ASSERTE(decommitStart > End() - Satori::REGION_SIZE_GRANULARITY);
@@ -813,6 +808,54 @@ bool SatoriRegion::TryDecommitAbove(size_t address)
     }
 
     return false;
+}
+
+// For a region that AllocOnHeap allocates from. Such a region commits and decommits at HugeCommitGranularity: with THP the commit
+// granularity is the whole region, and Allocate would commit all of it. Its commit can be below MinCommitSize, since nothing else
+// allocates in it, and the GC does not look past its header. (it has generation -1)
+
+// How much of a blank region, from its start, its first allocation of the given size needs committed. (see CommitSizeForAlloc)
+size_t SatoriRegion::TightCommitSizeForAlloc(size_t allocSize)
+{
+    _ASSERTE(SatoriUtil::HugeCommitGranularity() % Satori::WATERMARK_UNIT == 0);
+    return ALIGN_UP(offsetof(SatoriRegion, m_firstObject) + allocSize + Satori::MIN_FREE_SIZE, SatoriUtil::HugeCommitGranularity());
+}
+
+// Commits the region up to the address, rounded up to HugeCommitGranularity, so that Allocate below the address has nothing to commit.
+bool SatoriRegion::TryCommitTightTo(size_t address)
+{
+    _ASSERTE(address <= End());
+    size_t commitEnd = ALIGN_UP(address, SatoriUtil::HugeCommitGranularity());
+    if (commitEnd <= m_committed)
+    {
+        return true;
+    }
+
+    size_t toCommit = commitEnd - m_committed;
+    if (!GCToOSInterface::VirtualCommit((void*)m_committed, toCommit))
+    {
+        return false;
+    }
+
+    m_containingPage->Heap()->IncBytesCommitted(toCommit);
+    m_committed = commitEnd;
+    return true;
+}
+
+// Decommits what the region has committed above the address, rounded up to HugeCommitGranularity, but not its header
+// or the start of a granule. (see TryDecommitFrom)
+bool SatoriRegion::TryDecommitTightAbove(size_t address)
+{
+    _ASSERTE(address >= (size_t)&m_firstObject && address <= End());
+    size_t granularity = SatoriUtil::HugeCommitGranularity();
+    size_t keep = ALIGN_UP(offsetof(SatoriRegion, m_firstObject), granularity);
+    size_t decommitStart = max(ALIGN_UP(address, granularity), End() - Satori::REGION_SIZE_GRANULARITY + keep);
+    if (decommitStart >= m_committed)
+    {
+        return false;
+    }
+
+    return TryDecommitFrom(decommitStart);
 }
 
 void SatoriRegion::TryCommit()
@@ -923,15 +966,19 @@ size_t SatoriRegion::HugeCommitSize(size_t regionSize, size_t size)
     _ASSERTE(SatoriUtil::HugeCommitGranularity() % Satori::WATERMARK_UNIT == 0);
     size_t commitSize = ALIGN_UP(HugeObjectOffset(regionSize, size) + size + Satori::MIN_FREE_SIZE, SatoriUtil::HugeCommitGranularity());
     _ASSERTE(commitSize <= regionSize);
+    // The object crosses into the last granule, so the first one is committed in full.
+    _ASSERTE(commitSize >= MinCommitSize(regionSize));
     return commitSize;
 }
 
 // The allocation starts at the first object and needs MIN_FREE_SIZE more committed after it, as AllocateDirty does.
+// Not less than what every region has committed. (see MinCommitSize)
 // The commit granularity is a whole number of watermark units.
 size_t SatoriRegion::CommitSizeForAlloc(size_t allocSize)
 {
     _ASSERTE(SatoriUtil::CommitGranularity() % Satori::WATERMARK_UNIT == 0);
-    return ALIGN_UP(offsetof(SatoriRegion, m_firstObject) + allocSize + Satori::MIN_FREE_SIZE, SatoriUtil::CommitGranularity());
+    size_t commitSize = ALIGN_UP(offsetof(SatoriRegion, m_firstObject) + allocSize + Satori::MIN_FREE_SIZE, SatoriUtil::CommitGranularity());
+    return max(commitSize, MinCommitSize(Satori::REGION_SIZE_GRANULARITY));
 }
 
 size_t SatoriRegion::AllocateHuge(size_t size, bool zeroInitialize)

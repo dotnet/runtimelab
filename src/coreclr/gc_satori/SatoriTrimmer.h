@@ -30,6 +30,7 @@
 #include "common.h"
 #include "../gc.h"
 #include "SatoriRegionQueue.h"
+#include "gcenv.os.h"
 
 class SatoriHeap;
 class SatoriRegion;
@@ -37,7 +38,8 @@ class SatoriRegion;
 class SatoriTrimmer
 {
 public:
-    SatoriTrimmer(SatoriHeap* heap);
+    void Initialize(SatoriHeap* heap);
+    void Start();
 
     void SetStopSuggested();
     void SetOkToRun();
@@ -54,8 +56,9 @@ private:
     static const int TRIMMER_STATE_RUNNING = 3;
 
     SatoriHeap*  m_heap;
-    GCEvent*     m_event;
-    GCGate*      m_sleepGate;
+    // the trimmer waits here while BLOCKED, until SetOkToRun
+    GCGate   m_blockedGate;
+    GCGate   m_sleepGate;
     size_t       m_lastGen2Count;
     volatile int m_state;
     volatile bool m_paused;

@@ -32,6 +32,7 @@
 #include "SatoriRegionQueue.h"
 #include "SatoriWorkList.h"
 #include "gcenv.os.h"
+#include "SatoriTrimmer.h"
 
 class SatoriHeap;
 class SatoriTrimmer;
@@ -93,7 +94,8 @@ public:
     void AssertTrimmerInactiveForMarker();
 #endif
 
-    void Initialize(SatoriHeap* heap);
+    bool Initialize(SatoriHeap* heap);
+    void StartTrimmer();
 
     void AddEphemeralRegion(SatoriRegion* region);
     void AddTenuredRegion(SatoriRegion* region);
@@ -218,7 +220,7 @@ private:
     uint8_t m_cardScanTicket;
 
     SatoriShardedWorkList* m_workList;
-    SatoriTrimmer* m_trimmer;
+    SatoriTrimmer m_trimmer;
 
     // regions owned by recycler
     SatoriShardedRegionQueue* m_ephemeralRegions;
@@ -236,7 +238,7 @@ private:
     SatoriShardedRegionQueue* m_relocatingRegions;
     SatoriShardedRegionQueue* m_relocationTargets[Satori::FREELIST_COUNT];
     SatoriShardedRegionQueue* m_relocatedRegions;
-    SatoriRegionQueue* m_relocatedToHigherGenRegions;
+    SatoriRegionQueue m_relocatedToHigherGenRegions;
 
     // store regions for concurrent sweep
     SatoriShardedRegionQueue* m_deferredSweepRegions;
@@ -385,7 +387,7 @@ private:
     int64_t m_osTicksPerMicro;
     int64_t m_timeStampTicksPerMilli;
 
-    GCGate* m_workerGate;
+    GCGate m_workerGate;
 
     // Idle workers poll this while spinning. Keep it on a cache line of its own, away from the counters
     // below, which are updated with interlocked operations. (the next field starts a new line)
@@ -440,14 +442,8 @@ private:
     bool m_isIncrementalRelocation;
     int m_incrSourceCount;
     int m_incrTargetCount;
-    SatoriRegion* m_incrSources[INCR_MAX_REGIONS];
-    SatoriRegion* m_incrTargets[INCR_MAX_REGIONS];
-    SatoriWorkList* m_recordedRefs;
+    SatoriWorkList m_recordedRefs;
     volatile int64_t m_incrRecordedRefs;
-    // which candidates (by index) are relocated, the recorded locations of the others are skipped
-    bool m_incrKeep[INCR_MAX_REGIONS + 1];
-    // how many references to each candidate were recorded (with duplicates)
-    volatile int64_t m_incrSourceRefs[INCR_MAX_REGIONS];
     // why recording was given up, 0 if not (see INCR_ABANDON_*)
     volatile int m_incrAbandonReason;
     size_t m_incrMaxRecordedRefs;
@@ -457,15 +453,11 @@ private:
     SatoriWorkChunk* m_incrSpill;
     // the last chunk in the chain of recorded chunks
     SatoriWorkChunk* m_incrRecordedLast;
-    IncrCopyRange m_incrCopyRanges[INCR_MAX_REGIONS];
     volatile int m_incrCopyRangeCount;
     volatile int m_incrCopyRangeClaim;
 
     // Selection was done for this GC, even if nothing was selected. Planning then decides how to relocate.
     bool m_incrSelectionDone;
-    // what the candidates were when selected
-    size_t m_incrSourceObjs[INCR_MAX_REGIONS];
-    size_t m_incrSourceBytes[INCR_MAX_REGIONS];
     size_t m_incrSelectedObjs;
     // the budget of the current GC in cost units, and what the kept candidates are estimated to cost.
     size_t m_incrUnitsBudget;
@@ -541,6 +533,48 @@ private:
     };
 
     IncrSourceShard* m_incrGen1Summary;
+
+    // The candidates of the current GC, and the scratch space of selection and planning.
+    // Allocated with the summary, thus null when the summary is. Only selection makes candidates, so nothing else
+    // looks at this without a summary. (see IncrStartSummarizing)
+    struct DECLSPEC_ALIGN(Satori::CACHE_LINE_GRANULARITY) IncrCandidates
+    {
+        // how many references to each candidate were recorded (with duplicates)
+        // Marking threads add to these, the rest is not used while marking. Still, it does not share cache lines with the rest.
+        volatile int64_t m_sourceRefs[INCR_MAX_REGIONS];
+        DECLSPEC_ALIGN(Satori::CACHE_LINE_GRANULARITY) SatoriRegion* m_sources[INCR_MAX_REGIONS];
+        SatoriRegion* m_targets[INCR_MAX_REGIONS];
+        // what the candidates were when selected
+        size_t m_sourceObjs[INCR_MAX_REGIONS];
+        size_t m_sourceBytes[INCR_MAX_REGIONS];
+        IncrCopyRange m_copyRanges[INCR_MAX_REGIONS];
+        // which candidates (by index) are relocated, the recorded locations of the others are skipped
+        bool m_keep[INCR_MAX_REGIONS + 1];
+
+        // Selection and planning run on one thread, one at a time: selection before marking, planning in the pause after it.
+        // Their temporaries would take a lot of stack.
+        union
+        {
+            struct
+            {
+                SatoriIncrEntry m_sources[INCR_MAX_REGIONS];
+                SatoriRegion* m_targets[INCR_MAX_REGIONS * 2];
+                SatoriRegion* m_sortedSources[INCR_MAX_REGIONS];
+                int m_shardTargets[INCR_MAX_SUMMARY_SHARDS][INCR_TARGET_BUCKETS];
+            } m_select;
+
+            struct
+            {
+                SatoriRegion* m_keep[INCR_MAX_REGIONS];
+                size_t m_keepCost[INCR_MAX_REGIONS];
+                size_t m_keepGain[INCR_MAX_REGIONS];
+                size_t m_keepRefs[INCR_MAX_REGIONS];
+                int m_keepIndex[INCR_MAX_REGIONS];
+            } m_plan;
+        } m_scratch;
+    };
+
+    IncrCandidates* m_incrCandidates;
 
 private:
     size_t Gen1RegionCount();

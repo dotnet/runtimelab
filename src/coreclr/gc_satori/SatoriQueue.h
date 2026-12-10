@@ -142,7 +142,6 @@ public:
     SatoriQueue(QueueKind kind) :
         m_kind(kind), m_lock(), m_head(), m_tail(), m_count()
     {
-        m_lock.Initialize();
     };
 
     void Push(T* item)

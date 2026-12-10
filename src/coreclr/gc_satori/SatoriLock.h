@@ -60,7 +60,7 @@ private:
     volatile uint16_t _wakeWatchDog;
     volatile size_t _owningThreadId;
 
-    GCGate* _gate;
+    GCGate _gate;
 
 private:
     static const uint16_t SpinCountNotInitialized = INT16_MIN;
@@ -98,13 +98,20 @@ private:
     static const uint32_t WaiterWatchdogTicks = 60;
 
 public:
+    SatoriLock() :
+        _state(0),
+        _spinCount(DefaultMinSpinCount),
+        _wakeWatchDog(0),
+        _owningThreadId(0),
+        _gate()
+    {
+    }
+
+    // For a lock in raw storage, whose constructor has not run. A constructed lock must not be initialized again:
+    // the gate may own OS resources. (see GCGate)
     void Initialize()
     {
-        _state = 0;
-        _spinCount = DefaultMinSpinCount;
-        _wakeWatchDog = 0;
-        _owningThreadId = 0;
-        _gate = new (nothrow) GCGate();
+        new (this) SatoriLock();
     }
 
     FORCEINLINE

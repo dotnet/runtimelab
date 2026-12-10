@@ -33,17 +33,13 @@
 
 #include "SatoriUtil.h"
 
+class SatoriAllocator;
+
 class SatoriHandlePartitioner
 {
 public:
-    static void Initialize()
-    {
-        // A partition for every processor, as there is a handle table for every processor (see getNumberOfSlots).
-        // Fewer partitions would make more threads share a handle table and contend in its handle cache.
-        // DOTNET_GCHeapCount does not apply.
-        s_partitionCount = (int)GCToOSInterface::GetTotalProcessorCount();
-        s_scanTickets = new (nothrow) uint8_t[s_partitionCount]{};
-    }
+    // Returns false if out of memory.
+    static bool Initialize(SatoriAllocator* allocator);
 
     static void StartNextScan()
     {

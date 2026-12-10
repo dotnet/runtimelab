@@ -39,17 +39,20 @@
 #include "SatoriRegion.h"
 #include "SatoriRegion.inl"
 
-SatoriTrimmer::SatoriTrimmer(SatoriHeap* heap)
+void SatoriTrimmer::Initialize(SatoriHeap* heap)
 {
     m_lastGen2Count = 0;
     m_heap  = heap;
     m_state = TRIMMER_STATE_STOPPED;
+    m_paused = false;
 
-    m_event = new (nothrow) GCEvent;
-    m_event->CreateAutoEventNoThrow(false);
+    new (&m_blockedGate) GCGate();
+    new (&m_sleepGate) GCGate();
+}
 
-    m_sleepGate = new (nothrow) GCGate();
-
+// Starts the trimmer thread, if trimming is enabled. (see SatoriGC::Initialize)
+void SatoriTrimmer::Start()
+{
     if (SatoriUtil::IsTrimmingEnabled())
     {
         GCToEEInterface::CreateThread(LoopFn, this, false, "Satori GC Trimmer Thread");
@@ -65,13 +68,13 @@ static bool CanDecommitGranules()
 void SatoriTrimmer::Pause(int msec)
 {
     m_paused = true;
-    m_sleepGate->TimedWait(msec);
+    m_sleepGate.TimedWait(msec);
     m_paused = false;
 }
 
 void SatoriTrimmer::Unpause()
 {
-    m_sleepGate->WakeOne();
+    m_sleepGate.WakeOne();
 }
 
 void SatoriTrimmer::LoopFn(void* inst)
@@ -377,7 +380,15 @@ void SatoriTrimmer::StopAndWait()
 
             if (Interlocked::CompareExchange(&m_state, TRIMMER_STATE_BLOCKED, state) == state)
             {
-                m_event->Wait(INFINITE, false);
+                // The gate can wake spuriously, so wait until the state changes. SetOkToRun changes the state
+                // (interlocked) before it opens the gate, and Wait closes the gate after waking. The fence orders
+                // that close before the read of the state, so if the read still sees BLOCKED, the open comes
+                // after the close and the next Wait passes.
+                do
+                {
+                    m_blockedGate.Wait();
+                    MemoryBarrier();
+                } while (VolatileLoad(&m_state) == TRIMMER_STATE_BLOCKED);
             }
             continue;
         case TRIMMER_STATE_RUNNING:
@@ -397,9 +408,10 @@ void SatoriTrimmer::SetOkToRun()
         switch (state)
         {
         case TRIMMER_STATE_BLOCKED:
-            // trimmer can't get out of BLOCKED by itself, ordinary assignment is ok
-            m_state = TRIMMER_STATE_OK_TO_RUN;
-            m_event->Set();
+            // trimmer can't get out of BLOCKED by itself, so no CAS is needed, but the change must be fenced
+            // before the gate opens. (see StopAndWait)
+            Interlocked::Exchange(&m_state, TRIMMER_STATE_OK_TO_RUN);
+            m_blockedGate.WakeOne();
             return;
         case TRIMMER_STATE_STOPPED:
             if (Interlocked::CompareExchange(&m_state, TRIMMER_STATE_OK_TO_RUN, state) == state)

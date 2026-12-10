@@ -171,9 +171,9 @@ private:
     int32_t m_counts[recording ? INCR_MAX_REGIONS : 1];
 };
 
-void SatoriRecycler::Initialize(SatoriHeap* heap)
+bool SatoriRecycler::Initialize(SatoriHeap* heap)
 {
-    m_workerGate = new (nothrow) GCGate();
+    new (&m_workerGate) GCGate();
     m_gateSignaled = 0;
     m_workerWoken = 0;
     m_activeWorkers= 0;
@@ -186,36 +186,51 @@ void SatoriRecycler::Initialize(SatoriHeap* heap)
     m_timeStampTicksPerMilli = SatoriUtil::GetTimeStampFrequency() / 1000;
 
     m_heap = heap;
-    m_trimmer = new (nothrow) SatoriTrimmer(heap);
+    SatoriAllocator* allocator = heap->Allocator();
 
-    m_ephemeralRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::RecyclerEphemeral, 2);
-    m_ephemeralFinalizationTrackingRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::RecyclerEphemeralFinalizationTracking, 4);
-    m_tenuredRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::RecyclerTenured, 4);
-    m_tenuredFinalizationTrackingRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::RecyclerTenuredFinalizationTracking, 8);
+    m_ephemeralRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerEphemeral, 2);
+    m_ephemeralFinalizationTrackingRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerEphemeralFinalizationTracking, 4);
+    m_tenuredRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerTenured, 4);
+    m_tenuredFinalizationTrackingRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerTenuredFinalizationTracking, 8);
 
-    m_finalizationPendingRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::RecyclerFinalizationPending, 8);
+    m_finalizationPendingRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerFinalizationPending, 8);
 
-    m_stayingRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::RecyclerStaying, 2);
-    m_relocatingRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::RecyclerRelocating, 2);
-    m_relocatedRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::RecyclerRelocated, 4);
-    m_relocatedToHigherGenRegions = SatoriRegionQueue::AllocAligned(QueueKind::RecyclerRelocatedToHigherGen);
+    m_stayingRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerStaying, 2);
+    m_relocatingRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerRelocating, 2);
+    m_relocatedRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerRelocated, 4);
+    new (&m_relocatedToHigherGenRegions) SatoriRegionQueue(QueueKind::RecyclerRelocatedToHigherGen);
 
     for (int i = 0; i < Satori::FREELIST_COUNT; i++)
     {
         int processorsPerShard = (i < 4) ? 8 : 4;
-        m_relocationTargets[i] = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::RecyclerRelocationTarget, processorsPerShard);
+        m_relocationTargets[i] = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerRelocationTarget, processorsPerShard);
     }
 
-    m_deferredSweepRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::RecyclerDeferredSweep, 4);
+    m_deferredSweepRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerDeferredSweep, 4);
     m_deferredSweepCount = 0;
     m_gen1AddedSinceLastCollection = 0;
     m_gen2AddedSinceLastCollection = 0;
 
-    m_reusableRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::RecyclerReusable, 4);
-    m_ephemeralWithUnmarkedDemoted = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::RecyclerDemoted, 8);
-    m_reusableRegionsAlternate = SatoriShardedRegionQueue::AllocAlignedForProcessors(QueueKind::RecyclerReusable, 4);
+    m_reusableRegions = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerReusable, 4);
+    m_ephemeralWithUnmarkedDemoted = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerDemoted, 8);
+    m_reusableRegionsAlternate = SatoriShardedRegionQueue::AllocAlignedForProcessors(allocator, QueueKind::RecyclerReusable, 4);
 
-    m_workList = SatoriShardedWorkList::AllocAlignedForProcessors(4);
+    m_workList = SatoriShardedWorkList::AllocAlignedForProcessors(allocator, 4);
+    if (!m_ephemeralRegions || !m_ephemeralFinalizationTrackingRegions || !m_tenuredRegions || !m_tenuredFinalizationTrackingRegions ||
+        !m_finalizationPendingRegions || !m_stayingRegions || !m_relocatingRegions || !m_relocatedRegions || !m_deferredSweepRegions ||
+        !m_reusableRegions || !m_ephemeralWithUnmarkedDemoted || !m_reusableRegionsAlternate || !m_workList)
+    {
+        return false;
+    }
+
+    for (int i = 0; i < Satori::FREELIST_COUNT; i++)
+    {
+        if (!m_relocationTargets[i])
+        {
+            return false;
+        }
+    }
+
     InitializeIncrementalRelocation();
 
     m_gcState = GC_STATE_NONE;
@@ -292,6 +307,14 @@ void SatoriRecycler::Initialize(SatoriHeap* heap)
     // Publish the initial barrier state to the barriers, as the blocking collection does.
     // Nothing runs managed code yet, as if EE was suspended.
     ToggleWriteBarrier(m_barrierState, /* eeSuspended */ true);
+
+    m_trimmer.Initialize(heap);
+    return true;
+}
+
+void SatoriRecycler::StartTrimmer()
+{
+    m_trimmer.Start();
 }
 
 void SatoriRecycler::ShutDown()
@@ -358,7 +381,7 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
             while (now < limit);
 
             // Wait returns true if was woken up.
-            if (!recycler->m_workerGate->TimedWait(10000))
+            if (!recycler->m_workerGate.TimedWait(10000))
             {
                 // we timed out (very rare case)
                 // we did not consume the wake, but there could be no more workers sleeping.
@@ -753,7 +776,7 @@ void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
         }
         FIRE_EVENT(GCTriggered, (uint32_t)reason);
 
-        m_trimmer->SetStopSuggested();
+        m_trimmer.SetStopSuggested();
 
         // Here we have a short window when other threads may notice that gc is in progress,
         // but will find no helping opportunities until we set m_condemnedGeneration.
@@ -1339,7 +1362,7 @@ void SatoriRecycler::AskForHelp()
         {
             // wake can fold with other wakes, but the presence of wake ensures that something will wake up and check for work.
             // except if a worker times out and exits, which is very rare, then we may have noone to wake.
-            m_workerGate->WakeOne();
+            m_workerGate.WakeOne();
         }
     }
 
@@ -1463,7 +1486,7 @@ bool SatoriRecycler::IsBlockingPhase()
 void SatoriRecycler::WaitForTrimmerToStop()
 {
     _ASSERTE(IsBlockingPhase());
-    m_trimmer->WaitForStop();
+    m_trimmer.WaitForStop();
 }
 
 //TUNING: We use a very simplistic approach for GC triggering here.
@@ -1838,7 +1861,7 @@ void SatoriRecycler::BlockingCollectImpl()
     // The GC asked the trimmer to stop when it started, but only the conservative mode waits for it to stop. In the precise mode
     // the trimmer can be between claiming a run of granules and publishing it, and the verification below would report the claimed granules.
     // The stop was requested before the GC's work, so the trimmer is not going to start anything else before the verification.
-    m_trimmer->WaitForStop();
+    m_trimmer.WaitForStop();
 #endif
 
 #if _DEBUG
@@ -1851,7 +1874,7 @@ void SatoriRecycler::BlockingCollectImpl()
     // This counts as GC work, same as in the stock GC.
     if (m_forceTrim)
     {
-        m_trimmer->TrimNow();
+        m_trimmer.TrimNow();
     }
 
     bool walkHeapForDiagnostics = m_forceBlocking && m_condemnedGeneration == max_generation &&
@@ -1969,7 +1992,7 @@ void SatoriRecycler::BlockingCollectImpl()
     // The handshake with the trimmer relies on no GC starting between m_gcState = GC_STATE_NONE above and this call: a GC that started
     // before it would have its stop request undone here, and in the conservative mode it would mark while the trimmer frees regions.
     // That holds because the EE is still suspended here and every GC starts from a thread in the cooperative mode.
-    m_trimmer->SetOkToRun();
+    m_trimmer.SetOkToRun();
 
     m_gcNextTimeTarget = GetNowMillis() + SatoriUtil::GcRate();
 }
@@ -2277,7 +2300,7 @@ void SatoriRecycler::MarkFnConcurrent(PTR_PTR_Object ppObject, ScanContext* sc, 
         }
 
         // In the conservative mode the ref may be stale, and point into a region that is not in use: in the cache,
-        // holding work chunks, the finalization queue or the incremental relocation summary, or not given out yet.
+        // holding work chunks, the finalization queue or what AllocOnHeap allocates, or not given out yet.
         // Such a region has generation -1 and nothing to mark.
         // The region that we have found stays what it is while we mark: regions are not split, and in the conservative mode
         // no region is freed into the free granules while a thread scans a stack (see SatoriAllocator::FreeToBitmap).
@@ -2338,7 +2361,7 @@ void SatoriRecycler::MarkFnConcurrent(PTR_PTR_Object ppObject, ScanContext* sc, 
 // of the stop and SetOkToRun.
 void SatoriRecycler::AssertTrimmerInactiveForMarker()
 {
-    _ASSERTE(!m_trimmer->IsActive());
+    _ASSERTE(!m_trimmer.IsActive());
 }
 #endif
 
@@ -5109,9 +5132,10 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
             // These objects are the only thing in the target that needs its references updated.
             int index = Interlocked::Increment(&m_incrCopyRangeCount) - 1;
             _ASSERTE(index < INCR_MAX_REGIONS);
-            m_incrCopyRanges[index].m_region = relocationTarget;
-            m_incrCopyRanges[index].m_start = dstOrig;
-            m_incrCopyRanges[index].m_end = dst;
+            IncrCopyRange& range = m_incrCandidates->m_copyRanges[index];
+            range.m_region = relocationTarget;
+            range.m_start = dstOrig;
+            range.m_end = dst;
         }
 
         if (relocationIsPromotion)
@@ -5121,7 +5145,7 @@ void SatoriRecycler::RelocateRegion(SatoriRegion* relocationSource)
             //     of collectible objects - the allocator is promoted as well.
             _ASSERTE(m_promoteAllRegions);
             relocationTarget->AcceptedPromotedObjects() = true;
-            m_relocatedToHigherGenRegions->Push(relocationSource);
+            m_relocatedToHigherGenRegions.Push(relocationSource);
         }
         else
         {
@@ -5490,7 +5514,7 @@ void SatoriRecycler::Update()
 {
     // if we ended up not moving anything, this is no longer a relocating GC.
     m_isRelocating = m_relocatedRegions->Count() > 0 ||
-        m_relocatedToHigherGenRegions->Count() > 0;
+        m_relocatedToHigherGenRegions.Count() > 0;
 
     m_CurrentGcInfo->m_compaction = m_isRelocating;
 
@@ -5525,7 +5549,7 @@ void SatoriRecycler::Update()
     }
 
     // the promoted-region drain above is lock-free
-    m_relocatedToHigherGenRegions->ResetAfterUnsafeDrain();
+    m_relocatedToHigherGenRegions.ResetAfterUnsafeDrain();
 
     // regions must me updated 
     // after updating through cards since region update may change generations
@@ -5745,7 +5769,7 @@ void SatoriRecycler::UpdatePointersInObjectRanges()
 void SatoriRecycler::UpdatePointersInPromotedObjects()
 {
     SatoriRegion* curRegion;
-    while ((curRegion = m_relocatedToHigherGenRegions->TryPopDrainOnly()))
+    while ((curRegion = m_relocatedToHigherGenRegions.TryPopDrainOnly()))
     {
         m_promoteAllRegions ?
             curRegion->UpdatePointersInPromotedObjects<true>():
@@ -6002,7 +6026,7 @@ void SatoriRecycler::DrainDeferredSweepQueue()
 
     if (SatoriUtil::IsConservativeMode())
     {
-        m_trimmer->WaitForStop();
+        m_trimmer.WaitForStop();
     }
 }
 
@@ -6112,7 +6136,7 @@ bool SatoriRecycler::DrainDeferredSweepQueueConcurrent(int64_t deadline)
     // The thread must see every free that the sweep did, so that it cannot find a region that is gone. (see SatoriAllocator::FreeToBitmap)
     int cycles = 0;
     while (VolatileLoad(&m_deferredSweepCount) ||
-        (SatoriUtil::IsConservativeMode() && m_trimmer->IsActive()))
+        (SatoriUtil::IsConservativeMode() && m_trimmer.IsActive()))
     {
         // user threads should not wait, just say we have more work
         if (!isWorkerGCThread)
@@ -6128,7 +6152,7 @@ bool SatoriRecycler::DrainDeferredSweepQueueConcurrent(int64_t deadline)
     }
 
     _ASSERTE(m_deferredSweepCount == 0 &&
-        (!SatoriUtil::IsConservativeMode() || !m_trimmer->IsActive()));
+        (!SatoriUtil::IsConservativeMode() || !m_trimmer.IsActive()));
 
     return false;
 }

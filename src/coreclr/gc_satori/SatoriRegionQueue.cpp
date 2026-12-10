@@ -31,6 +31,7 @@
 #include "SatoriRegionQueue.h"
 #include "SatoriLock.h"
 #include "SatoriUtil.h"
+#include "SatoriAllocator.h"
 #include "SatoriRegion.h"
 #include "SatoriRegion.inl"
 #include "SatoriPage.inl"
@@ -140,31 +141,11 @@ SatoriRegion* SatoriRegionQueue::TryPopFitting(size_t minFree, size_t maxScan)
     return result;
 }
 
-SatoriRegionQueue* SatoriRegionQueue::AllocAligned(QueueKind kind)
-{
-    const size_t align = alignof(SatoriRegionQueue);
-
-#ifdef _MSC_VER
-    void* buffer = _aligned_malloc(sizeof(SatoriRegionQueue), align);
-#else
-    void* buffer = malloc(sizeof(SatoriRegionQueue) + align);
-    buffer = (void*)ALIGN_UP((size_t)buffer, align);
-#endif
-    return new(buffer)SatoriRegionQueue(kind);
-}
-
-SatoriShardedRegionQueue* SatoriShardedRegionQueue::AllocAligned(QueueKind kind, size_t shardCount)
+SatoriShardedRegionQueue* SatoriShardedRegionQueue::AllocAligned(SatoriAllocator* allocator, QueueKind kind, size_t shardCount)
 {
     _ASSERTE(shardCount > 0 && (shardCount & (shardCount - 1)) == 0);
-    const size_t align = alignof(SatoriShardedRegionQueue);
     const size_t size = offsetof(SatoriShardedRegionQueue, m_shards) + shardCount * sizeof(SatoriRegionQueue);
-
-#ifdef _MSC_VER
-    void* buffer = _aligned_malloc(size, align);
-#else
-    void* buffer = malloc(size + align);
-    buffer = (void*)ALIGN_UP((size_t)buffer, align);
-#endif
-    return new(buffer)SatoriShardedRegionQueue(kind, shardCount);
+    void* buffer = allocator->AllocOnHeapAligned(size, alignof(SatoriShardedRegionQueue));
+    return buffer ? new(buffer)SatoriShardedRegionQueue(kind, shardCount) : nullptr;
 }
 

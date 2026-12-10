@@ -64,12 +64,14 @@ public:
     void ResetCardsForEphemeral();
 
     bool TryDecommitAbove(size_t address);
+    bool TryCommitTightTo(size_t address);
+    bool TryDecommitTightAbove(size_t address);
     void TryCommit();
 
     void ZeroInitAndLink(SatoriRegion* prev);
 
     static size_t RegionSizeForAlloc(size_t allocSize);
-    // How much of a region of the given size, from its start, is always committed. (see InitializeAt)
+    // How much of a region of the given size, from its start, is always committed. (see SatoriPage::FormatClaimed)
     static size_t MinCommitSize(size_t regionSize);
     // Where AllocateHuge places a huge object of the given size in a blank region of the given size, from the start of the region.
     static size_t HugeObjectOffset(size_t regionSize, size_t size);
@@ -78,6 +80,8 @@ public:
     static size_t HugeCommitSize(size_t regionSize, size_t size);
     // How much of a blank region, from its start, its first allocation of the given size needs committed. (see AllocateDirty)
     static size_t CommitSizeForAlloc(size_t allocSize);
+    // Same, at HugeCommitGranularity, for a region that AllocOnHeap allocates from. (see TryCommitTightTo)
+    static size_t TightCommitSizeForAlloc(size_t allocSize);
 
     size_t GetAllocStart();
     size_t GetAllocRemaining();
@@ -500,6 +504,7 @@ private:
 
 private:
     static size_t CurrentStackDepth();
+    bool TryDecommitFrom(size_t decommitStart);
     size_t ComputeTlgcWindow();
     size_t ComputeTlgcAllocEnd(size_t minAllocSize, size_t allocBytes);
     size_t ParseableBitmapLimit();

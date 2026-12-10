@@ -51,8 +51,13 @@ enum AllocationTickKind
 class SatoriAllocator
 {
 public:
-    void Initialize(SatoriHeap* heap);
+    bool Initialize(SatoriHeap* heap);
     Object* Alloc(SatoriAllocationContext* context, size_t size, uint32_t flags);
+
+    // Zeroed memory for GC data that lives as long as the process. It is never freed. Returns nullptr if out of memory.
+    void* AllocOnHeap(size_t size);
+    // Same as AllocOnHeap, aligned to the given alignment. (a power of 2)
+    void* AllocOnHeapAligned(size_t size, size_t alignment);
 
     // A region with at least commitSize bytes from its start committed, (a whole number of watermark units) for the memory that
     // its first use needs. The claim commits that before it publishes the region, and a failed commit gives the claim back,
@@ -94,6 +99,8 @@ private:
     SatoriRegion* m_largeRegion;
     SatoriRegion* m_pinnedRegion;
     SatoriRegion* m_immortalRegion;
+    // the region that AllocOnHeap allocates from. Protected by m_onHeapAllocLock.
+    SatoriRegion* m_onHeapRegion;
 
     int m_smallAllocatedBytesCounterCount;
 
@@ -111,6 +118,10 @@ private:
 
     DECLSPEC_ALIGN(64)
     SatoriLock m_pinnedAllocLock;
+
+    // Serializes AllocOnHeap. Taken like the allocation locks, it is held while getting a region.
+    DECLSPEC_ALIGN(64)
+    SatoriLock m_onHeapAllocLock;
 
     // Work chunks are added by one thread at a time (see AddMoreWorkChunks), the others wait for it by polling.
     // Thus nobody may ask for a work chunk while holding what the refilling thread needs to get a region.

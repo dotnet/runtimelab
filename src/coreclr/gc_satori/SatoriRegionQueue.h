@@ -35,6 +35,7 @@
 #include "SatoriQueue.h"
 
 class SatoriRegion;
+class SatoriAllocator;
 
 class SatoriRegionQueue : public SatoriQueue<SatoriRegion>
 {
@@ -45,8 +46,6 @@ public:
     SatoriRegion* TryDequeueIfHasFreeSpaceInTopBucket();
     // Takes the first of the first maxScan regions that can serve an allocation of minFree bytes, if any.
     SatoriRegion* TryPopFitting(size_t minFree, size_t maxScan);
-
-    static SatoriRegionQueue* AllocAligned(QueueKind kind);
 };
 
 // A region queue partitioned into N (power of 2) SatoriRegionQueue shards to reduce contention.
@@ -115,7 +114,8 @@ public:
         }
     }
 
-    static SatoriShardedRegionQueue* AllocAligned(QueueKind kind, size_t shardCount);
+    // in memory from AllocOnHeap, never freed. Returns nullptr if out of memory.
+    static SatoriShardedRegionQueue* AllocAligned(SatoriAllocator* allocator, QueueKind kind, size_t shardCount);
 
     static size_t ShardCountForProcessors(int processorsPerShard)
     {
@@ -124,9 +124,9 @@ public:
         return SatoriUtil::RoundUpPwr2((processorCount + processorsPerShard - 1) / processorsPerShard);
     }
 
-    static SatoriShardedRegionQueue* AllocAlignedForProcessors(QueueKind kind, int processorsPerShard)
+    static SatoriShardedRegionQueue* AllocAlignedForProcessors(SatoriAllocator* allocator, QueueKind kind, int processorsPerShard)
     {
-        return AllocAligned(kind, ShardCountForProcessors(processorsPerShard));
+        return AllocAligned(allocator, kind, ShardCountForProcessors(processorsPerShard));
     }
 
     void Push(SatoriRegion* item)

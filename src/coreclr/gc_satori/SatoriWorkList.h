@@ -31,6 +31,8 @@
 #include "../gc.h"
 #include "SatoriWorkChunk.h"
 
+class SatoriAllocator;
+
 #if _DEBUG
 #define COUNT_CHUNKS
 #endif
@@ -49,24 +51,6 @@ public:
 #ifdef COUNT_CHUNKS
         m_count = 0;
 #endif
-    }
-
-    static SatoriWorkList* AllocAligned()
-    {
-        const size_t align =
-#if defined(TARGET_AMD64)
-            64;
-#else
-            128;
-#endif
-
-#ifdef _MSC_VER
-        void* buffer = _aligned_malloc(sizeof(SatoriWorkList), align);
-#else
-        void* buffer = malloc(sizeof(SatoriWorkList) + align);
-        buffer = (void*)ALIGN_UP((size_t)buffer, align);
-#endif
-        return new(buffer)SatoriWorkList();
     }
 
     bool IsEmpty()
@@ -169,11 +153,12 @@ public:
         return SatoriUtil::RoundUpPwr2((size_t)max(1, desiredShards));
     }
 
-    static SatoriShardedWorkList* AllocAligned(size_t shardCount);
+    // in memory from AllocOnHeap, never freed. Returns nullptr if out of memory.
+    static SatoriShardedWorkList* AllocAligned(SatoriAllocator* allocator, size_t shardCount);
 
-    static SatoriShardedWorkList* AllocAlignedForProcessors(int processorsPerShard)
+    static SatoriShardedWorkList* AllocAlignedForProcessors(SatoriAllocator* allocator, int processorsPerShard)
     {
-        return AllocAligned(ShardCountForProcessors(processorsPerShard));
+        return AllocAligned(allocator, ShardCountForProcessors(processorsPerShard));
     }
 
     void Push(SatoriWorkChunk* item)

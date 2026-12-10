@@ -30,6 +30,8 @@
 #include "../env/gcenv.os.h"
 
 #include "SatoriHandlePartitioner.h"
+#include "SatoriRegion.h"
+#include "SatoriAllocator.h"
 
 // static
 int SatoriHandlePartitioner::s_partitionCount;
@@ -39,6 +41,18 @@ uint8_t* SatoriHandlePartitioner::s_scanTickets;
 uint8_t SatoriHandlePartitioner::s_currentTicket;
 //static
 uint8_t SatoriHandlePartitioner::s_completedTicket;
+
+// static
+bool SatoriHandlePartitioner::Initialize(SatoriAllocator* allocator)
+{
+    // A partition for every processor, as there is a handle table for every processor (see getNumberOfSlots).
+    // Fewer partitions would make more threads share a handle table and contend in its handle cache.
+    // DOTNET_GCHeapCount does not apply.
+    s_partitionCount = (int)GCToOSInterface::GetTotalProcessorCount();
+    // zeroed
+    s_scanTickets = (uint8_t*)allocator->AllocOnHeap(s_partitionCount);
+    return s_scanTickets != nullptr;
+}
 
 // A thread puts its new handles in one partition for a run of this many handles, then moves to another partition.
 // Every partition is scanned by one GC thread, so spreading the handles of a thread over the partitions lets the GC

@@ -195,7 +195,7 @@ bool SatoriLock::EnterSlow(bool noBlock, int64_t deadline)
         {
             int64_t left = deadline - SatoriUtil::GetTimeStamp();
             int timeoutMs = left > 0 ? (int)min(left * 1000 / SatoriUtil::GetTimeStampFrequency() + 1, (int64_t)INT32_MAX) : 0;
-            if (timeoutMs == 0 || !_gate->TimedWait(timeoutMs))
+            if (timeoutMs == 0 || !_gate.TimedWait(timeoutMs))
             {
                 // timed out: still counted, and no wake was taken
                 return GiveUpWaiting(/* registered */ true, /* heldWake */ false);
@@ -203,7 +203,7 @@ bool SatoriLock::EnterSlow(bool noBlock, int64_t deadline)
         }
         else
         {
-            _gate->Wait();
+            _gate.Wait();
         }
 
         _ASSERTE(_state >= WaiterCountIncrement);
@@ -294,7 +294,7 @@ void SatoriLock::AwakeWaiterIfNeeded()
                     _wakeWatchDog = GetTickCount();
                 }
 
-                _gate->WakeOne();
+                _gate.WakeOne();
                 return;
             }
         }

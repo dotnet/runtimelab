@@ -70,7 +70,7 @@ static const double INCR_FIT_UNITS_SCALE = 1000000;
 
 void SatoriRecycler::InitializeIncrementalRelocation()
 {
-    m_recordedRefs = SatoriWorkList::AllocAligned();
+    new (&m_recordedRefs) SatoriWorkList();
     m_incrRecording = false;
     m_isIncrementalRelocation = false;
     m_incrSourceCount = 0;
@@ -78,7 +78,6 @@ void SatoriRecycler::InitializeIncrementalRelocation()
     m_incrRecordedRefs = 0;
     m_incrAbandonReason = 0;
     m_incrMaxRecordedRefs = 0;
-    memset(m_incrKeep, 0, sizeof(m_incrKeep));
     m_incrSpillLock.Initialize();
     m_incrSpill = nullptr;
     m_incrRecordedLast = nullptr;
@@ -105,6 +104,7 @@ void SatoriRecycler::InitializeIncrementalRelocation()
     m_incrRootsDoneTicks = 0;
     m_incrSummary = nullptr;
     m_incrGen1Summary = nullptr;
+    m_incrCandidates = nullptr;
     m_incrSummaryShardCount = 0;
     // The summary is allocated when low latency mode is first seen. (see IncrStartSummarizing)
     if (SatoriUtil::IsIncrementalRelocation() && SatoriUtil::IsLowLatencyMode())
@@ -406,36 +406,27 @@ void SatoriRecycler::IncrSummarizeGen1Region(SatoriRegion* region)
 // From then on it is kept up in all modes, since the latency mode can change back.
 // Regions that entered the queues before that are not in the summary until Gen2 is rebuilt. That only makes fewer
 // sources and targets known, and counts less backlog, thus relocation does less, not more.
-// If there is no memory for it, the next GC tries again.
+// What selection and planning keep about the candidates is allocated with it.
+// If there is no memory for these, the next GC tries again.
 void SatoriRecycler::IncrStartSummarizing()
 {
     _ASSERTE(m_incrSummary == nullptr);
 
-    // The Gen1 summary follows the Gen2 one.
+    // The Gen1 summary follows the Gen2 one, and the candidates follow both.
+    // All are cache line aligned and sized, thus so is every part.
     int shardCount = min(INCR_MAX_SUMMARY_SHARDS, max(1, (int)GCToEEInterface::GetCurrentProcessCpuCount()));
     size_t summarySize = (sizeof(IncrSummaryShard) + sizeof(IncrSourceShard)) * shardCount;
-    // The shards are aligned to cache lines, and an allocation in a region is not: it starts after the sync block of an object.
-    size_t allocSize = summarySize + Satori::CACHE_LINE_GRANULARITY;
 
-    // The summary lives as long as the process, so, like the finalization queue, it is in a region at the highest free granules of a page.
-    // The claim commits what we need before it publishes the region, and gives the granules back if it cannot.
-    SatoriRegion* region = m_heap->Allocator()->GetRegionLongLived(
-        SatoriRegion::RegionSizeForAlloc(allocSize), SatoriRegion::CommitSizeForAlloc(allocSize));
-    if (region == nullptr)
+    // These live as long as the process. Zeroed is the initial state.
+    void* summary = m_heap->Allocator()->AllocOnHeapAligned(summarySize + sizeof(IncrCandidates), Satori::CACHE_LINE_GRANULARITY);
+    if (summary == nullptr)
     {
         return;
     }
 
-    // Nothing is left to commit, so this cannot fail. Zeroed is the initial state.
-    size_t chunk = region->Allocate(allocSize, /*zeroInitialize*/ true);
-    _ASSERTE(chunk != 0);
-    size_t summary = ALIGN_UP(chunk, Satori::CACHE_LINE_GRANULARITY);
-
-    // The region could come committed beyond what we need.
-    region->TryDecommitAbove(summary + summarySize);
-
     m_incrSummaryShardCount = shardCount;
-    m_incrGen1Summary = (IncrSourceShard*)(summary + sizeof(IncrSummaryShard) * shardCount);
+    m_incrCandidates = (IncrCandidates*)((size_t)summary + summarySize);
+    m_incrGen1Summary = (IncrSourceShard*)((size_t)summary + sizeof(IncrSummaryShard) * shardCount);
     m_incrSummary = (IncrSummaryShard*)summary;
 }
 
@@ -490,15 +481,16 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
         return;
     }
 
-    _ASSERTE(m_recordedRefs->IsEmpty());
+    _ASSERTE(m_recordedRefs.IsEmpty());
     m_incrRecordedLast = nullptr;
     m_incrRecordedRefs = 0;
     m_incrAbandonReason = 0;
     m_incrCopyRangeCount = 0;
     m_incrCopyRangeClaim = 0;
 
-    IncrEntry sources[INCR_MAX_REGIONS];
-    SatoriRegion* targets[INCR_MAX_REGIONS * 2];
+    IncrCandidates& candidates = *m_incrCandidates;
+    IncrEntry* sources = candidates.m_scratch.m_select.m_sources;
+    SatoriRegion** targets = candidates.m_scratch.m_select.m_targets;
     int sourceCount = 0;
     int targetCount = 0;
     size_t eligibleGain = 0;
@@ -507,7 +499,7 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
 
     // Merge the shards. Pushes may still happen (direct Gen2 allocations), so the locks.
     // Most shards of a small heap are empty, which is seen without the lock. A region pushed right now could be missed.
-    int shardTargets[INCR_MAX_SUMMARY_SHARDS][INCR_TARGET_BUCKETS];
+    int (*shardTargets)[INCR_TARGET_BUCKETS] = candidates.m_scratch.m_select.m_shardTargets;
     for (int s = 0; s < m_incrSummaryShardCount; s++)
     {
         IncrSummaryShard& shard = m_incrSummary[s];
@@ -603,9 +595,9 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
         size_t objCount = sources[i].m_objCount;
         size_t occupancy = sources[i].m_occupancy;
         m_incrSelectedObjs += objCount;
-        m_incrSourceObjs[m_incrSourceCount] = objCount;
-        m_incrSourceBytes[m_incrSourceCount] = occupancy;
-        m_incrSources[m_incrSourceCount++] = sources[i].m_region;
+        candidates.m_sourceObjs[m_incrSourceCount] = objCount;
+        candidates.m_sourceBytes[m_incrSourceCount] = occupancy;
+        candidates.m_sources[m_incrSourceCount++] = sources[i].m_region;
         return IncrRelocationGain(occupancy);
     };
 
@@ -665,18 +657,18 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
 
     for (int i = 0; i < m_incrSourceCount; i++)
     {
-        _ASSERTE(m_incrSources[i]->Generation() >= 1);
-        _ASSERTE((size_t)m_incrSources[i]->ObjCount() == m_incrSourceObjs[i]);
-        m_incrSourceRefs[i] = 0;
-        m_incrSources[i]->RelocationCandidateIndex() = (uint8_t)(i + 1);
+        _ASSERTE(candidates.m_sources[i]->Generation() >= 1);
+        _ASSERTE((size_t)candidates.m_sources[i]->ObjCount() == candidates.m_sourceObjs[i]);
+        candidates.m_sourceRefs[i] = 0;
+        candidates.m_sources[i]->RelocationCandidateIndex() = (uint8_t)(i + 1);
     }
 
     // Targets are the ones with the largest spans, but not the sources.
     // The sources are few. To not look at the headers of the targets, we look them up in a sorted copy.
-    SatoriRegion* sortedSources[INCR_MAX_REGIONS];
+    SatoriRegion** sortedSources = candidates.m_scratch.m_select.m_sortedSources;
     for (int i = 0; i < m_incrSourceCount; i++)
     {
-        SatoriRegion* region = m_incrSources[i];
+        SatoriRegion* region = candidates.m_sources[i];
         int j = i;
         while (j > 0 && sortedSources[j - 1] > region)
         {
@@ -713,7 +705,7 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
         if (!isSource(region))
         {
             _ASSERTE(region->RelocationCandidateIndex() == 0);
-            m_incrTargets[m_incrTargetCount++] = region;
+            candidates.m_targets[m_incrTargetCount++] = region;
         }
     }
 
@@ -796,7 +788,7 @@ void SatoriRecycler::PublishRecordedRefs(SatoriWorkChunk*& chunk)
 
 void SatoriRecycler::PushRecordedChunk(SatoriWorkChunk* chunk)
 {
-    m_recordedRefs->Push(chunk);
+    m_recordedRefs.Push(chunk);
 
     // The first chunk pushed ends the chain. We remember it, so that the chain could be freed at once.
     // (nothing is popped until recording is done, thus only one chunk can see an empty list)
@@ -838,11 +830,12 @@ bool SatoriRecycler::RecordRelocationRefSlow(SatoriWorkChunk*& chunk, SatoriObje
 
 void SatoriRecycler::AddRecordedRefCounts(const int32_t* counts)
 {
+    volatile int64_t* sourceRefs = m_incrCandidates->m_sourceRefs;
     for (int i = 0; i < m_incrSourceCount; i++)
     {
         if (counts[i])
         {
-            Interlocked::ExchangeAdd64(&m_incrSourceRefs[i], (int64_t)counts[i]);
+            Interlocked::ExchangeAdd64(&sourceRefs[i], (int64_t)counts[i]);
         }
     }
 }
@@ -857,7 +850,7 @@ void SatoriRecycler::FreeRecordedRefs()
 
     // Returning chunks one by one would be a cache miss per chunk, and there could be thousands of chunks.
     // We return the whole chain at once instead.
-    SatoriWorkChunk* first = m_recordedRefs->TakeAll();
+    SatoriWorkChunk* first = m_recordedRefs.TakeAll();
     if (first)
     {
         _ASSERTE(m_incrRecordedLast != nullptr && m_incrRecordedLast->Next() == nullptr);
@@ -877,7 +870,7 @@ void SatoriRecycler::CancelIncrementalRelocation()
     m_incrRecording = false;
     for (int i = 0; i < m_incrSourceCount; i++)
     {
-        m_incrSources[i]->RelocationCandidateIndex() = 0;
+        m_incrCandidates->m_sources[i]->RelocationCandidateIndex() = 0;
     }
 
     FreeRecordedRefs();
@@ -919,11 +912,12 @@ void SatoriRecycler::PlanIncrementalRelocation()
         IncrCalibrate(m_incrRefsPerObj, m_incrRefsSamples, min(max(refsPerObj, 0.25), 64.0));
     }
 
-    SatoriRegion* keep[INCR_MAX_REGIONS];
-    int keepIndex[INCR_MAX_REGIONS];
-    size_t keepCost[INCR_MAX_REGIONS];
-    size_t keepGain[INCR_MAX_REGIONS];
-    size_t keepRefs[INCR_MAX_REGIONS];
+    IncrCandidates& candidates = *m_incrCandidates;
+    SatoriRegion** keep = candidates.m_scratch.m_plan.m_keep;
+    int* keepIndex = candidates.m_scratch.m_plan.m_keepIndex;
+    size_t* keepCost = candidates.m_scratch.m_plan.m_keepCost;
+    size_t* keepGain = candidates.m_scratch.m_plan.m_keepGain;
+    size_t* keepRefs = candidates.m_scratch.m_plan.m_keepRefs;
     size_t keepTotalCost = 0;
     int keepCount = 0;
     // recorded references to the candidates that are not relocated. Updating still goes through these.
@@ -931,14 +925,14 @@ void SatoriRecycler::PlanIncrementalRelocation()
 
     for (int i = 0; i < m_incrSourceCount; i++)
     {
-        SatoriRegion* region = m_incrSources[i];
+        SatoriRegion* region = candidates.m_sources[i];
         region->RelocationCandidateIndex() = 0;
         if (reason != 0)
         {
             continue;
         }
 
-        size_t refs = (size_t)m_incrSourceRefs[i];
+        size_t refs = (size_t)candidates.m_sourceRefs[i];
 
         // pinned candidates are not movable. we found that while marking stacks, which could not be known earlier.
         if (region->IsUnmovable())
@@ -949,8 +943,8 @@ void SatoriRecycler::PlanIncrementalRelocation()
 
         keep[keepCount] = region;
         keepIndex[keepCount] = i;
-        keepCost[keepCount] = IncrRelocationCost(m_incrSourceObjs[i], m_incrSourceBytes[i], refs);
-        keepGain[keepCount] = IncrRelocationGain(m_incrSourceBytes[i]);
+        keepCost[keepCount] = IncrRelocationCost(candidates.m_sourceObjs[i], candidates.m_sourceBytes[i], refs);
+        keepGain[keepCount] = IncrRelocationGain(candidates.m_sourceBytes[i]);
         keepRefs[keepCount] = refs;
         keepTotalCost += keepCost[keepCount];
         keepCount++;
@@ -1000,7 +994,7 @@ void SatoriRecycler::PlanIncrementalRelocation()
 
     // Recorded locations of references to the candidates that we keep are the ones to update.
     // Recorded locations of references to the rest are skipped.
-    memset(m_incrKeep, 0, sizeof(m_incrKeep));
+    memset(candidates.m_keep, 0, sizeof(candidates.m_keep));
     int relocatingCount = 0;
     for (int i = 0; i < keepCount; i++)
     {
@@ -1012,13 +1006,14 @@ void SatoriRecycler::PlanIncrementalRelocation()
             m_ephemeralRegions->TryRemove(region))
         {
             m_relocatingRegions->Push(region);
-            m_incrKeep[index + 1] = true;
+            candidates.m_keep[index + 1] = true;
             relocatingCount++;
         }
         else
         {
-            keepTotalCost -= IncrRelocationCost(m_incrSourceObjs[index], m_incrSourceBytes[index], (size_t)m_incrSourceRefs[index]);
-            skippedRefs += (size_t)m_incrSourceRefs[index];
+            size_t refs = (size_t)candidates.m_sourceRefs[index];
+            keepTotalCost -= IncrRelocationCost(candidates.m_sourceObjs[index], candidates.m_sourceBytes[index], refs);
+            skippedRefs += refs;
         }
     }
 
@@ -1026,9 +1021,9 @@ void SatoriRecycler::PlanIncrementalRelocation()
     {
         for (int i = 0; i < m_incrTargetCount; i++)
         {
-            if (m_tenuredRegions->TryRemove(m_incrTargets[i]))
+            if (m_tenuredRegions->TryRemove(candidates.m_targets[i]))
             {
-                AddRelocationTarget(m_incrTargets[i]);
+                AddRelocationTarget(candidates.m_targets[i]);
             }
         }
     }
@@ -1107,6 +1102,7 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
 
     // The copies have references to what was in the relocated regions. There are not a lot of copies.
     SatoriRelocatedRefQueue<16> updateQueue;
+    IncrCopyRange* copyRanges = m_incrCandidates->m_copyRanges;
     int rangeCount = m_incrCopyRangeCount;
     for (;;)
     {
@@ -1116,7 +1112,7 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
             break;
         }
 
-        IncrCopyRange& range = m_incrCopyRanges[i];
+        IncrCopyRange& range = copyRanges[i];
         SatoriObject* o = (SatoriObject*)range.m_start;
         while (o->Start() < range.m_end)
         {
@@ -1130,10 +1126,11 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
 
     // recorded locations. Some may have been overwritten since, that is fine, we check what is there now.
     // (the locations in the relocated objects are also there, that is fine too - just a redundant update of the old copy)
-    SatoriWorkChunk* chunk = m_recordedRefs->TryPop();
+    SatoriWorkChunk* chunk = m_recordedRefs.TryPop();
     if (chunk)
     {
         MaybeAskForHelp();
+        const bool* keep = m_incrCandidates->m_keep;
 
         // processed chunks are returned at the end, at once.
         SatoriWorkChunk* doneFirst = nullptr;
@@ -1144,7 +1141,7 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
             for (size_t i = 0; i < count; i++)
             {
                 size_t ahead = (size_t)chunk->Item(min(i + 8, count - 1));
-                if (m_incrKeep[ahead >> INCR_INDEX_SHIFT])
+                if (keep[ahead >> INCR_INDEX_SHIFT])
                 {
                     SatoriUtil::Prefetch((void*)(ahead & INCR_LOCATION_MASK));
                 }
@@ -1154,7 +1151,7 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
                 size_t entry = (size_t)chunk->Item(i);
                 size_t candidateIndex = entry >> INCR_INDEX_SHIFT;
                 _ASSERTE(candidateIndex >= 1 && candidateIndex <= INCR_MAX_REGIONS);
-                if (!m_incrKeep[candidateIndex])
+                if (!keep[candidateIndex])
                 {
                     continue;
                 }
@@ -1172,7 +1169,7 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
 
             chunk->SetNext(doneFirst);
             doneFirst = chunk;
-        } while ((chunk = m_recordedRefs->TryPop()));
+        } while ((chunk = m_recordedRefs.TryPop()));
 
         m_heap->Allocator()->ReturnWorkChunks(doneFirst, doneLast);
     }
