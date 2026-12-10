@@ -498,9 +498,14 @@ extern "C" uint8_t PatchableValue_AssignRef_SATORI2_CardBundleTable;
 extern "C" uint8_t PatchableValue_AssignRef_SATORI_CONCURRENT_CardBundleTable;
 extern "C" uint8_t PatchableValue_AssignRef_SATORI_CONCURRENT2_CardBundleTable;
 #endif
+#if defined(TARGET_ARM64)
+extern "C" uint8_t PatchableValue_AssignRef_BarrierState;
+extern "C" uint8_t PatchableValue_AssignRef_SATORI_DYNAMIC2_BarrierState;
+#else
 extern "C" uint8_t PatchableValue_AssignRef_BarrierStateAddress;
-extern "C" uint8_t PatchableValue_AssignRef_CardTable;
 extern "C" uint8_t PatchableValue_AssignRef_SATORI_DYNAMIC2_BarrierStateAddress;
+#endif
+extern "C" uint8_t PatchableValue_AssignRef_CardTable;
 extern "C" uint8_t PatchableValue_AssignRef_SATORI_DYNAMIC2_CardTable;
 extern "C" uint8_t PatchableValue_AssignRef_SATORI_CardTable;
 extern "C" uint8_t PatchableValue_AssignRef_SATORI_CONCURRENT_CardTable;
@@ -510,8 +515,17 @@ extern "C" uint32_t* g_gc_card_table;
 extern "C" uint32_t* g_gc_card_bundle_table;
 extern "C" uint8_t* g_write_barrier_state;
 
-// The barriers that read the barrier state find it at this address.
+#if defined(TARGET_ARM64)
+// The barriers that read the barrier state have the state itself in their literal pool. The EE patches it in
+// StompWriteBarrier, before ToggleWriteBarrier makes a change of the state while EE runs visible to all threads,
+// and the barriers read it with a single load.
+#define PATCHABLE_BARRIER_STATE(prefix) { &prefix##BarrierState, &g_write_barrier_state }
+#else
+// The barriers that read the barrier state find it at this address. On AMD64 it is the immediate of an instruction,
+// which is patched only once, since EE may run the barrier when the state changes.
 static uint8_t** s_writeBarrierStateAddress = &g_write_barrier_state;
+#define PATCHABLE_BARRIER_STATE(prefix) { &prefix##BarrierStateAddress, &s_writeBarrierStateAddress }
+#endif
 
 static GCWriteBarrierPatchableValue assignRefPatchableValues[] =
 {
@@ -519,7 +533,7 @@ static GCWriteBarrierPatchableValue assignRefPatchableValues[] =
 #if FEATURE_SATORI_EXTERNAL_OBJECTS
     { &PatchableValue_AssignRef_CardBundleTable, &g_gc_card_bundle_table },
 #endif
-    { &PatchableValue_AssignRef_BarrierStateAddress, &s_writeBarrierStateAddress },
+    PATCHABLE_BARRIER_STATE(PatchableValue_AssignRef_),
     { &PatchableValue_AssignRef_CardTable, &g_gc_card_table },
     { nullptr, nullptr }
 };
@@ -529,7 +543,7 @@ static GCWriteBarrierPatchableValue assignRefDynamic2PatchableValues[] =
 #if FEATURE_SATORI_EXTERNAL_OBJECTS
     { &PatchableValue_AssignRef_SATORI_DYNAMIC2_CardBundleTable, &g_gc_card_bundle_table },
 #endif
-    { &PatchableValue_AssignRef_SATORI_DYNAMIC2_BarrierStateAddress, &s_writeBarrierStateAddress },
+    PATCHABLE_BARRIER_STATE(PatchableValue_AssignRef_SATORI_DYNAMIC2_),
     { &PatchableValue_AssignRef_SATORI_DYNAMIC2_CardTable, &g_gc_card_table },
     { nullptr, nullptr }
 };

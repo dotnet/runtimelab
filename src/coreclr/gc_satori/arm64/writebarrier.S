@@ -19,7 +19,7 @@
 // RhpCheckedAssignRef branches into RhpAssignRef, thus both helpers must be in one atom, and RhpAssignRef is an
 // .alt_entry there (see its entry below).
 //
-// The values that the barriers use (the page map, the page byte map and the address of the barrier state) are in
+// The values that the barriers use (the page map, the page byte map and the barrier state) are in
 // patchable literal pools (see GCWriteBarrierPatchableValue), so that they remain correct no matter where the barriers
 // are copied to. Each pool is at the end of its helper or variant and is copied with it. The pools are 8-byte aligned,
 // since the EE patches them with single 8-byte stores.
@@ -117,11 +117,11 @@ LOCAL_LABEL(RhpCheckedEntry):
     ALTERNATE_ENTRY_WITH_UNWIND RhpCheckedEntry
         lsr     x17, x15, #30                   // src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, LOCAL_LABEL(JustAssign_SATORI_DYNAMIC)    // null or external (immutable) object
+        cbz     x12, LOCAL_LABEL(Assign_SATORI_DYNAMIC)    // null or external (immutable) object
 #else
 LOCAL_LABEL(RhpCheckedEntry):
     ALTERNATE_ENTRY_WITH_UNWIND RhpCheckedEntry
-        cbz     x15, LOCAL_LABEL(JustAssign_SATORI_DYNAMIC)    // assigning null
+        cbz     x15, LOCAL_LABEL(Assign_SATORI_DYNAMIC)    // assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  // source region
         ldr     x12, [x16]                      // region tag
@@ -146,11 +146,16 @@ LOCAL_LABEL(RhpCheckedEntry):
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(RecordEscape_SATORI_DYNAMIC) // target is exposed. record an escape.
 
-    // UNORDERED! src is external/null, or the assignment is completely threadlocal
+    // UNORDERED! the assignment is completely threadlocal
     LOCAL_LABEL(JustAssign_SATORI_DYNAMIC):
-    ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocationNotHeap
         str  x15, [x14]
         ret  lr
+
+    // src is external/null, no cards needed
+    LOCAL_LABEL(Assign_SATORI_DYNAMIC):
+    ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocationNotHeap
+        stlr    x15, [x14]
+        ret     lr
 
     // Not executed. Places the block below within one cache line.
         .balign 64
@@ -160,8 +165,7 @@ LOCAL_LABEL(RhpCheckedEntry):
 
     // The barrier state may become concurrent while EE runs, thus this barrier reads it.
     // This must be done after the assignment (in program order).
-        ldr     x17, LOCAL_LABEL(PatchableValue_AssignRef_BarrierStateAddress)    // the address of the barrier state (g_write_barrier_state)
-        ldr     x17, [x17]
+        ldr     x17, LOCAL_LABEL(PatchableValue_AssignRef_BarrierState)    // the barrier state (g_write_barrier_state)
 
     // if src and dst are in the same region, cards are needed only while concurrent (state == 1)
         and     x12, x14, #0xFFFFFFFFFFE00000   // target aligned to region
@@ -223,8 +227,7 @@ LOCAL_LABEL(RhpCheckedEntry):
     LOCAL_LABEL(CardSet_SATORI_DYNAMIC):
     // check if concurrent marking is still not in progress
     // (uses x17 so that the card offset in x12 stays live for DirtyCard)
-        ldr     x17, LOCAL_LABEL(PatchableValue_AssignRef_BarrierStateAddress)    // the address of the barrier state
-        ldr     x17, [x17]                           // !barrier state -> !concurrent
+        ldr     x17, LOCAL_LABEL(PatchableValue_AssignRef_BarrierState)    // the barrier state (g_write_barrier_state)
         cbnz    x17, LOCAL_LABEL(DirtyCard_SATORI_DYNAMIC)
 
     LOCAL_LABEL(Exit_SATORI_DYNAMIC):
@@ -302,8 +305,8 @@ LOCAL_LABEL(RhpCheckedEntry):
     LOCAL_LABEL(PatchableValue_AssignRef_CardBundleTable):
         .quad 0
 #endif
-    PATCH_LABEL PatchableValue_AssignRef_BarrierStateAddress
-    LOCAL_LABEL(PatchableValue_AssignRef_BarrierStateAddress):
+    PATCH_LABEL PatchableValue_AssignRef_BarrierState
+    LOCAL_LABEL(PatchableValue_AssignRef_BarrierState):
         .quad 0
     PATCH_LABEL PatchableValue_AssignRef_CardTable
     LOCAL_LABEL(PatchableValue_AssignRef_CardTable):
@@ -340,10 +343,10 @@ LEAF_ENTRY RhpAssignRef_SATORI_DYNAMIC2, _TEXT
     ALTERNATE_ENTRY_WITH_UNWIND RhpCheckedEntry_SATORI_DYNAMIC2
         lsr     x17, x15, #30                   // src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, LOCAL_LABEL(JustAssign_SATORI_DYNAMIC2)    // null or external (immutable) object
+        cbz     x12, LOCAL_LABEL(Assign_SATORI_DYNAMIC2)    // null or external (immutable) object
 #else
     ALTERNATE_ENTRY_WITH_UNWIND RhpCheckedEntry_SATORI_DYNAMIC2
-        cbz     x15, LOCAL_LABEL(JustAssign_SATORI_DYNAMIC2)    // assigning null
+        cbz     x15, LOCAL_LABEL(Assign_SATORI_DYNAMIC2)    // assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  // source region
         ldr     x12, [x16]                      // region tag
@@ -368,11 +371,16 @@ LEAF_ENTRY RhpAssignRef_SATORI_DYNAMIC2, _TEXT
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(RecordEscape_SATORI_DYNAMIC2) // target is exposed. record an escape.
 
-    // UNORDERED! src is external/null, or the assignment is completely threadlocal
+    // UNORDERED! the assignment is completely threadlocal
     LOCAL_LABEL(JustAssign_SATORI_DYNAMIC2):
-    ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocationNotHeap_SATORI_DYNAMIC2
         str  x15, [x14]
         ret  lr
+
+    // src is external/null, no cards needed
+    LOCAL_LABEL(Assign_SATORI_DYNAMIC2):
+    ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocationNotHeap_SATORI_DYNAMIC2
+        stlr    x15, [x14]
+        ret     lr
 
     LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC2):
     ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocation_SATORI_DYNAMIC2
@@ -380,13 +388,12 @@ LEAF_ENTRY RhpAssignRef_SATORI_DYNAMIC2, _TEXT
 
     // The barrier state may become concurrent while EE runs, thus this barrier reads it.
     // This must be done after the assignment (in program order).
-        ldr     x17, LOCAL_LABEL(PatchableValue_AssignRef_SATORI_DYNAMIC2_BarrierStateAddress)    // the address of the barrier state (g_write_barrier_state)
-        ldr     x17, [x17]
+        ldr     x17, LOCAL_LABEL(PatchableValue_AssignRef_SATORI_DYNAMIC2_BarrierState)    // the barrier state (g_write_barrier_state)
 
     // if state == 2 we do not set or dirty cards.
         tbnz    x17, #1, LOCAL_LABEL(Exit_SATORI_DYNAMIC2)
 
-    // only x12, x15, x16 and x17 may be trashed here, so we keep the card offset in x12,
+    // only x12, x15, x16 and x17 may be trashed here, so we keep the offset in page in x12,
     // the group address in x15, the page in x16, and reuse x17 for the value being stored.
 
     // fetch card location for x14
@@ -395,12 +402,11 @@ LEAF_ENTRY RhpAssignRef_SATORI_DYNAMIC2, _TEXT
         ldr     x16, [x12, x16, lsl #3]              // page
         sub     x12, x14, x16   // offset in page
         lsr     x15, x12, #20   // group index
-        lsr     x12, x12, #9    // card offset
         add     x15, x16, x15, lsl #1   // group address (page + index * 2)
 
     // DIRTYING CARD FOR X14
     LOCAL_LABEL(DirtyCard_SATORI_DYNAMIC2):
-        add     x12, x16, x12   // card address
+        add     x12, x16, x12, lsr #9   // card address
         mov     w17, #4
         // must be after the field write to allow concurrent clean
         stlrb   w17, [x12]
@@ -471,8 +477,8 @@ LEAF_ENTRY RhpAssignRef_SATORI_DYNAMIC2, _TEXT
     LOCAL_LABEL(PatchableValue_AssignRef_SATORI_DYNAMIC2_CardBundleTable):
         .quad 0
 #endif
-    PATCH_LABEL PatchableValue_AssignRef_SATORI_DYNAMIC2_BarrierStateAddress
-    LOCAL_LABEL(PatchableValue_AssignRef_SATORI_DYNAMIC2_BarrierStateAddress):
+    PATCH_LABEL PatchableValue_AssignRef_SATORI_DYNAMIC2_BarrierState
+    LOCAL_LABEL(PatchableValue_AssignRef_SATORI_DYNAMIC2_BarrierState):
         .quad 0
     PATCH_LABEL PatchableValue_AssignRef_SATORI_DYNAMIC2_CardTable
     LOCAL_LABEL(PatchableValue_AssignRef_SATORI_DYNAMIC2_CardTable):
@@ -508,10 +514,10 @@ LEAF_ENTRY RhpAssignRef_SATORI, _TEXT
     ALTERNATE_ENTRY_WITH_UNWIND RhpCheckedEntry_SATORI
         lsr     x17, x15, #30                   // src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, LOCAL_LABEL(JustAssign_SATORI)    // null or external (immutable) object
+        cbz     x12, LOCAL_LABEL(Assign_SATORI)    // null or external (immutable) object
 #else
     ALTERNATE_ENTRY_WITH_UNWIND RhpCheckedEntry_SATORI
-        cbz     x15, LOCAL_LABEL(JustAssign_SATORI)    // assigning null
+        cbz     x15, LOCAL_LABEL(Assign_SATORI)    // assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  // source region
         ldr     x12, [x16]                      // region tag
@@ -536,11 +542,16 @@ LEAF_ENTRY RhpAssignRef_SATORI, _TEXT
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(RecordEscape_SATORI) // target is exposed. record an escape.
 
-    // UNORDERED! src is external/null, or the assignment is completely threadlocal
+    // UNORDERED! the assignment is completely threadlocal
     LOCAL_LABEL(JustAssign_SATORI):
-    ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocationNotHeap_SATORI
         str  x15, [x14]
         ret  lr
+
+    // src is external/null, no cards needed
+    LOCAL_LABEL(Assign_SATORI):
+    ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocationNotHeap_SATORI
+        stlr    x15, [x14]
+        ret     lr
 
     // Not executed. Places the block below at the start of a cache line.
         .balign 64
@@ -685,10 +696,10 @@ LEAF_ENTRY RhpAssignRef_SATORI2, _TEXT
     ALTERNATE_ENTRY_WITH_UNWIND RhpCheckedEntry_SATORI2
         lsr     x17, x15, #30                   // src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, LOCAL_LABEL(JustAssign_SATORI2)    // null or external (immutable) object
+        cbz     x12, LOCAL_LABEL(Assign_SATORI2)    // null or external (immutable) object
 #else
     ALTERNATE_ENTRY_WITH_UNWIND RhpCheckedEntry_SATORI2
-        cbz     x15, LOCAL_LABEL(JustAssign_SATORI2)    // assigning null
+        cbz     x15, LOCAL_LABEL(Assign_SATORI2)    // assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  // source region
         ldr     x12, [x16]                      // region tag
@@ -713,14 +724,14 @@ LEAF_ENTRY RhpAssignRef_SATORI2, _TEXT
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(RecordEscape_SATORI2) // target is exposed. record an escape.
 
-    // UNORDERED! src is external/null, or the assignment is completely threadlocal
+    // UNORDERED! the assignment is completely threadlocal
     LOCAL_LABEL(JustAssign_SATORI2):
-    ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocationNotHeap_SATORI2
         str  x15, [x14]
         ret  lr
 
-    // ordered, as in the barriers that mark cards, but no cards are needed
+    // src is external/null or not local: ordered, as in the barriers that mark cards, but no cards are needed
     LOCAL_LABEL(Assign_SATORI2):
+    ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocationNotHeap_SATORI2
         stlr    x15, [x14]
         ret  lr
 
@@ -806,10 +817,10 @@ LEAF_ENTRY RhpAssignRef_SATORI_CONCURRENT, _TEXT
     ALTERNATE_ENTRY_WITH_UNWIND RhpCheckedEntry_SATORI_CONCURRENT
         lsr     x17, x15, #30                   // src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, LOCAL_LABEL(JustAssign_SATORI_CONCURRENT)    // null or external (immutable) object
+        cbz     x12, LOCAL_LABEL(Assign_SATORI_CONCURRENT)    // null or external (immutable) object
 #else
     ALTERNATE_ENTRY_WITH_UNWIND RhpCheckedEntry_SATORI_CONCURRENT
-        cbz     x15, LOCAL_LABEL(JustAssign_SATORI_CONCURRENT)    // assigning null
+        cbz     x15, LOCAL_LABEL(Assign_SATORI_CONCURRENT)    // assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  // source region
         ldr     x12, [x16]                      // region tag
@@ -834,11 +845,16 @@ LEAF_ENTRY RhpAssignRef_SATORI_CONCURRENT, _TEXT
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(RecordEscape_SATORI_CONCURRENT) // target is exposed. record an escape.
 
-    // UNORDERED! src is external/null, or the assignment is completely threadlocal
+    // UNORDERED! the assignment is completely threadlocal
     LOCAL_LABEL(JustAssign_SATORI_CONCURRENT):
-    ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocationNotHeap_SATORI_CONCURRENT
         str  x15, [x14]
         ret  lr
+
+    // src is external/null, no cards needed
+    LOCAL_LABEL(Assign_SATORI_CONCURRENT):
+    ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocationNotHeap_SATORI_CONCURRENT
+        stlr    x15, [x14]
+        ret     lr
 
     LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT):
     ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocation_SATORI_CONCURRENT
@@ -848,7 +864,7 @@ LEAF_ENTRY RhpAssignRef_SATORI_CONCURRENT, _TEXT
         ldr     w12, [x16, 16]                  // source region + 16 -> generation
         tbnz    x12, #1, LOCAL_LABEL(Exit_SATORI_CONCURRENT)
 
-    // only x12, x15, x16 and x17 may be trashed here, so we keep the card offset in x12,
+    // only x12, x15, x16 and x17 may be trashed here, so we keep the offset in page in x12,
     // the group address in x15, the page in x16, and reuse x17 for the value being stored.
 
     // fetch card location for x14
@@ -857,12 +873,11 @@ LEAF_ENTRY RhpAssignRef_SATORI_CONCURRENT, _TEXT
         ldr     x16, [x12, x16, lsl #3]              // page
         sub     x12, x14, x16   // offset in page
         lsr     x15, x12, #20   // group index
-        lsr     x12, x12, #9    // card offset
         add     x15, x16, x15, lsl #1   // group address (page + index * 2)
 
     // DIRTYING CARD FOR X14
     LOCAL_LABEL(DirtyCard_SATORI_CONCURRENT):
-        add     x12, x16, x12   // card address
+        add     x12, x16, x12, lsr #9   // card address
         mov     w17, #4
         // must be after the field write to allow concurrent clean
         stlrb   w17, [x12]
@@ -964,10 +979,10 @@ LEAF_ENTRY RhpAssignRef_SATORI_CONCURRENT2, _TEXT
     ALTERNATE_ENTRY_WITH_UNWIND RhpCheckedEntry_SATORI_CONCURRENT2
         lsr     x17, x15, #30                   // src page index
         ldrb    w12, [x16, x17]
-        cbz     x12, LOCAL_LABEL(JustAssign_SATORI_CONCURRENT2)    // null or external (immutable) object
+        cbz     x12, LOCAL_LABEL(Assign_SATORI_CONCURRENT2)    // null or external (immutable) object
 #else
     ALTERNATE_ENTRY_WITH_UNWIND RhpCheckedEntry_SATORI_CONCURRENT2
-        cbz     x15, LOCAL_LABEL(JustAssign_SATORI_CONCURRENT2)    // assigning null
+        cbz     x15, LOCAL_LABEL(Assign_SATORI_CONCURRENT2)    // assigning null
 #endif
         and     x16,  x15, #0xFFFFFFFFFFE00000  // source region
         ldr     x12, [x16]                      // region tag
@@ -992,17 +1007,22 @@ LEAF_ENTRY RhpAssignRef_SATORI_CONCURRENT2, _TEXT
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(RecordEscape_SATORI_CONCURRENT2) // target is exposed. record an escape.
 
-    // UNORDERED! src is external/null, or the assignment is completely threadlocal
+    // UNORDERED! the assignment is completely threadlocal
     LOCAL_LABEL(JustAssign_SATORI_CONCURRENT2):
-    ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocationNotHeap_SATORI_CONCURRENT2
         str  x15, [x14]
         ret  lr
+
+    // src is external/null, no cards needed
+    LOCAL_LABEL(Assign_SATORI_CONCURRENT2):
+    ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocationNotHeap_SATORI_CONCURRENT2
+        stlr    x15, [x14]
+        ret     lr
 
     LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT2):
     ALTERNATE_ENTRY_WITH_UNWIND RhpAssignRefAVLocation_SATORI_CONCURRENT2
         stlr    x15, [x14]
 
-    // only x12, x15, x16 and x17 may be trashed here, so we keep the card offset in x12,
+    // only x12, x15, x16 and x17 may be trashed here, so we keep the offset in page in x12,
     // the group address in x15, the page in x16, and reuse x17 for the value being stored.
 
     // fetch card location for x14
@@ -1011,12 +1031,11 @@ LEAF_ENTRY RhpAssignRef_SATORI_CONCURRENT2, _TEXT
         ldr     x16, [x12, x16, lsl #3]              // page
         sub     x12, x14, x16   // offset in page
         lsr     x15, x12, #20   // group index
-        lsr     x12, x12, #9    // card offset
         add     x15, x16, x15, lsl #1   // group address (page + index * 2)
 
     // DIRTYING CARD FOR X14
     LOCAL_LABEL(DirtyCard_SATORI_CONCURRENT2):
-        add     x12, x16, x12   // card address
+        add     x12, x16, x12, lsr #9   // card address
         mov     w17, #4
         // must be after the field write to allow concurrent clean
         stlrb   w17, [x12]
