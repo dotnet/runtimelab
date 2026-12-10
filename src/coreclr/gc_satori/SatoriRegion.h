@@ -273,7 +273,7 @@ public:
     bool& DoNotSweep();
     bool& IsPreSwept();
     bool& IsRelocated();
-    uint8_t& RelocationCandidateIndex();
+    uint16_t& RelocationCandidateIndex();
     bool& AcceptedPromotedObjects();
     bool& AcceptedRelocatedFinalizables();
     bool& IndividuallyPromoted();
@@ -321,6 +321,11 @@ private:
     static const int BITMAP_LENGTH = Satori::REGION_SIZE_GRANULARITY / sizeof(size_t) / sizeof(size_t) / 8;
 
     static const int SWEEP_PREFETCH_LINES = 8;
+
+    // unreachable finalizables wait this many to a FIFO while their memory is prefetched (see PendFinalizables)
+    static const int FINALIZABLE_PREFETCH_QUEUE = 16;
+    // the mark bits of tracked finalizables are prefetched this many trackers ahead of checking
+    static const int FINALIZABLE_MARK_PREFETCH_DISTANCE = 16;
 
     void SweepPrefetchNext(SweepPrefetcher& prefetcher);
 
@@ -377,7 +382,7 @@ private:
             // The value is 1 + the index in the recycler's list of candidates.
             // Read by the marker for every reference, so it shares the cache line with the generation.
             // Written only when candidates are selected and when recording ends.
-            uint8_t m_relocationCandidateIndex;
+            uint16_t m_relocationCandidateIndex;
             size_t m_end;
             SatoriPage* m_containingPage;
 
@@ -557,6 +562,11 @@ private:
     // the mark is read with a volatile load and set with an interlocked operation. (see m_bitmap)
     bool IsMarkedAtomic(SatoriObject* o);
     void SetMarkedAtomic(SatoriObject* o);
+    // Sets the mark like SetMarkedAtomic. Returns true if this call set it, false if it was set already.
+    // When threads race to mark an object, only one of them wins and needs to trace it.
+    // Telling that costs more than SetMarkedAtomic when marking waits on memory (~3% of marking a large random graph),
+    // so this is only for where each object must be seen once.
+    bool TrySetMarkedAtomic(SatoriObject* o);
 
     bool IsPinnedLocal(SatoriObject* o);
     void SetPinnedLocal(SatoriObject* o);

@@ -79,6 +79,28 @@ SatoriRegion* SatoriRegionQueue::TryDequeueIfHasFreeSpaceInTopBucket()
     return result;
 }
 
+void SatoriRegionQueue::PrefetchHeader(SatoriRegion* region)
+{
+    // the lines of the header that the routing of a region reads or writes, other than the link.
+    // Region headers are 2 MB aligned, so they alias in caches and are rarely cached.
+    SatoriUtil::Prefetch(&region->m_generation);
+    SatoriUtil::Prefetch(&region->m_hasPinnedObjects);
+    SatoriUtil::Prefetch(&region->m_hasUnmarkedDemotedObjects);
+    SatoriUtil::Prefetch(&region->m_freeListCapacities[Satori::FREELIST_COUNT - 1]);
+}
+
+SatoriRegion* SatoriRegionQueue::TryPopEndUnsafePrefetchHeader(bool fromTail)
+{
+    // TryPopEndUnsafe prefetches the link of the region that becomes the end, this adds the rest of what the drain reads
+    SatoriRegion* result = fromTail ? TryPopEndUnsafe<true>() : TryPopEndUnsafe<false>();
+    if (m_count != 0)
+    {
+        PrefetchHeader(fromTail ? m_tail : m_head);
+    }
+
+    return result;
+}
+
 SatoriRegion* SatoriRegionQueue::TryPopFitting(size_t minFree, size_t maxScan)
 {
     if (IsEmpty())

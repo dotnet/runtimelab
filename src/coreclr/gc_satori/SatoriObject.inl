@@ -159,6 +159,11 @@ inline void SatoriObject::SetMarkedAtomic()
     return ContainingRegion()->SetMarkedAtomic(this);
 }
 
+FORCEINLINE bool SatoriObject::TrySetMarkedAtomic()
+{
+    return ContainingRegion()->TrySetMarkedAtomic(this);
+}
+
 inline void SatoriObject::ClearMarked()
 {
     ContainingRegion()->ClearMarked(this);

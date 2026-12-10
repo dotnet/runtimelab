@@ -441,23 +441,16 @@ bool SatoriRegion::PendFinalizables(F markFn, int condemnedGeneration)
         int32_t toPendCF = 0;
         size_t count = chunk->Count();
         items += count;
-        for (size_t i = 0; i < count; i++)
+
+        // handles the tracker at i, its finalizable was not marked when checked
+        auto pendUnmarked = [&](size_t i)
         {
             SatoriObject* finalizable = chunk->Item(i);
-            _ASSERTE(((size_t)finalizable & Satori::FINALIZATION_PENDING_ANY) == 0);
 
-            if (finalizable == nullptr)
-            {
-                nulls++;
-                continue;
-            }
-
-            // reachable finalizables are not iteresting in any state.
-            // finalizer can be suppressed and re-registered again without creating new trackers.
-            // (this is preexisting behavior)
+            // an object may be tracked more than once (re-registered), an earlier tracker may have marked it since the check.
             if (finalizable->IsMarkedAtomic())
             {
-                continue;
+                return;
             }
 
             // eager finalization does not respect suppression (preexisting behavior)
@@ -499,6 +492,56 @@ bool SatoriRegion::PendFinalizables(F markFn, int condemnedGeneration)
             }
 
             chunk->Item(i) = finalizable;
+        };
+
+        // Nothing has read an unreachable finalizable in this GC, thus handling one would wait for its memory.
+        // Those wait in a FIFO while their header, type and fields (a weak reference handle) are prefetched.
+        size_t unmarked[FINALIZABLE_PREFETCH_QUEUE];
+        size_t pushed = 0;
+        size_t popped = 0;
+        for (size_t i = 0; i < count; i++)
+        {
+            if (i + FINALIZABLE_MARK_PREFETCH_DISTANCE < count)
+            {
+                if (SatoriObject* ahead = chunk->Item(i + FINALIZABLE_MARK_PREFETCH_DISTANCE))
+                {
+                    size_t bitmapIndex;
+                    ahead->GetMarkBitAndWord(&bitmapIndex);
+                    SatoriUtil::Prefetch(&m_bitmap[bitmapIndex]);
+                }
+            }
+
+            SatoriObject* finalizable = chunk->Item(i);
+            _ASSERTE(((size_t)finalizable & Satori::FINALIZATION_PENDING_ANY) == 0);
+
+            if (finalizable == nullptr)
+            {
+                nulls++;
+                continue;
+            }
+
+            // reachable finalizables are not iteresting in any state.
+            // finalizer can be suppressed and re-registered again without creating new trackers.
+            // (this is preexisting behavior)
+            if (finalizable->IsMarkedAtomic())
+            {
+                continue;
+            }
+
+            // the lines of the syncblock, the type and the first field
+            SatoriUtil::Prefetch((size_t*)finalizable - 1);
+            SatoriUtil::Prefetch((size_t*)finalizable + 1);
+            if (pushed - popped == FINALIZABLE_PREFETCH_QUEUE)
+            {
+                pendUnmarked(unmarked[popped++ % FINALIZABLE_PREFETCH_QUEUE]);
+            }
+
+            unmarked[pushed++ % FINALIZABLE_PREFETCH_QUEUE] = i;
+        }
+
+        while (popped < pushed)
+        {
+            pendUnmarked(unmarked[popped++ % FINALIZABLE_PREFETCH_QUEUE]);
         }
 
         if (toPend)
@@ -944,7 +987,7 @@ inline bool& SatoriRegion::IsRelocated()
     return m_isRelocated;
 }
 
-inline uint8_t& SatoriRegion::RelocationCandidateIndex()
+inline uint16_t& SatoriRegion::RelocationCandidateIndex()
 {
     return m_relocationCandidateIndex;
 }
@@ -1092,6 +1135,18 @@ inline void SatoriRegion::SetMarkedAtomic(SatoriObject* o)
     //    just need to set a bit atomically.
     //    ordering WRT other writes is unimportant, as long as the bit is set.
     Interlocked::OrUnordered(&m_bitmap[bitmapIndex], mask);
+}
+
+FORCEINLINE bool SatoriRegion::TrySetMarkedAtomic(SatoriObject* o)
+{
+    _ASSERTE(o->SameRegion(this));
+    _ASSERTE(!o->IsFree());
+
+    size_t word = o->Start();
+    size_t bitmapIndex = (word >> 9) & (SatoriRegion::BITMAP_LENGTH - 1);
+
+    // unordered, as in SetMarkedAtomic
+    return !Interlocked::BitTestAndSetUnordered(&m_bitmap[bitmapIndex], (word >> 3) & 63);
 }
 
 inline void SatoriRegion::ClearMarked(SatoriObject* o)

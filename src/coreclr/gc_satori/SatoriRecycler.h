@@ -115,6 +115,7 @@ public:
     bool HelpOnce(bool waitForGC = false);
     void MaybeTriggerGC(gc_reason reason);
     bool IsBlockingPhase();
+    bool IsIncrementalRelocationPause();
     void WaitForTrimmerToStop();
 
     bool ShouldDoConcurrent(int generation);
@@ -122,7 +123,7 @@ public:
     void ShutDown();
 
     void BlockingMarkForConcurrentImpl();
-    void BlockingMarkForConcurrent();
+    bool BlockingMarkForConcurrent(int* pPriority);
     void MaybeAskForHelp();
 
     SatoriRegion* TryGetReusable(size_t minFree);
@@ -242,6 +243,8 @@ private:
 
     // store regions for concurrent sweep
     SatoriShardedRegionQueue* m_deferredSweepRegions;
+    // the handles that eager finalization left to destroy after the pause (see DeferHandleDestroy)
+    SatoriWorkList m_deferredHandleFrees;
 
     // regions that could be reused for Gen1
     SatoriShardedRegionQueue* m_reusableRegions;
@@ -278,6 +281,13 @@ private:
     static const int CC_CLEAN_STATE_CLEANING = 3;
     static const int CC_CLEAN_STATE_DONE = 4;
 
+    // the rounds of marking through dependent handles, which follow the concurrent cleaning
+    static const int CC_DH_STATE_IDLE = 0;
+    static const int CC_DH_STATE_SCANNING = 1;
+    static const int CC_DH_STATE_DONE = 2;
+    // how many rounds a concurrent GC may do before its blocking phase (see MarkDependentHandlesConcurrent)
+    static const int CC_DH_ROUNDS = 4;
+
     volatile int m_ccStackMarkState;
     volatile int m_ccStackMarkingThreadsNum;
 
@@ -310,8 +320,8 @@ private:
 #endif
     };
 
-    // threads filtering m_reusableRegions concurrently. prep waits for these to leave
-    // before it may swap the queues.
+    // threads filtering m_reusableRegions or taking gen0 candidates out of the reusable queues concurrently
+    // (see TryTakeGen0CandidateForMarking). prep waits for these to leave before it may swap the queues.
     volatile int m_reusableFilterThreadsNum;
 
     volatile int m_ccHelpersNum;
@@ -324,12 +334,23 @@ private:
     bool m_concurrentHandlesDone;
     volatile int m_concurrentCleaningState;
 
+    // the rounds of marking through dependent handles (see MarkDependentHandlesConcurrent)
+    volatile int m_ccDhState;
+    // the next partition to scan in the current round, and the partitions scanned in it
+    volatile int m_ccDhNext;
+    volatile int m_ccDhFinished;
+    int m_ccDhRound;
+    // the secondaries that the current round marked
+    volatile int64_t m_ccDhMarked;
+
     bool m_isRelocating;
     // the current GC accepted a compaction request, see TryStartGC
     bool m_forceCompact;
     // the current GC accepted a trim request, see TryStartGC
     bool m_forceTrim;
     bool m_forceBlocking;
+    // the current GC was forced by GC.Collect or the like, see TryStartGC
+    bool m_isInduced;
     bool m_isLowLatencyMode;
     bool m_promoteAllRegions;
     volatile int m_barrierState;
@@ -367,6 +388,8 @@ private:
 
     size_t m_condemnedRegionsCount;
     size_t m_deferredSweepCount;
+    // the chunks in m_deferredHandleFrees, and those that threads are destroying now
+    size_t m_deferredHandleFreeCount;
     size_t m_gen1AddedSinceLastCollection;
     size_t m_gen2AddedSinceLastCollection;
     size_t m_gen1CountAtLastGen2;
@@ -382,6 +405,10 @@ private:
     size_t m_estimatedEphemeralReclaim;
     size_t m_estimatedTenuredReclaim;
     size_t m_promotionEstimate;
+    // picks the shard for the next nursery region (see PushNurseryRegion)
+    size_t m_nurseryShardCounter;
+    // the next shard of m_reusableRegions for a GC thread to claim (see DrainReusableQueue)
+    volatile int m_reusableDrainShard;
 
     int64_t m_osTicksPerMilli;
     int64_t m_osTicksPerMicro;
@@ -419,13 +446,16 @@ private:
     // If the candidates are still relocatable when marking is done, the blocking phase relocates only these
     // and updates only roots, recorded locations and the copies. Everything else stays and is swept later,
     // as if the GC did not relocate. Thus the cost is proportional to what we relocate, not to the heap size.
-    // candidates are identified by indices 1..INCR_MAX_REGIONS, which must fit in a byte
-    static const int INCR_MAX_REGIONS = 255;
+    // candidates are identified by indices 1..INCR_MAX_REGIONS, which must fit in m_relocationCandidateIndex (16 bits)
+    // and in the top bits of a recorded location (see INCR_INDEX_SHIFT).
+    static const int INCR_MAX_REGIONS = 1023;
 
-    // The index of the candidate is kept in the top byte of a recorded location (heap addresses use far fewer than 56 bits).
+    // The index of the candidate is kept in the top 10 bits of a recorded location (heap addresses use far fewer than 54 bits).
     // This lets us skip, without reading the location, references to candidates that end up not relocated.
-    static const int INCR_INDEX_SHIFT = 56;
+    static const int INCR_INDEX_SHIFT = 54;
     static const size_t INCR_LOCATION_MASK = ((size_t)1 << INCR_INDEX_SHIFT) - 1;
+    static_assert(SATORI_ADDRESS_SPACE_BITS <= INCR_INDEX_SHIFT, "heap addresses must not reach the bits of the index");
+    static_assert(INCR_MAX_REGIONS < (1 << (64 - INCR_INDEX_SHIFT)), "the index must fit in the top bits");
 
     struct IncrCopyRange
     {
@@ -436,6 +466,15 @@ private:
 
     template <bool recording>
     class RefRecorder;
+
+    // What a marking thread saw of a candidate: the references to it, the objects in it that the thread marked
+    // and their bytes. An object is in one region, so the bytes fit 32 bits.
+    struct IncrMarkCounts
+    {
+        int32_t m_refs;
+        int32_t m_liveObjs;
+        int32_t m_liveBytes;
+    };
 
     // true from selection until planning. The marker records references to candidates while it is true.
     volatile bool m_incrRecording;
@@ -477,8 +516,20 @@ private:
     double m_incrFitXY;
     // references to candidates that are recorded, per object in candidates
     double m_incrRefsPerObj;
+    // decaying sums of recorded references and of objects in candidates, over the last several selections.
+    // (the ratio of one selection varies a lot)
+    double m_incrRefsSum;
+    double m_incrObjsSum;
+    // Planning prices the candidates by what marking counted alive in them, and so the calibration is per counted unit.
+    // Selection prices by what the last sweep saw, scaled by how much of that marking found alive,
+    // which is learned from decaying sums of the counted and of the swept objects and bytes.
+    double m_incrLiveObjsSum;
+    double m_incrSweptObjsSum;
+    double m_incrLiveBytesSum;
+    double m_incrSweptBytesSum;
+    double m_incrLiveObjsRatio;
+    double m_incrLiveBytesRatio;
     int m_incrRootsSamples;
-    int m_incrRefsSamples;
     // when nothing fits the budget, we relocate only occasionally, to see if that changed.
     int m_incrNoRoomCount;
     // measured parts of the current incremental relocation
@@ -542,6 +593,9 @@ private:
         // how many references to each candidate were recorded (with duplicates)
         // Marking threads add to these, the rest is not used while marking. Still, it does not share cache lines with the rest.
         volatile int64_t m_sourceRefs[INCR_MAX_REGIONS];
+        // what marking counted alive in each candidate. Marking threads add to these too.
+        volatile int64_t m_sourceLiveObjs[INCR_MAX_REGIONS];
+        volatile int64_t m_sourceLiveBytes[INCR_MAX_REGIONS];
         DECLSPEC_ALIGN(Satori::CACHE_LINE_GRANULARITY) SatoriRegion* m_sources[INCR_MAX_REGIONS];
         SatoriRegion* m_targets[INCR_MAX_REGIONS];
         // what the candidates were when selected
@@ -570,6 +624,8 @@ private:
                 size_t m_keepGain[INCR_MAX_REGIONS];
                 size_t m_keepRefs[INCR_MAX_REGIONS];
                 int m_keepIndex[INCR_MAX_REGIONS];
+                // the kept ones, by index into the arrays above, in the order of dropping and then of relocating
+                int m_keepOrder[INCR_MAX_REGIONS];
             } m_plan;
         } m_scratch;
     };
@@ -601,9 +657,11 @@ private:
     void MaybeAskForHelpOnce(bool& askedForHelp);
     void RunWithHelp(void(SatoriRecycler::* method)());
     bool HelpOnceCore(bool minQuantum);
-    bool HelpOnceCoreInner(bool minQuantum);
+    bool HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority);
 
     void PushToEphemeralQueues(SatoriRegion* region);
+    void PushNurseryRegion(SatoriShardedRegionQueue* queue, SatoriRegion* region);
+    void PushToEphemeralBatch(SatoriShardedRegionQueue::Batch* eph, SatoriRegion* region);
     void PushToTenuredQueues(SatoriRegion* region);
 
     void AdjustHeuristics();
@@ -619,6 +677,7 @@ private:
     bool MarkThroughCardsConcurrent(int64_t deadline);
     void MarkDemoted(SatoriRegion* curRegion, MarkContext* markContext);
     void MarkDemotedInReusable(SatoriRegion* curRegion, MarkContext* markContext);
+    bool TryTakeGen0CandidateForMarking(SatoriRegion* region);
     void MarkAllStacksFinalizationAndDemotedRoots();
 
     void PushToMarkQueuesSlow(SatoriWorkChunk*& currentWorkChunk, SatoriObject* o);
@@ -642,6 +701,8 @@ private:
     template <bool recording>
     void CleanCardsCore();
     bool MarkHandles(int64_t deadline = 0);
+    bool MarkDependentHandlesConcurrent(int64_t deadline);
+    static void MarkDhSecondaryConcurrent(PTR_PTR_Object ppPrimary, PTR_PTR_Object ppSecondary, ScanContext* sc);
     void ShortWeakPtrScan();
     void ShortWeakPtrScanWorker();
     void LongWeakPtrScan();
@@ -651,6 +712,9 @@ private:
     void ScanFinalizableRegions(SatoriShardedRegionQueue* regions, MarkContext* markContext, SatoriShardedRegionQueue::Batch* pending, SatoriShardedRegionQueue::Batch* eph, SatoriShardedRegionQueue::Batch* ten);
     void ScanAllFinalizableRegionsWorker();
     void QueueCriticalFinalizablesWorker();
+    static bool DeferHandleDestroy(OBJECTHANDLE handle, uint32_t type);
+    void PushDeferredHandles(SatoriWorkChunk* chunk);
+    void FreeDeferredHandles(SatoriWorkChunk* chunk);
 
     void DependentHandlesScan();
     void DependentHandlesInitialScan();
@@ -704,7 +768,8 @@ private:
     void KeepRegion(SatoriRegion* curRegion);
     bool ShouldReuse(SatoriRegion* curRegion);
     void DrainDeferredSweepQueue();
-    void DrainReusableQueue();
+    void DrainReusableQueue(bool claimShards);
+    void DrainReusableQueueWorker();
     bool DrainDeferredSweepQueueConcurrent(int64_t deadline = 0);
     void DrainDeferredSweepQueueWorkerFn();
     void SweepAndReturnRegion(SatoriRegion* curRegion);
@@ -725,7 +790,8 @@ private:
     void PublishRecordedRefs(SatoriWorkChunk*& chunk);
     void PushRecordedChunk(SatoriWorkChunk* chunk);
     bool RecordRelocationRefSlow(SatoriWorkChunk*& chunk, SatoriObject* entry);
-    void AddRecordedRefCounts(const int32_t* counts);
+    void AddRecordedRefCounts(const IncrMarkCounts* counts);
+    void CountDirectCandidateMark(uint16_t candidateIndex, SatoriObject* o);
     void AbandonIncrementalRelocation();
     void FreeRecordedRefs();
     void UpdateRecordedRefsWorker();

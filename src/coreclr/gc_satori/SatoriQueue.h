@@ -325,6 +325,49 @@ public:
         m_count = 0;
     }
 
+    // Pops from the given end with no locks or interlocked ops, for a drain that takes from both ends at once.
+    // Only valid when this thread is the only one touching the queue.
+    // A pop leaves a stale link in the item that becomes the new end - the link that a pop from the other end
+    // would follow last. So this goes by the count rather than the links, and empties the queue properly
+    // with the last item.
+    template <bool fromTail>
+    T* TryPopEndUnsafe()
+    {
+        if (m_count == 0)
+        {
+            return nullptr;
+        }
+
+        T* result = fromTail ? m_tail : m_head;
+        if (--m_count == 0)
+        {
+            m_head = nullptr;
+            m_tail = nullptr;
+        }
+        else
+        {
+            T* next = fromTail ? result->m_prev : result->m_next;
+            _ASSERTE(next != nullptr);
+
+            // items are far apart, so walking the list is a chain of cache misses.
+            // start fetching the link we will need next while the caller works on this one.
+            SatoriUtil::Prefetch(fromTail ? (void*)&next->m_prev : (void*)&next->m_next);
+            if (fromTail)
+            {
+                m_tail = next;
+            }
+            else
+            {
+                m_head = next;
+            }
+        }
+
+        result->m_containingQueue = nullptr;
+        result->m_next = nullptr;
+        result->m_prev = nullptr;
+        return result;
+    }
+
     // Concurrent pop for a queue that takes no pushes while the drain is in progress.
     // With no producers an item cannot re-enter the queue, so a bare CAS on the head
     // cannot see ABA and needs no lock.

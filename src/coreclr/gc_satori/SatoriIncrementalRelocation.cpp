@@ -52,6 +52,10 @@ static const size_t INCR_UNITS_PER_REF = 40;
 static const size_t INCR_BYTES_PER_UNIT = 8;
 // A recorded reference to a candidate that is not relocated is only looked at, not updated.
 static const size_t INCR_UNITS_PER_SKIPPED_REF = 2;
+// Marking counts what is alive in a candidate, which is what is copied. That is often several times less than what the
+// last sweep saw, and copying the scattered live objects of a sparse region waits on memory, so a counted object or byte
+// costs about this many times the units.
+static const size_t INCR_COUNTED_UNITS_FACTOR = 4;
 // the model before anything is measured. conservative, as if we had 4 threads.
 static const double INCR_INITIAL_ROOTS_US = 200;
 static const double INCR_INITIAL_OVERHEAD_US = 100;
@@ -67,6 +71,11 @@ static const double INCR_FIT_DECAY = 0.95;
 static const double INCR_FIT_PRIOR_WEIGHT = 1;
 static const double INCR_FIT_WEIGHT_UP = 2;
 static const double INCR_FIT_UNITS_SCALE = 1000000;
+// Decay of the sums of references and objects, so that references per object follow the last ~10 selections.
+// The same for the sums of what marking found alive in the candidates and what the last sweep saw in them.
+static const double INCR_SUMS_DECAY = 0.9;
+// The least share of what the last sweep saw in the candidates that selection takes to be alive.
+static const double INCR_MIN_LIVE_RATIO = 0.05;
 
 void SatoriRecycler::InitializeIncrementalRelocation()
 {
@@ -96,8 +105,15 @@ void SatoriRecycler::InitializeIncrementalRelocation()
     m_incrFitXX = 0;
     m_incrFitXY = 0;
     m_incrRefsPerObj = INCR_INITIAL_REFS_PER_OBJ;
+    m_incrRefsSum = 0;
+    m_incrObjsSum = 0;
+    m_incrLiveObjsSum = 0;
+    m_incrSweptObjsSum = 0;
+    m_incrLiveBytesSum = 0;
+    m_incrSweptBytesSum = 0;
+    m_incrLiveObjsRatio = 1;
+    m_incrLiveBytesRatio = 1;
     m_incrRootsSamples = 0;
-    m_incrRefsSamples = 0;
     m_incrNoRoomCount = 0;
     m_incrMeasuredTicks = 0;
     m_incrRootsStartTicks = 0;
@@ -110,6 +126,52 @@ void SatoriRecycler::InitializeIncrementalRelocation()
     if (SatoriUtil::IsIncrementalRelocation() && SatoriUtil::IsLowLatencyMode())
     {
         IncrStartSummarizing();
+    }
+}
+
+// Sorts a small array in place, by "less", the smallest first. (a heapsort, the arrays have at most INCR_MAX_REGIONS)
+template <typename T, typename Less>
+static void IncrSort(T* items, int count, Less less)
+{
+    auto siftDown = [&](int i, int end)
+    {
+        T item = items[i];
+        for (;;)
+        {
+            int child = i * 2 + 1;
+            if (child >= end)
+            {
+                break;
+            }
+
+            if (child + 1 < end && less(items[child], items[child + 1]))
+            {
+                child++;
+            }
+
+            if (!less(item, items[child]))
+            {
+                break;
+            }
+
+            items[i] = items[child];
+            i = child;
+        }
+
+        items[i] = item;
+    };
+
+    for (int i = count / 2 - 1; i >= 0; i--)
+    {
+        siftDown(i, count);
+    }
+
+    for (int end = count - 1; end > 0; end--)
+    {
+        T top = items[0];
+        items[0] = items[end];
+        items[end] = top;
+        siftDown(0, end);
     }
 }
 
@@ -207,17 +269,23 @@ static void IncrHeapSort(IncrEntry* heap, int count)
     }
 }
 
+// Selection takes candidates for this many times the budget. Once marking has counted what is alive in them and
+// the references to them, planning keeps what fits.
+static const size_t INCR_SELECT_OVER = 4;
+
 // Recording is given up when the candidates are referenced from this many times more places than the budget allows
-// updating. That bounds the memory used for recording, while the rest is dealt with by dropping costly candidates in planning.
-static const size_t INCR_HARD_REFS_FACTOR = 4;
+// updating, which is twice what selection takes candidates for. That bounds the memory used for recording, while the rest
+// is dealt with by dropping costly candidates in planning.
+static const size_t INCR_HARD_REFS_FACTOR = INCR_SELECT_OVER * 2;
 static const size_t INCR_MIN_HARD_REFS = 64 * 1024;
 
 // When nothing fits the budget, we relocate only this often, to see if that changed.
 static const int INCR_NO_ROOM_PROBE_INTERVAL = 16;
 
-static size_t IncrRelocationCost(size_t objCount, size_t bytes, size_t refs)
+// liveFactor scales the units for objects and bytes. (see INCR_COUNTED_UNITS_FACTOR)
+static size_t IncrRelocationCost(size_t objCount, size_t bytes, size_t refs, size_t liveFactor = 1)
 {
-    return objCount * INCR_UNITS_PER_OBJ + refs * INCR_UNITS_PER_REF + bytes / INCR_BYTES_PER_UNIT;
+    return (objCount * INCR_UNITS_PER_OBJ + bytes / INCR_BYTES_PER_UNIT) * liveFactor + refs * INCR_UNITS_PER_REF;
 }
 
 static size_t IncrRelocationGain(size_t bytes)
@@ -601,48 +669,68 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
         return IncrRelocationGain(occupancy);
     };
 
-    // sources, best first, as long as the budget allows and more is needed
-    size_t unitsLeft = unitsBudget;
-    size_t selectedGain = 0;
-    for (int i = 0; i < sourceCount && selectedGain < neededGain; i++)
+    // Marking counts what is alive in the candidates, and planning prices that, as does the calibration.
+    // So the cost of a source here is what the last sweep saw in it, scaled by how much of that marking found alive lately.
+    auto costOf = [&](int i)
     {
         size_t objCount = sources[i].m_objCount;
-        size_t cost = IncrRelocationCost(objCount, sources[i].m_occupancy, (size_t)(objCount * refsPerObj));
-        if (cost > unitsLeft)
-        {
-            // maybe a cheaper one will fit
-            continue;
-        }
+        return IncrRelocationCost(
+            (size_t)((double)objCount * m_incrLiveObjsRatio),
+            (size_t)((double)sources[i].m_occupancy * m_incrLiveBytesRatio),
+            (size_t)((double)objCount * refsPerObj),
+            INCR_COUNTED_UNITS_FACTOR);
+    };
 
-        unitsLeft -= cost;
-        selectedGain += select(i);
-    }
-
-    // Nothing fits the budget, which could be the model being off, since it learns only from relocations.
-    // Once in a while relocate the cheapest candidate anyway, to see if that is still so.
-    // A budget of 0 means no added pause, thus no probes either.
-    if (m_incrSourceCount == 0 &&
-        sourceCount > 0 &&
-        neededGain > 0 &&
-        budgetUs > 0 &&
-        ++m_incrNoRoomCount % INCR_NO_ROOM_PROBE_INTERVAL == 0)
+    if (sourceCount > 0 && neededGain > 0 && budgetUs > 0)
     {
-        int cheapest = 0;
-        size_t cheapestCost = SIZE_MAX;
-        for (int i = 0; i < sourceCount; i++)
+        if (m_incrNoRoomCount < INCR_NO_ROOM_PROBE_INTERVAL)
         {
-            size_t objCount = sources[i].m_objCount;
-            size_t cost = IncrRelocationCost(objCount, sources[i].m_occupancy, (size_t)(objCount * refsPerObj));
-            if (cost < cheapestCost)
+            // sources, best first, as long as the budget allows and more is needed.
+            // Selection takes candidates for several times the budget, planning keeps what fits. (see INCR_SELECT_OVER)
+            size_t unitsLeft = unitsBudget * INCR_SELECT_OVER;
+            size_t selectedGain = 0;
+            for (int i = 0; i < sourceCount && selectedGain < neededGain; i++)
             {
-                cheapest = i;
-                cheapestCost = cost;
+                size_t cost = costOf(i);
+                if (cost > unitsLeft)
+                {
+                    // maybe a cheaper one will fit
+                    continue;
+                }
+
+                unitsLeft -= cost;
+                selectedGain += select(i);
+            }
+
+            if (m_incrSourceCount == 0)
+            {
+                m_incrNoRoomCount++;
             }
         }
 
-        select(cheapest);
-        // a probe may use a bit more than expected, but not much more.
-        unitsBudget = cheapestCost * 2;
+        // Nothing fit the budget (in selection or in planning), which could be the model being off,
+        // since it learns only from relocations. Once in a while relocate the cheapest candidate anyway,
+        // to see if that is still so. A budget of 0 means no added pause, thus no probes either.
+        if (m_incrNoRoomCount >= INCR_NO_ROOM_PROBE_INTERVAL)
+        {
+            m_incrNoRoomCount = 0;
+            int cheapest = 0;
+            size_t cheapestCost = SIZE_MAX;
+            for (int i = 0; i < sourceCount; i++)
+            {
+                size_t cost = costOf(i);
+                if (cost < cheapestCost)
+                {
+                    cheapest = i;
+                    cheapestCost = cost;
+                }
+            }
+
+            select(cheapest);
+            // a probe may use a bit more than expected, but not much more, and never less than the normal budget.
+            size_t probeBudget = max(cheapestCost, INCR_UNITS_PER_OBJ * INCR_COUNTED_UNITS_FACTOR) * 2;
+            unitsBudget = max(unitsBudget, probeBudget);
+        }
     }
 
     // Recording is abandoned when there are far more references than the budget allows updating.
@@ -660,24 +748,20 @@ void SatoriRecycler::SelectIncrementalRelocationCandidates()
         _ASSERTE(candidates.m_sources[i]->Generation() >= 1);
         _ASSERTE((size_t)candidates.m_sources[i]->ObjCount() == candidates.m_sourceObjs[i]);
         candidates.m_sourceRefs[i] = 0;
-        candidates.m_sources[i]->RelocationCandidateIndex() = (uint8_t)(i + 1);
+        candidates.m_sourceLiveObjs[i] = 0;
+        candidates.m_sourceLiveBytes[i] = 0;
+        candidates.m_sources[i]->RelocationCandidateIndex() = (uint16_t)(i + 1);
     }
 
     // Targets are the ones with the largest spans, but not the sources.
-    // The sources are few. To not look at the headers of the targets, we look them up in a sorted copy.
+    // To not look at the headers of the targets, we look them up in a sorted copy of the sources.
     SatoriRegion** sortedSources = candidates.m_scratch.m_select.m_sortedSources;
     for (int i = 0; i < m_incrSourceCount; i++)
     {
-        SatoriRegion* region = candidates.m_sources[i];
-        int j = i;
-        while (j > 0 && sortedSources[j - 1] > region)
-        {
-            sortedSources[j] = sortedSources[j - 1];
-            j--;
-        }
-
-        sortedSources[j] = region;
+        sortedSources[i] = candidates.m_sources[i];
     }
+
+    IncrSort(sortedSources, m_incrSourceCount, [](SatoriRegion* a, SatoriRegion* b) { return a < b; });
 
     auto isSource = [&](SatoriRegion* region)
     {
@@ -828,15 +912,32 @@ bool SatoriRecycler::RecordRelocationRefSlow(SatoriWorkChunk*& chunk, SatoriObje
     return true;
 }
 
-void SatoriRecycler::AddRecordedRefCounts(const int32_t* counts)
+void SatoriRecycler::AddRecordedRefCounts(const IncrMarkCounts* counts)
 {
-    volatile int64_t* sourceRefs = m_incrCandidates->m_sourceRefs;
+    IncrCandidates& candidates = *m_incrCandidates;
     for (int i = 0; i < m_incrSourceCount; i++)
     {
-        if (counts[i])
+        if (counts[i].m_refs)
         {
-            Interlocked::ExchangeAdd64(&sourceRefs[i], (int64_t)counts[i]);
+            Interlocked::ExchangeAdd64(&candidates.m_sourceRefs[i], (int64_t)counts[i].m_refs);
         }
+
+        if (counts[i].m_liveObjs)
+        {
+            Interlocked::ExchangeAdd64(&candidates.m_sourceLiveObjs[i], (int64_t)counts[i].m_liveObjs);
+            Interlocked::ExchangeAdd64(&candidates.m_sourceLiveBytes[i], (int64_t)counts[i].m_liveBytes);
+        }
+    }
+}
+
+void SatoriRecycler::CountDirectCandidateMark(uint16_t candidateIndex, SatoriObject* o)
+{
+    _ASSERTE(candidateIndex >= 1 && candidateIndex <= INCR_MAX_REGIONS);
+    if (m_incrRecording)
+    {
+        IncrCandidates& candidates = *m_incrCandidates;
+        Interlocked::ExchangeAdd64(&candidates.m_sourceLiveObjs[candidateIndex - 1], (int64_t)1);
+        Interlocked::ExchangeAdd64(&candidates.m_sourceLiveBytes[candidateIndex - 1], (int64_t)o->Size());
     }
 }
 
@@ -909,10 +1010,41 @@ void SatoriRecycler::PlanIncrementalRelocation()
             refsPerObj = max(refsPerObj, m_incrRefsPerObj * 2);
         }
 
-        IncrCalibrate(m_incrRefsPerObj, m_incrRefsSamples, min(max(refsPerObj, 0.25), 64.0));
+        // references over objects of the last several selections. The ratio for one selection varies a lot,
+        // while selection needs the total.
+        m_incrRefsSum = m_incrRefsSum * INCR_SUMS_DECAY + refsPerObj * (double)m_incrSelectedObjs;
+        m_incrObjsSum = m_incrObjsSum * INCR_SUMS_DECAY + (double)m_incrSelectedObjs;
+        m_incrRefsPerObj = min(max(m_incrRefsSum / m_incrObjsSum, 0.25), 64.0);
     }
 
     IncrCandidates& candidates = *m_incrCandidates;
+
+    // how much of what the last sweep saw in the candidates marking found alive, for the next selection.
+    if (reason == 0)
+    {
+        int64_t countedObjs = 0;
+        int64_t countedBytes = 0;
+        size_t sweptObjs = 0;
+        size_t sweptBytes = 0;
+        for (int i = 0; i < m_incrSourceCount; i++)
+        {
+            countedObjs += candidates.m_sourceLiveObjs[i];
+            countedBytes += candidates.m_sourceLiveBytes[i];
+            sweptObjs += candidates.m_sourceObjs[i];
+            sweptBytes += candidates.m_sourceBytes[i];
+        }
+
+        if (sweptObjs > 0 && sweptBytes > 0)
+        {
+            m_incrLiveObjsSum = m_incrLiveObjsSum * INCR_SUMS_DECAY + (double)countedObjs;
+            m_incrSweptObjsSum = m_incrSweptObjsSum * INCR_SUMS_DECAY + (double)sweptObjs;
+            m_incrLiveBytesSum = m_incrLiveBytesSum * INCR_SUMS_DECAY + (double)countedBytes;
+            m_incrSweptBytesSum = m_incrSweptBytesSum * INCR_SUMS_DECAY + (double)sweptBytes;
+            m_incrLiveObjsRatio = min(max(m_incrLiveObjsSum / m_incrSweptObjsSum, INCR_MIN_LIVE_RATIO), 1.0);
+            m_incrLiveBytesRatio = min(max(m_incrLiveBytesSum / m_incrSweptBytesSum, INCR_MIN_LIVE_RATIO), 1.0);
+        }
+    }
+
     SatoriRegion** keep = candidates.m_scratch.m_plan.m_keep;
     int* keepIndex = candidates.m_scratch.m_plan.m_keepIndex;
     size_t* keepCost = candidates.m_scratch.m_plan.m_keepCost;
@@ -943,8 +1075,10 @@ void SatoriRecycler::PlanIncrementalRelocation()
 
         keep[keepCount] = region;
         keepIndex[keepCount] = i;
-        keepCost[keepCount] = IncrRelocationCost(candidates.m_sourceObjs[i], candidates.m_sourceBytes[i], refs);
-        keepGain[keepCount] = IncrRelocationGain(candidates.m_sourceBytes[i]);
+        // what marking counted alive is what is copied
+        size_t bytes = (size_t)candidates.m_sourceLiveBytes[i];
+        keepCost[keepCount] = IncrRelocationCost((size_t)candidates.m_sourceLiveObjs[i], bytes, refs, INCR_COUNTED_UNITS_FACTOR);
+        keepGain[keepCount] = IncrRelocationGain(bytes);
         keepRefs[keepCount] = refs;
         keepTotalCost += keepCost[keepCount];
         keepCount++;
@@ -953,44 +1087,31 @@ void SatoriRecycler::PlanIncrementalRelocation()
     // Keep what fits the budget. The least efficient candidates (by cost per gain) are dropped first,
     // these are often the ones referenced from too many places.
     // If going through the references to the dropped ones alone does not fit, nothing is relocated.
-    while (keepTotalCost + skippedRefs * INCR_UNITS_PER_SKIPPED_REF > m_incrUnitsBudget && keepCount > 0)
+    int* order = candidates.m_scratch.m_plan.m_keepOrder;
+    for (int i = 0; i < keepCount; i++)
     {
-        int worst = 0;
-        for (int i = 1; i < keepCount; i++)
-        {
-            if ((double)keepCost[i] * keepGain[worst] > (double)keepCost[worst] * keepGain[i])
-            {
-                worst = i;
-            }
-        }
+        order[i] = i;
+    }
 
-        keepTotalCost -= keepCost[worst];
-        skippedRefs += keepRefs[worst];
-        keepCount--;
-        keep[worst] = keep[keepCount];
-        keepIndex[worst] = keepIndex[keepCount];
-        keepCost[worst] = keepCost[keepCount];
-        keepGain[worst] = keepGain[keepCount];
-        keepRefs[worst] = keepRefs[keepCount];
+    bool hadMovableCandidates = keepCount > 0;
+    if (keepTotalCost + skippedRefs * INCR_UNITS_PER_SKIPPED_REF > m_incrUnitsBudget)
+    {
+        // the most efficient first, so the least efficient are at the end
+        IncrSort(order, keepCount,
+            [&](int a, int b) { return (double)keepCost[a] * keepGain[b] < (double)keepCost[b] * keepGain[a]; });
+
+        while (keepTotalCost + skippedRefs * INCR_UNITS_PER_SKIPPED_REF > m_incrUnitsBudget && keepCount > 0)
+        {
+            int worst = order[--keepCount];
+            keepTotalCost -= keepCost[worst];
+            skippedRefs += keepRefs[worst];
+        }
     }
 
     // Largest first, since these are harder to fit. PlanRegions does that too.
     // Push puts at the head, so we push the smallest first.
-    for (int i = 1; i < keepCount; i++)
-    {
-        SatoriRegion* region = keep[i];
-        int index = keepIndex[i];
-        int j = i;
-        while (j > 0 && keep[j - 1]->Occupancy() > region->Occupancy())
-        {
-            keep[j] = keep[j - 1];
-            keepIndex[j] = keepIndex[j - 1];
-            j--;
-        }
-
-        keep[j] = region;
-        keepIndex[j] = index;
-    }
+    IncrSort(order, keepCount,
+        [&](int a, int b) { return keep[a]->Occupancy() < keep[b]->Occupancy(); });
 
     // Recorded locations of references to the candidates that we keep are the ones to update.
     // Recorded locations of references to the rest are skipped.
@@ -1000,8 +1121,8 @@ void SatoriRecycler::PlanIncrementalRelocation()
     {
         // The candidate is in the tenured queue, or in the ephemeral one if it is Gen1. It must be taken out, to not be treated as staying.
         // (finalization tracking queues are empty when planning a Gen2 GC, see Plan)
-        SatoriRegion* region = keep[i];
-        int index = keepIndex[i];
+        SatoriRegion* region = keep[order[i]];
+        int index = keepIndex[order[i]];
         if (m_tenuredRegions->TryRemove(region) ||
             m_ephemeralRegions->TryRemove(region))
         {
@@ -1011,9 +1132,8 @@ void SatoriRecycler::PlanIncrementalRelocation()
         }
         else
         {
-            size_t refs = (size_t)candidates.m_sourceRefs[index];
-            keepTotalCost -= IncrRelocationCost(candidates.m_sourceObjs[index], candidates.m_sourceBytes[index], refs);
-            skippedRefs += refs;
+            keepTotalCost -= keepCost[order[i]];
+            skippedRefs += keepRefs[order[i]];
         }
     }
 
@@ -1036,13 +1156,20 @@ void SatoriRecycler::PlanIncrementalRelocation()
     if (m_isRelocating)
     {
         // What we expect this to cost, and the start of measuring what it actually costs.
-        // The estimate is from the same quantities as in selection (occupancy and object count as of the last sweep),
-        // so that the calibration learns what selection needs to predict.
+        // The estimate is from what marking counted, which selection predicts from what the last sweep saw
+        // (occupancy and object count), so that the calibration learns what selection needs to predict.
         m_incrPlannedUnits = keepTotalCost + skippedRefs * INCR_UNITS_PER_SKIPPED_REF;
         m_incrMeasuredTicks = minipal_hires_ticks() - startTicks;
     }
     else
     {
+        // Selected candidates were all dropped because of cost (or reference abandonment).
+        // Advance the no-room probe counter so over-selection cannot suppress probing indefinitely.
+        if (reason == INCR_ABANDON_REFS || (reason == 0 && hadMovableCandidates && keepCount == 0))
+        {
+            m_incrNoRoomCount++;
+        }
+
         FreeRecordedRefs();
     }
 
@@ -1054,6 +1181,7 @@ void SatoriRecycler::PlanIncrementalRelocation()
 // Learns from what incremental relocation actually cost. Called when it is done.
 void SatoriRecycler::CalibrateIncrementalRelocation()
 {
+    m_incrNoRoomCount = 0;
     double usPerTick = 1000000.0 / (double)minipal_hires_tick_frequency();
     double measuredUs = (double)m_incrMeasuredTicks * usPerTick;
     double rootsUs = (double)(m_incrRootsDoneTicks - m_incrRootsStartTicks) * usPerTick;
@@ -1140,7 +1268,9 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
             size_t count = chunk->Count();
             for (size_t i = 0; i < count; i++)
             {
-                size_t ahead = (size_t)chunk->Item(min(i + 8, count - 1));
+                // two stages: a location is prefetched this far ahead, then a relocated child waits in
+                // updateQueue while its forwarding pointer is prefetched. Both are rarely in cache.
+                size_t ahead = (size_t)chunk->Item(min(i + 16, count - 1));
                 if (keep[ahead >> INCR_INDEX_SHIFT])
                 {
                     SatoriUtil::Prefetch((void*)(ahead & INCR_LOCATION_MASK));
@@ -1158,14 +1288,15 @@ void SatoriRecycler::UpdateRecordedRefsWorker()
 
                 SatoriObject** ref = (SatoriObject**)(entry & INCR_LOCATION_MASK);
 
-                // someone else could be updating the same location
+                // someone else could be updating the same location, then both store the same new location.
                 SatoriObject* child = VolatileLoadWithoutBarrier(ref);
-                SatoriObject* newLocation;
-                if (child && child->IsRelocatedTo(&newLocation))
+                if (child && child->IsRelocated())
                 {
-                    VolatileStoreWithoutBarrier(ref, newLocation);
+                    updateQueue.Push(ref, child);
                 }
             }
+
+            updateQueue.Flush();
 
             chunk->SetNext(doneFirst);
             doneFirst = chunk;

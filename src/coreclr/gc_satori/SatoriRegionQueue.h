@@ -46,6 +46,12 @@ public:
     SatoriRegion* TryDequeueIfHasFreeSpaceInTopBucket();
     // Takes the first of the first maxScan regions that can serve an allocation of minFree bytes, if any.
     SatoriRegion* TryPopFitting(size_t minFree, size_t maxScan);
+    // TryPopEndUnsafe that also prefetches the header lines that SatoriRecycler::DrainReusableQueue reads from the region
+    // that becomes the end.
+    SatoriRegion* TryPopEndUnsafePrefetchHeader(bool fromTail);
+
+private:
+    static void PrefetchHeader(SatoriRegion* region);
 };
 
 // A region queue partitioned into N (power of 2) SatoriRegionQueue shards to reduce contention.
@@ -132,6 +138,12 @@ public:
     void Push(SatoriRegion* item)
     {
         CurrentShard()->Push(item);
+    }
+
+    // Pushes to the shard with the given index, wrapped around the shard count.
+    void PushToShard(size_t index, SatoriRegion* item)
+    {
+        Shard(index & m_shardMask)->Push(item);
     }
 
     void Enqueue(SatoriRegion* item)
@@ -226,6 +238,50 @@ public:
         }
 
         return nullptr;
+    }
+
+    // Pops every region with no locks or interlocked ops (see TryPopEndUnsafe). Only valid when this thread is
+    // the only one touching the queue.
+    // Walking a list is a chain of cache misses, so this walks every shard from both ends and takes a region from
+    // each walk in turn, which keeps all the walks in flight at once.
+    template <typename F>
+    void DrainUnsafeInterleaved(F fn)
+    {
+        size_t shardCount = ShardCount();
+        bool popped;
+        do
+        {
+            popped = false;
+            for (size_t i = 0; i < shardCount; i++)
+            {
+                SatoriRegionQueue* shard = Shard(i);
+                if (SatoriRegion* head = shard->TryPopEndUnsafePrefetchHeader(/* fromTail */ false))
+                {
+                    popped = true;
+                    fn(head);
+                    if (SatoriRegion* tail = shard->TryPopEndUnsafePrefetchHeader(/* fromTail */ true))
+                    {
+                        fn(tail);
+                    }
+                }
+            }
+        } while (popped);
+    }
+
+    // Pops every region of the shard with the given index, from both ends, like DrainUnsafeInterleaved.
+    // Only valid when this thread is the only one touching that shard, so threads can drain different shards at once.
+    template <typename F>
+    void DrainShardUnsafe(size_t index, F fn)
+    {
+        SatoriRegionQueue* shard = Shard(index);
+        while (SatoriRegion* head = shard->TryPopEndUnsafePrefetchHeader(/* fromTail */ false))
+        {
+            fn(head);
+            if (SatoriRegion* tail = shard->TryPopEndUnsafePrefetchHeader(/* fromTail */ true))
+            {
+                fn(tail);
+            }
+        }
     }
 
     void ResetAfterUnsafeDrain()

@@ -811,6 +811,14 @@ public:
         return gcSpin;
     }
 
+    // DOTNET_gcBlockingSpin
+    // How long idle helpers spin in the pause of a Gen2 that relocates incrementally. 0 - same as gcSpin. (default 1 ms)
+    // Helpers that spin through the pause join the next phase at once, instead of waking one by one.
+    static int BlockingSpin()
+    {
+        return (int)GCConfig::GetBlockingSpin();
+    }
+
     // DOTNET_gcReusableTarget
     // How much free space may be parked in reusable regions, as a percentage of expected
     // gen1 allocation. Reusables are drained into ephemeral queues when a blocking GC starts,

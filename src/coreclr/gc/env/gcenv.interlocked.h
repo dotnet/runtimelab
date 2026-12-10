@@ -195,6 +195,14 @@ public:
     // Same as Or, but unordered.
     template<typename T>
     static void OrUnordered(T volatile *destination, T value);
+
+    // Sets a bit of the destination as an unordered atomic operation.
+    // Parameters:
+    //  destination - the word that has the bit
+    //  bit         - the index of the bit in the word, from 0 for the lowest
+    // Return:
+    //  Whether the bit was set before. Of the threads that set the same bit, only the first one sees false.
+    static bool BitTestAndSetUnordered(size_t volatile *destination, size_t bit);
 };
 
 #endif // __GCENV_INTERLOCKED_H__

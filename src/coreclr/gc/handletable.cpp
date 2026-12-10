@@ -397,6 +397,83 @@ void HndDestroyHandle(HHANDLETABLE hTable, uint32_t uType, OBJECTHANDLE handle)
 #endif // defined(ENABLE_PERF_COUNTERS) || defined(FEATURE_EVENT_TRACE)
 }
 
+#ifdef FEATURE_SATORI_GC
+/*
+ * HndDestroyHandles
+ *
+ * Entrypoint for freeing an array of handles of the specified type, which may belong to different tables.
+ * The handles go back to their tables directly instead of through the handle caches, so each table is
+ * locked once per run of its handles. Threads that free many handles at once would otherwise contend
+ * for the free bank of a cache on every handle, and for the lock of its table whenever the bank fills.
+ * Reorders the array.
+ *
+ */
+void HndDestroyHandles(uint32_t uType, OBJECTHANDLE *pHandles, uint32_t uCount)
+{
+    CONTRACTL
+    {
+        NOTHROW;
+        GC_NOTRIGGER;
+        MODE_ANY;
+        CAN_TAKE_LOCK;
+    }
+    CONTRACTL_END;
+
+    if (uCount == 0)
+        return;
+
+    for (uint32_t i = 0; i < uCount; i++)
+    {
+        OBJECTHANDLE handle = pHandles[i];
+
+        STRESS_LOG2(LF_GC, LL_INFO1000, "DestroyHandle: *%p->%p\n", handle, *(_UNCHECKED_OBJECTREF *)handle);
+
+        FIRE_EVENT(DestroyGCHandle, (void *)handle);
+        FIRE_EVENT(PrvDestroyGCHandle, (void *)handle);
+
+        _ASSERTE(handle);
+        _ASSERTE(HandleFetchType(handle) == uType);
+
+        // a handle is cleared before it is free, as in TableFreeSingleHandleToCache
+#ifdef DEBUG_DestroyedHandleValue
+        *(_UNCHECKED_OBJECTREF *)handle = DEBUG_DestroyedHandleValue;
+#else
+        *(_UNCHECKED_OBJECTREF *)handle = NULL;
+#endif
+    }
+
+    // sort the handles so that they are freed efficiently, outside of any lock.
+    // The handles of a segment end up together, and so do the handles of a table, unless its segments
+    // are interleaved with the segments of other tables.
+    QuickSort((uintptr_t *)pHandles, 0, uCount - 1, CompareHandlesByFreeOrder);
+
+    OBJECTHANDLE *pRun = pHandles;
+    OBJECTHANDLE *pLast = pHandles + uCount;
+    while (pRun < pLast)
+    {
+        HandleTable *pTable = HandleFetchHandleTable(*pRun);
+        _ASSERTE(uType < pTable->uTypeCount);
+
+        OBJECTHANDLE *pRunLast = pRun + 1;
+        while ((pRunLast < pLast) && (HandleFetchHandleTable(*pRunLast) == pTable))
+            pRunLast++;
+
+        {
+            CrstHolder ch(&pTable->Lock);
+
+            // handles may be freed in preemptive mode during a GC, see TableFreeHandlesInOldClumps
+            TableFreeBulkPreparedHandles(pTable, uType, pRun, (uint32_t)(pRunLast - pRun), TRUE /* fDeferBlockRemoval */);
+        }
+
+        pRun = pRunLast;
+    }
+
+#if defined(ENABLE_PERF_COUNTERS) || defined(FEATURE_EVENT_TRACE)
+    g_dwHandles -= uCount;
+#endif // defined(ENABLE_PERF_COUNTERS) || defined(FEATURE_EVENT_TRACE)
+}
+#endif // FEATURE_SATORI_GC
+
 
 /*
  * HndDestroyHandleOfUnknownType
@@ -446,6 +523,28 @@ void HndSetHandleExtraInfo(OBJECTHANDLE handle, uint32_t uType, uintptr_t lExtra
     {
         // yes - store the info
         *pUserData = lExtraInfo;
+    }
+}
+
+/*
+ * HndSetHandleExtraInfoRelease
+ *
+ * Stores owner data with handle using release semantics.
+ *
+ */
+void HndSetHandleExtraInfoRelease(OBJECTHANDLE handle, uint32_t uType, uintptr_t lExtraInfo)
+{
+    WRAPPER_NO_CONTRACT;
+
+    // fetch the user data slot for this handle if we have the right type
+    uintptr_t *pUserData = HandleValidateAndFetchUserDataPointer(handle, uType);
+
+    // is there a slot?
+    if (pUserData)
+    {
+        // Store with release semantics so object field writes are visible
+        // before the handle can publish the object to another thread.
+        VolatileStore(pUserData, lExtraInfo);
     }
 }
 

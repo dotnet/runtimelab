@@ -891,4 +891,28 @@ FORCEINLINE void Interlocked::OrUnordered<size_t>(size_t volatile *destination, 
 #endif
 }
 
+FORCEINLINE bool Interlocked::BitTestAndSetUnordered(size_t volatile *destination, size_t bit)
+{
+#ifdef _MSC_VER
+#if defined(HOST_ARM64)
+    size_t mask = (size_t)1 << bit;
+    return (_InterlockedOr64_nf((volatile long long*)destination, (long long)mask) & mask) != 0;
+#elif defined(HOST_64BIT)
+    return _interlockedbittestandset64((volatile long long*)destination, (long long)bit) != 0;
+#else
+    return _interlockedbittestandset((volatile long*)destination, (long)bit) != 0;
+#endif
+#else
+    size_t mask = (size_t)1 << bit;
+#ifdef INTERLOCKED_ARM64_LSE
+    if (__builtin_expect(UseLseAtomics(), 1))
+    {
+        return (LseFetchOrUnordered(destination, mask) & mask) != 0;
+    }
+#endif
+    // a test of the one bit lets the compilers use "lock bts" on x86 and x64
+    return (__atomic_fetch_or(destination, mask, __ATOMIC_RELAXED) & mask) != 0;
+#endif
+}
+
 #endif // __GCENV_INTERLOCKED_INL__
