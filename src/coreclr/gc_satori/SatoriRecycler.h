@@ -122,6 +122,12 @@ public:
     void ConcurrentWorkerFn();
     void ShutDown();
 
+    // Full GC notifications. (see SatoriFullGCNotification.cpp)
+    bool RegisterForFullGCNotification(uint32_t gen2Percentage, uint32_t lohPercentage);
+    bool CancelFullGCNotification();
+    int WaitForFullGCApproach(int millisecondsTimeout);
+    int WaitForFullGCComplete(int millisecondsTimeout);
+
     void BlockingMarkForConcurrentImpl();
     bool BlockingMarkForConcurrent(int* pPriority);
     void MaybeAskForHelp();
@@ -374,6 +380,15 @@ private:
     size_t m_gen1OverrunPerCycle;
     size_t m_availableMemory;
     size_t m_totalLimit;
+
+    // Full GC notifications. (see SatoriFullGCNotification.cpp)
+    // the registered maxGenerationThreshold, 1..99, or 0 when nobody is registered
+    uint32_t m_fgnPercent;
+    // an approach was signaled and its Gen2 has not completed yet
+    bool m_fgnApproachPending;
+    SatoriLock m_fgnLock;
+    GCEvent m_fgnApproachEvent;
+    GCEvent m_fgnCompleteEvent;
 
     // how much more free space may be parked in reusable regions. set in Plan once the gen1
     // budget and cycle allocations are known, and spent as regions are parked. 0 stops parking any more.
@@ -798,6 +813,30 @@ private:
 #if _DEBUG
     void VerifyIncrementalRelocation();
 #endif
+
+    bool InitializeFullGCNotification();
+    // The only cost when nobody is registered is a load per budget check. (see MaybeTriggerGC)
+    FORCEINLINE void MaybeCheckFullGCApproach()
+    {
+        if (VolatileLoadWithoutBarrier(&m_fgnPercent) != 0)
+        {
+            CheckFullGCApproach();
+        }
+    }
+
+    void CheckFullGCApproach();
+    bool IsFullGCApproaching(uint32_t percent);
+    bool TrySignalFullGCApproachLocked();
+    void NotifyFullGCStart();
+    void SignalFullGCComplete();
+    int WaitForFullGCEvent(GCEvent* event, int millisecondsTimeout);
+
+    // Huge objects are allocated directly in Gen2 and trigger a Gen2 when this exceeds m_totalLimit. (see MaybeTriggerGC)
+    // The full GC approach check uses it too, so that it agrees with the trigger.
+    FORCEINLINE size_t Gen2DirectAllocPressure()
+    {
+        return m_gen2AddedSinceLastCollection * SatoriUtil::Gen2Target() / 100;
+    }
 
     void ASSERT_NO_WORK();
 };

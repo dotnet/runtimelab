@@ -167,28 +167,22 @@ void SatoriGC::SetLOHCompactionMode(int newLOHCompactionMode)
 
 bool SatoriGC::RegisterForFullGCNotification(uint32_t gen2Percentage, uint32_t lohPercentage)
 {
-    // NYI
-    return false;
+    return m_heap->Recycler()->RegisterForFullGCNotification(gen2Percentage, lohPercentage);
 }
 
 bool SatoriGC::CancelFullGCNotification()
 {
-    // NYI
-    return false;
+    return m_heap->Recycler()->CancelFullGCNotification();
 }
 
 int SatoriGC::WaitForFullGCApproach(int millisecondsTimeout)
 {
-    // NYI
-    // 1 - failed
-    return 1;
+    return m_heap->Recycler()->WaitForFullGCApproach(millisecondsTimeout);
 }
 
 int SatoriGC::WaitForFullGCComplete(int millisecondsTimeout)
 {
-    // NYI
-    // 1 - failed
-    return 1;
+    return m_heap->Recycler()->WaitForFullGCComplete(millisecondsTimeout);
 }
 
 unsigned SatoriGC::WhichGeneration(Object* obj)
