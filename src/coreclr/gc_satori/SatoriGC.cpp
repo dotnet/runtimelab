@@ -1122,7 +1122,8 @@ int SatoriGC::GetNumberOfHeaps()
 
 int SatoriGC::GetHomeHeapNumber()
 {
-    return SatoriHandlePartitioner::CurrentThreadPartition();
+    // only used to pick the handle table for a new handle
+    return SatoriHandlePartitioner::NewHandlePartition();
 }
 
 size_t SatoriGC::GetPromotedBytes(int heap_index)

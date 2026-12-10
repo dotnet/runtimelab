@@ -720,6 +720,27 @@ FORCEINLINE size_t Interlocked::CompareExchangeUnordered<size_t>(size_t volatile
 #endif
 }
 
+template <>
+FORCEINLINE uint8_t Interlocked::CompareExchangeUnordered<uint8_t>(uint8_t volatile *destination, uint8_t exchange, uint8_t comparand)
+{
+#ifdef _MSC_VER
+#if defined(HOST_ARM64)
+    return (uint8_t)_InterlockedCompareExchange8_nf((char*)destination, (char)exchange, (char)comparand);
+#else
+    return (uint8_t)_InterlockedCompareExchange8((char*)destination, (char)exchange, (char)comparand);
+#endif
+#else
+#ifdef INTERLOCKED_ARM64_LSE
+    if (__builtin_expect(UseLseAtomics(), 1))
+    {
+        return LseCompareExchangeUnordered(destination, exchange, comparand);
+    }
+#endif
+    __atomic_compare_exchange_n(destination, &comparand, exchange, /* weak */ false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    return comparand;
+#endif
+}
+
 template <typename T>
 FORCEINLINE T Interlocked::DecrementRel(T volatile *addend)
 {

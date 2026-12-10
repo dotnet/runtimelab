@@ -251,6 +251,14 @@ public:
         return (size_t)2 << highestBit;
     }
 
+    // index % count, for an index below 2 * count, such as the sum of two indices below count.
+    // Loops that visit count items from a rotated start use this instead of a divide per item.
+    static size_t WrapIndex(size_t index, size_t count)
+    {
+        _ASSERTE(index < count * 2);
+        return index < count ? index : index - count;
+    }
+
     static int32_t BucketForAlloc(size_t allocSize)
     {
         if (allocSize <= Satori::MIN_FREELIST_CAPACITY)
@@ -319,6 +327,19 @@ public:
         __builtin_prefetch(addr);
 #endif
     }
+
+    // Raises the priority of the current thread while it works with the EE suspended,
+    // returns the priority to pass to RestoreCurrentThreadPriority.
+    // Does nothing on other platforms. On Linux raising the priority needs privileges.
+#if TARGET_WINDOWS
+    static int BoostCurrentThreadPriority();
+
+    static void RestoreCurrentThreadPriority(int priority);
+#else
+    static int BoostCurrentThreadPriority() { return 0; }
+
+    static void RestoreCurrentThreadPriority(int) {}
+#endif
 
     // A cheap monotonically increasing timestamp, for deadline checks and similar heuristics.
     // This reads the hardware counter inline - typically just a few instructions.
@@ -632,32 +653,6 @@ public:
 #endif
     }
 
-    // Zeroes memory that allocations are about to use, from the start up.
-    // We zero in blocks, from the last block to the first one, so that the start is written last
-    // and is the most likely to be still in cache when used. Whatever the cache size, the part
-    // that fits stays hot, instead of losing all of it once the range does not fit.
-    // Within a block we use memset, which knows the best way to zero on the given hardware.
-    // Bigger ranges are object-sized zeroing rather than zeroing ahead. We leave them to memset,
-    // which may choose to not pollute the cache with them.
-    static void ZeroInitForAllocation(size_t start, size_t end)
-    {
-        const size_t blockSize = 4 * 1024;
-
-        _ASSERTE(start <= end);
-        if (end - start > 2 * MinZeroInitSize())
-        {
-            memset((void*)start, 0, end - start);
-            return;
-        }
-
-        while (end > start)
-        {
-            size_t blockStart = max(start, ALIGN_DOWN(end - 1, blockSize));
-            memset((void*)blockStart, 0, end - blockStart);
-            end = blockStart;
-        }
-    }
-
     // DOTNET_gcConservative
     static bool IsConservativeMode()
     {
@@ -779,17 +774,6 @@ public:
     {
         int64_t n = GCConfig::GetIncrRelocBacklog();
         return n < 0 ? 25 : (size_t)n;
-    }
-
-    static int HandlePartitionsCount()
-    {
-        int partitionCount = (int)GCConfig::GetHeapCount();
-        if (partitionCount < 1)
-        {
-            partitionCount = GCToOSInterface::GetTotalProcessorCount();
-        }
-
-        return partitionCount;
     }
 
     // DOTNET_gcParallel

@@ -40,3 +40,39 @@ uint8_t SatoriHandlePartitioner::s_currentTicket;
 //static
 uint8_t SatoriHandlePartitioner::s_completedTicket;
 
+// A thread puts its new handles in one partition for a run of this many handles, then moves to another partition.
+// Every partition is scanned by one GC thread, so spreading the handles of a thread over the partitions lets the GC
+// scan them in parallel. Runs tend to keep the handles of a thread together in handle clumps and cache lines, and
+// make picking the next partition rare.
+static const uint32_t NEW_HANDLE_RUN = 128;
+
+thread_local
+uint32_t t_newHandleCount;
+
+thread_local
+uint32_t t_newHandlePartition;
+
+// static
+int SatoriHandlePartitioner::NewHandlePartition()
+{
+    uint32_t count = (uint32_t)s_partitionCount;
+    if (count <= 1)
+    {
+        return 0;
+    }
+
+    uint32_t created = t_newHandleCount++;
+    if (created % NEW_HANDLE_RUN == 0)
+    {
+        // Every thread visits the partitions in its own pseudo-random order (splitmix64 of the thread and the run).
+        // If threads followed one order, threads that met in a partition would keep meeting in the next ones.
+        uint64_t z = SatoriUtil::GetCurrentThreadTag() + (uint64_t)(created / NEW_HANDLE_RUN) * 11400714819323198485llu;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9llu;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBllu;
+        z ^= z >> 31;
+        t_newHandlePartition = (uint32_t)(((z >> 32) * count) >> 32);
+    }
+
+    return (int)t_newHandlePartition;
+}
+

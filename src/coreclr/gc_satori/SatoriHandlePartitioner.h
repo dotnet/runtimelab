@@ -38,7 +38,10 @@ class SatoriHandlePartitioner
 public:
     static void Initialize()
     {
-        s_partitionCount = SatoriUtil::HandlePartitionsCount();
+        // A partition for every processor, as there is a handle table for every processor (see getNumberOfSlots).
+        // Fewer partitions would make more threads share a handle table and contend in its handle cache.
+        // DOTNET_GCHeapCount does not apply.
+        s_partitionCount = (int)GCToOSInterface::GetTotalProcessorCount();
         s_scanTickets = new (nothrow) uint8_t[s_partitionCount]{};
     }
 
@@ -52,9 +55,13 @@ public:
         return s_partitionCount;
     }
 
+    // the partition (and its handle table) for a new handle of the current thread
+    static int NewHandlePartition();
+
     static int CurrentThreadPartition()
     {
-        if (!s_partitionCount)
+        // with one partition (or none yet) there is nothing to choose
+        if (s_partitionCount <= 1)
         {
             return 0;
         }
@@ -70,7 +77,9 @@ public:
             value = (uint32_t)((thread * 11400714819323198485llu) >> 32);
         }
 
-        return (int)(value % (uint32_t)s_partitionCount);
+        // processor numbers are usually below the partition count already, so there is nothing to divide
+        uint32_t count = (uint32_t)s_partitionCount;
+        return (int)(value < count ? value : value % count);
     }
 
     template <typename F>
@@ -81,7 +90,7 @@ public:
             int startPartition = CurrentThreadPartition();
              for (int i = 0; i < s_partitionCount; i++)
             {
-                int partition = (i + startPartition) % s_partitionCount;
+                int partition = (int)SatoriUtil::WrapIndex((size_t)(i + startPartition), (size_t)s_partitionCount);
                 uint8_t partitionTicket = VolatileLoadWithoutBarrier(&s_scanTickets[partition]);
                 if (partitionTicket != s_currentTicket)
                 {
