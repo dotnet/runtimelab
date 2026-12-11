@@ -23,6 +23,8 @@
 #include <cstring>
 #include <new>
 
+template<typename T> struct cdac_data;
+
 struct LxrSpan
 {
     uintptr_t start;
@@ -33,6 +35,7 @@ struct LxrSpan
 // address on demand; after that, Find is a binary search that any number of threads may run at the same time.
 class LxrSpanList final
 {
+    friend struct ::cdac_data<LxrSpanList>;
 public:
     LxrSpanList() : m_data(nullptr), m_size(0), m_capacity(0), m_sort_state(2) {}
     ~LxrSpanList() { free(m_data); }

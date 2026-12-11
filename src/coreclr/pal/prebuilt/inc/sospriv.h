@@ -80,6 +80,13 @@ typedef interface ISOSMemoryEnum ISOSMemoryEnum;
 #endif 	/* __ISOSMemoryEnum_FWD_DEFINED__ */
 
 
+#ifndef __ISOSGCHeapWalk_FWD_DEFINED__
+#define __ISOSGCHeapWalk_FWD_DEFINED__
+typedef interface ISOSGCHeapWalk ISOSGCHeapWalk;
+
+#endif 	/* __ISOSGCHeapWalk_FWD_DEFINED__ */
+
+
 #ifndef __ISOSDacInterface_FWD_DEFINED__
 #define __ISOSDacInterface_FWD_DEFINED__
 typedef interface ISOSDacInterface ISOSDacInterface;
@@ -4303,6 +4310,227 @@ EXTERN_C const IID IID_ISOSDacInterface18;
 
 
 #endif 	/* __ISOSDacInterface18_INTERFACE_DEFINED__ */
+
+
+/* interface __MIDL_itf_sospriv_0000_0026 */
+/* [local] */ 
+
+#ifndef _SOS_GCHeapWalkData
+#define _SOS_GCHeapWalkData
+typedef struct _SOSGCHeapInfo
+    {
+    unsigned int HeapModel;
+    unsigned int MaxGeneration;
+    unsigned int HeapCount;
+    BOOL StructuresValid;
+    } 	SOSGCHeapInfo;
+
+typedef struct _SOSGCHeapRange
+    {
+    CLRDATA_ADDRESS Start;
+    CLRDATA_ADDRESS End;
+    unsigned int Kind;
+    int Generation;
+    unsigned int Flags;
+    unsigned int Reserved;
+    } 	SOSGCHeapRange;
+
+typedef struct _SOSGCHeapObject
+    {
+    CLRDATA_ADDRESS Address;
+    CLRDATA_ADDRESS MethodTable;
+    UINT64 Size;
+    } 	SOSGCHeapObject;
+
+typedef struct _SOSGCFinalizableObject
+    {
+    CLRDATA_ADDRESS Address;
+    CLRDATA_ADDRESS RootAddress;
+    int Generation;
+    unsigned int State;
+    unsigned int Flags;
+    } 	SOSGCFinalizableObject;
+
+#endif //_SOS_GCHeapWalkData
+
+
+extern RPC_IF_HANDLE __MIDL_itf_sospriv_0000_0026_v0_0_c_ifspec;
+extern RPC_IF_HANDLE __MIDL_itf_sospriv_0000_0026_v0_0_s_ifspec;
+
+#ifndef __ISOSGCHeapWalk_INTERFACE_DEFINED__
+#define __ISOSGCHeapWalk_INTERFACE_DEFINED__
+
+/* interface ISOSGCHeapWalk */
+/* [uuid][local][object] */ 
+
+
+EXTERN_C const IID IID_ISOSGCHeapWalk;
+
+#if defined(__cplusplus) && !defined(CINTERFACE)
+    
+    MIDL_INTERFACE("e4e74ee4-41b0-432a-b4ab-a0cc8bbe913c")
+    ISOSGCHeapWalk : public IUnknown
+    {
+    public:
+        virtual HRESULT STDMETHODCALLTYPE GetGCName( 
+            /* [in] */ unsigned int count,
+            /* [size_is][out] */ WCHAR *name,
+            /* [out] */ unsigned int *pNeeded) = 0;
+        
+        virtual HRESULT STDMETHODCALLTYPE GetHeapInfo( 
+            /* [out] */ SOSGCHeapInfo *info) = 0;
+        
+        virtual HRESULT STDMETHODCALLTYPE GetHeapRanges( 
+            /* [in] */ unsigned int count,
+            /* [length_is][size_is][out] */ SOSGCHeapRange *ranges,
+            /* [out] */ unsigned int *pNeeded) = 0;
+        
+        virtual HRESULT STDMETHODCALLTYPE GetHeapRangeObjects( 
+            /* [in] */ CLRDATA_ADDRESS rangeStart,
+            /* [in] */ CLRDATA_ADDRESS startAt,
+            /* [in] */ unsigned int count,
+            /* [length_is][size_is][out] */ SOSGCHeapObject *objects,
+            /* [out] */ unsigned int *pFetched) = 0;
+        
+        virtual HRESULT STDMETHODCALLTYPE GetHeapRange( 
+            /* [in] */ CLRDATA_ADDRESS address,
+            /* [out] */ SOSGCHeapRange *range) = 0;
+        
+        virtual HRESULT STDMETHODCALLTYPE FindContainingObject( 
+            /* [in] */ CLRDATA_ADDRESS address,
+            /* [out] */ SOSGCHeapObject *obj) = 0;
+
+        virtual HRESULT STDMETHODCALLTYPE GetFinalizableObjects( 
+            /* [in] */ unsigned int startAt,
+            /* [in] */ unsigned int count,
+            /* [length_is][size_is][out] */ SOSGCFinalizableObject *objects,
+            /* [out] */ unsigned int *pFetched) = 0;
+        
+    };
+    
+    
+#else 	/* C style interface */
+
+    typedef struct ISOSGCHeapWalkVtbl
+    {
+        BEGIN_INTERFACE
+        
+        DECLSPEC_XFGVIRT(IUnknown, QueryInterface)
+        HRESULT ( STDMETHODCALLTYPE *QueryInterface )( 
+            ISOSGCHeapWalk * This,
+            /* [in] */ REFIID riid,
+            /* [annotation][iid_is][out] */ 
+            _COM_Outptr_  void **ppvObject);
+        
+        DECLSPEC_XFGVIRT(IUnknown, AddRef)
+        ULONG ( STDMETHODCALLTYPE *AddRef )( 
+            ISOSGCHeapWalk * This);
+        
+        DECLSPEC_XFGVIRT(IUnknown, Release)
+        ULONG ( STDMETHODCALLTYPE *Release )( 
+            ISOSGCHeapWalk * This);
+        
+        DECLSPEC_XFGVIRT(ISOSGCHeapWalk, GetGCName)
+        HRESULT ( STDMETHODCALLTYPE *GetGCName )( 
+            ISOSGCHeapWalk * This,
+            /* [in] */ unsigned int count,
+            /* [size_is][out] */ WCHAR *name,
+            /* [out] */ unsigned int *pNeeded);
+        
+        DECLSPEC_XFGVIRT(ISOSGCHeapWalk, GetHeapInfo)
+        HRESULT ( STDMETHODCALLTYPE *GetHeapInfo )( 
+            ISOSGCHeapWalk * This,
+            /* [out] */ SOSGCHeapInfo *info);
+        
+        DECLSPEC_XFGVIRT(ISOSGCHeapWalk, GetHeapRanges)
+        HRESULT ( STDMETHODCALLTYPE *GetHeapRanges )( 
+            ISOSGCHeapWalk * This,
+            /* [in] */ unsigned int count,
+            /* [length_is][size_is][out] */ SOSGCHeapRange *ranges,
+            /* [out] */ unsigned int *pNeeded);
+        
+        DECLSPEC_XFGVIRT(ISOSGCHeapWalk, GetHeapRangeObjects)
+        HRESULT ( STDMETHODCALLTYPE *GetHeapRangeObjects )( 
+            ISOSGCHeapWalk * This,
+            /* [in] */ CLRDATA_ADDRESS rangeStart,
+            /* [in] */ CLRDATA_ADDRESS startAt,
+            /* [in] */ unsigned int count,
+            /* [length_is][size_is][out] */ SOSGCHeapObject *objects,
+            /* [out] */ unsigned int *pFetched);
+        
+        DECLSPEC_XFGVIRT(ISOSGCHeapWalk, GetHeapRange)
+        HRESULT ( STDMETHODCALLTYPE *GetHeapRange )( 
+            ISOSGCHeapWalk * This,
+            /* [in] */ CLRDATA_ADDRESS address,
+            /* [out] */ SOSGCHeapRange *range);
+        
+        DECLSPEC_XFGVIRT(ISOSGCHeapWalk, FindContainingObject)
+        HRESULT ( STDMETHODCALLTYPE *FindContainingObject )( 
+            ISOSGCHeapWalk * This,
+            /* [in] */ CLRDATA_ADDRESS address,
+            /* [out] */ SOSGCHeapObject *obj);
+
+        DECLSPEC_XFGVIRT(ISOSGCHeapWalk, GetFinalizableObjects)
+        HRESULT ( STDMETHODCALLTYPE *GetFinalizableObjects )( 
+            ISOSGCHeapWalk * This,
+            /* [in] */ unsigned int startAt,
+            /* [in] */ unsigned int count,
+            /* [length_is][size_is][out] */ SOSGCFinalizableObject *objects,
+            /* [out] */ unsigned int *pFetched);
+        
+        END_INTERFACE
+    } ISOSGCHeapWalkVtbl;
+
+    interface ISOSGCHeapWalk
+    {
+        CONST_VTBL struct ISOSGCHeapWalkVtbl *lpVtbl;
+    };
+
+    
+
+#ifdef COBJMACROS
+
+
+#define ISOSGCHeapWalk_QueryInterface(This,riid,ppvObject)	\
+    ( (This)->lpVtbl -> QueryInterface(This,riid,ppvObject) ) 
+
+#define ISOSGCHeapWalk_AddRef(This)	\
+    ( (This)->lpVtbl -> AddRef(This) ) 
+
+#define ISOSGCHeapWalk_Release(This)	\
+    ( (This)->lpVtbl -> Release(This) ) 
+
+
+#define ISOSGCHeapWalk_GetGCName(This,count,name,pNeeded)	\
+    ( (This)->lpVtbl -> GetGCName(This,count,name,pNeeded) ) 
+
+#define ISOSGCHeapWalk_GetHeapInfo(This,info)	\
+    ( (This)->lpVtbl -> GetHeapInfo(This,info) ) 
+
+#define ISOSGCHeapWalk_GetHeapRanges(This,count,ranges,pNeeded)	\
+    ( (This)->lpVtbl -> GetHeapRanges(This,count,ranges,pNeeded) ) 
+
+#define ISOSGCHeapWalk_GetHeapRangeObjects(This,rangeStart,startAt,count,objects,pFetched)	\
+    ( (This)->lpVtbl -> GetHeapRangeObjects(This,rangeStart,startAt,count,objects,pFetched) ) 
+
+#define ISOSGCHeapWalk_GetHeapRange(This,address,range)	\
+    ( (This)->lpVtbl -> GetHeapRange(This,address,range) ) 
+
+#define ISOSGCHeapWalk_FindContainingObject(This,address,obj)	\
+    ( (This)->lpVtbl -> FindContainingObject(This,address,obj) ) 
+
+#define ISOSGCHeapWalk_GetFinalizableObjects(This,startAt,count,objects,pFetched)	\
+    ( (This)->lpVtbl -> GetFinalizableObjects(This,startAt,count,objects,pFetched) ) 
+
+#endif /* COBJMACROS */
+
+
+#endif 	/* C style interface */
+
+
+
+
+#endif 	/* __ISOSGCHeapWalk_INTERFACE_DEFINED__ */
 
 
 /* Additional Prototypes for ALL interfaces */

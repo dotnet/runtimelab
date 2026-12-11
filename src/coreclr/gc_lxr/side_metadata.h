@@ -4,6 +4,8 @@
 #ifndef SIDE_METADATA_H
 #define SIDE_METADATA_H
 
+template<typename T> struct cdac_data;
+
 enum class SideMetadataScope : uint8_t
 {
     Global,
@@ -158,6 +160,7 @@ class SideMetadataManager;
 // may change the value between the two loads; a real decoding fault does not go away.
 class SideMetadataAccessor final
 {
+    friend struct ::cdac_data<SideMetadataAccessor>;
 public:
     SideMetadataAccessor() = default;
 

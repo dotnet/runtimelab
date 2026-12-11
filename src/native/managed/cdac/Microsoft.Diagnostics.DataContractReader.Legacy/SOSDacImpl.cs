@@ -109,9 +109,14 @@ public sealed unsafe partial class SOSDacImpl
     {
         ppv = default;
 
-        return iid == typeof(ICLRDataEnumMemoryRegions).GUID
-            ? CustomQueryInterfaceResult.Failed
-            : CustomQueryInterfaceResult.NotHandled;
+        if (iid == typeof(ICLRDataEnumMemoryRegions).GUID)
+            return CustomQueryInterfaceResult.Failed;
+
+        // Only GCs without the CoreCLR GC data structures are inspected through ISOSGCHeapWalk.
+        if (iid == typeof(ISOSGCHeapWalk).GUID && !IsGCHeapWalkSupported())
+            return CustomQueryInterfaceResult.Failed;
+
+        return CustomQueryInterfaceResult.NotHandled;
     }
 
     #region ISOSDacInterface
@@ -1300,7 +1305,16 @@ public sealed unsafe partial class SOSDacImpl
                 throw new ArgumentException();
             IGC gc = _target.Contracts.GC;
             string[] heapType = gc.GetGCIdentifiers();
-            if (!heapType.Contains(GCIdentifiers.Workstation) && !heapType.Contains(GCIdentifiers.Server))
+            if (gc.GetHeapModel() == GCHeapModel.Ranges)
+            {
+                // A GC without the CoreCLR GC data structures. It is described like a workstation GC,
+                // and its heap is inspected through ISOSGCHeapWalk.
+                data->g_max_generation = gc.GetMaxGeneration();
+                data->bServerMode = 0;
+                data->bGcStructuresValid = gc.GetGCStructuresValid() ? 1 : 0;
+                data->HeapCount = gc.GetGCHeapCount();
+            }
+            else if (!heapType.Contains(GCIdentifiers.Workstation) && !heapType.Contains(GCIdentifiers.Server))
             {
                 // If the GC type is not recognized, we cannot provide heap data
                 hr = HResults.E_FAIL;
@@ -1319,7 +1333,8 @@ public sealed unsafe partial class SOSDacImpl
         }
 
 #if DEBUG
-        if (_legacyImpl is not null)
+        // The legacy DAC does not support GCs without the CoreCLR GC data structures.
+        if (_legacyImpl is not null && !IsGCHeapWalkSupported())
         {
             DacpGcHeapData dataLocal = default;
             int hrLocal = _legacyImpl.GetGCHeapData(&dataLocal);

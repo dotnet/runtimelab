@@ -29,6 +29,7 @@
 
 #include "common.h"
 #include "../gc.h"
+#include "SatoriLock.h"
 
 class SatoriHeap;
 class SatoriAllocator;
@@ -48,10 +49,27 @@ public:
 private:
     SatoriHeap* m_heap;
 
+    struct FrozenSegment
+    {
+        FrozenSegment* next;
+        uintptr_t start;
+        uintptr_t allocated;
+        uintptr_t committed;
+        uintptr_t reserved;
+    };
+
+    FrozenSegment* m_frozenSegments = nullptr;
+    SatoriLock m_frozenSegmentsLock;
+
     bool    m_gcInProgress;
     bool    m_shuttingDown;
 
     GCEvent* m_waitForGCEvent;
+
+    // The number of slots in a handle table bucket, published for diagnostic readers (the cDAC).
+    static uint32_t s_handleTableSlotCount;
+
+    friend struct ::cdac_data<SatoriGC>;
 
     bool CheckEscapeSatoriRange(size_t dst, size_t src, size_t len);
     void SetCardsAfterBulkCopy(size_t dst, size_t src, size_t len);

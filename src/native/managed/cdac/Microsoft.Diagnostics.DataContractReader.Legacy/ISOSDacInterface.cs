@@ -1344,3 +1344,94 @@ public unsafe partial interface ISOSDacInterface18
         [In, Out, MarshalUsing(CountElementName = nameof(count))] SOSGCSlotLifetime[]? lifetimes,
         uint* pNeeded);
 }
+
+public struct SOSGCHeapInfo
+{
+    // 0 = the CoreCLR GC (use the ISOSDacInterface GC APIs), 1 = heap described only by ranges (use ISOSGCHeapWalk)
+    public uint HeapModel;
+    public uint MaxGeneration;
+    public uint HeapCount;
+    public Interop.BOOL StructuresValid;
+}
+
+public struct SOSGCHeapRange
+{
+    public ClrDataAddress Start;
+    public ClrDataAddress End;
+    // 0 = normal, 1 = large objects, 2 = pinned objects, 3 = non-GC (frozen) objects
+    public uint Kind;
+    // The generation of the objects in the range, or -1 when it is not the same for all objects
+    public int Generation;
+    // 1 = some objects of the range may not be enumerable
+    public uint Flags;
+    public uint Reserved;
+}
+
+public struct SOSGCHeapObject
+{
+    public ClrDataAddress Address;
+    // 0 when the heap could not be parsed at Address
+    public ClrDataAddress MethodTable;
+    public ulong Size;
+}
+
+public struct SOSGCFinalizableObject
+{
+    public ClrDataAddress Address;
+    public ClrDataAddress RootAddress;
+    public int Generation;
+    public uint State;
+    public uint Flags;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct SOSGCOutOfMemoryInfo
+{
+    public fixed char Reason[128];
+    public ulong RequestedSize;
+    public ulong GCIndex;
+    public uint Flags;
+    public uint DetailCount;
+    public fixed char DetailNames[8 * 64];
+    public fixed ulong DetailValues[8];
+}
+
+// Collector-neutral access to the GC heap, for GCs that do not have the data structures of the CoreCLR GC
+// (generation tables, segments, ...). The interface is only available when the heap is described by ranges.
+[GeneratedComInterface]
+[Guid("e4e74ee4-41b0-432a-b4ab-a0cc8bbe913c")]
+public unsafe partial interface ISOSGCHeapWalk
+{
+    // Gets the name of the GC (its comma-separated GC identifiers, for example "satori").
+    [PreserveSig]
+    int GetGCName(uint count, char* name, uint* pNeeded);
+
+    [PreserveSig]
+    int GetHeapInfo(SOSGCHeapInfo* info);
+
+    // Gets the ranges of the heap that contain objects. Pass count = 0 to get the number of ranges.
+    [PreserveSig]
+    int GetHeapRanges(uint count, SOSGCHeapRange* ranges, uint* pNeeded);
+
+    // Gets the next objects of the range that starts at rangeStart, starting at startAt
+    // (0 for the start of the range, or the end of the last object returned).
+    // Returns S_FALSE when the end of the range has been reached. If the heap can not be parsed,
+    // the last object returned has a MethodTable of 0 and the enumeration of the range is over.
+    [PreserveSig]
+    int GetHeapRangeObjects(ClrDataAddress rangeStart, ClrDataAddress startAt, uint count, SOSGCHeapObject* objects, uint* pFetched);
+
+    // Gets the range that contains an address. Returns S_FALSE if the address is not in the heap.
+    [PreserveSig]
+    int GetHeapRange(ClrDataAddress address, SOSGCHeapRange* range);
+
+    // Gets the object that contains an address. Returns S_FALSE if there is none.
+    [PreserveSig]
+    int FindContainingObject(ClrDataAddress address, SOSGCHeapObject* obj);
+
+    // Gets registered and ready finalizable objects starting at startAt. Returns S_FALSE at the end.
+    [PreserveSig]
+    int GetFinalizableObjects(uint startAt, uint count, SOSGCFinalizableObject* objects, uint* pFetched);
+
+    [PreserveSig]
+    int GetOutOfMemoryInfo(SOSGCOutOfMemoryInfo* info);
+}

@@ -209,6 +209,8 @@ public:
     }
 
 private:
+    friend struct ::cdac_data<SatoriWorkChunk>;
+
     size_t m_top;
     SatoriWorkChunk* m_next;
 

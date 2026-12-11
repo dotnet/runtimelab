@@ -45,6 +45,14 @@ namespace SVR
 // This symbol populates GcDacVars with handle table dacvars.
 extern void PopulateHandleTableDacVars(GcDacVars* dacVars);
 
+#if defined(FEATURE_SATORI_GC) && defined(GC_DESCRIPTOR)
+extern "C"
+{
+    struct ContractDescriptor;
+    extern ContractDescriptor GCContractDescriptorSatori;
+}
+#endif // FEATURE_SATORI_GC && GC_DESCRIPTOR
+
 GC_EXPORT
 void LOCALGC_CALLCONV
 GC_VersionInfo(/* InOut */ VersionInfo* info)
@@ -140,6 +148,10 @@ GC_Initialize(
 
     g_gc_heap_type = GC_HEAP_CUSTOM;
     heap = new(nothrow) SatoriGC();
+#ifdef GC_DESCRIPTOR
+    // Satori does not publish the legacy DAC variables, only the cDAC descriptor.
+    gcDacVars->gc_descriptor = (void*)&GCContractDescriptorSatori;
+#endif // GC_DESCRIPTOR
 
 #else
 

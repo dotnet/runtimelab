@@ -10,8 +10,34 @@
 #include "lxr_collection_policy.h"
 #include "lxr_heap_sizing.h"
 
+enum class LxrOutOfMemoryReason : uint32_t
+{
+    None = 0,
+    MutatorLimit = 1,
+    CommitLimit = 2,
+    NativeMetadataLimit = 3,
+    OperatingSystemCommitFailure = 4,
+    ManagedHeapHardLimit = 5,
+    LargeObjectSpaceLimit = 6,
+    ImmixSpaceLimit = 7,
+    NoFreeSpace = 8,
+    GrowthFailure = 9,
+};
+
+struct LxrOutOfMemoryInfo
+{
+    std::atomic<uint32_t> sequence{0};
+    uint32_t reason;
+    uint32_t flags;
+    uint32_t detailCount;
+    uint64_t requestedSize;
+    uint64_t gcCount;
+    uint64_t details[8];
+};
+
 class LxrGcHeap final : public IGCHeapInternal
 {
+    friend struct ::cdac_data<LxrGcHeap>;
 public:
     LxrGcHeap();
 
@@ -175,7 +201,6 @@ private:
     static bool CanAdmitRange(size_t firstSlot, size_t slotCount, size_t nativeBytes, void* heap);
 #ifdef TARGET_WINDOWS
     static bool GetJobCommittedBytes(uint64_t* committed);
-    void RecordCommitRefusal(uint64_t addedBytes, uint64_t committedBytes, bool jobLimit);
 #endif // TARGET_WINDOWS
     static bool AdmitCards(size_t firstSlot, size_t slotCount, bool initialize, void* heap);
     bool CommitCards(size_t firstSlot, size_t slotCount);
@@ -234,7 +259,7 @@ private:
     void RetireAllocationSpan(gc_alloc_context* context, bool subtractUnused);
     void RegisterFinalizable(Object* object, uint32_t flags);
     LxrRcResult TryGrow(bool large, size_t size);
-    void ReportOutOfMemory(size_t size, LxrRcResult growth);
+    void ReportOutOfMemory(size_t size, LxrRcResult growth, uint32_t flags);
     size_t PolicyReserveBytes() const;
     LxrRcResult CollectForPressure(bool emergency, bool user, bool heapFull = false);
     LxrRcResult UpdatePolicyHints();
@@ -263,22 +288,17 @@ private:
     bool m_large_reserve_defaulted = false;
     bool m_hard_limit_explicit = false;
     bool m_native_limit_defaulted = false;
-    // The out-of-memory message is printed once per process. m_native_refused_bytes is the size of the native planes that
-    // CanAdmitRange refused last (0 if it never refused).
+    // The out-of-memory message is printed once per process.
     std::atomic<bool> m_out_of_memory_reported{false};
-    std::atomic<size_t> m_native_refused_bytes{0};
+    std::atomic<uint32_t> m_oom_record_lock{0};
+    LxrOutOfMemoryInfo m_oom_info{};
     // The commit limits of the Windows job object of the process (0: no limit, or not Windows) and the headroom that a
     // growth leaves free below each (lxr_default_limits.h, CommitHeadroomBytes; LXRCommitHeadroomMB). The process limit
     // is compared with the commit of this process, and the job limit with the commit of all processes in the job.
-    // m_commit_refused_bytes is the commit that CanAdmitRange refused last, m_commit_refused_committed the commit that it
-    // compared with the limit, and m_commit_refused_job tells if the limit was the job limit.
     uint64_t m_process_commit_limit = 0;
     uint64_t m_process_commit_headroom = 0;
     uint64_t m_job_commit_limit = 0;
     uint64_t m_job_commit_headroom = 0;
-    std::atomic<size_t> m_commit_refused_bytes{0};
-    std::atomic<size_t> m_commit_refused_committed{0};
-    std::atomic<bool> m_commit_refused_job{false};
     std::atomic<LxrCollectionCause> m_collection_cause{LxrCollectionCause::None};
     // Heap sizing (lxr_heap_sizing.h). The sizer is used with the collection lock held. The live estimate is written by
     // FinishLazy, on a worker thread.

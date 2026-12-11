@@ -2278,10 +2278,8 @@ LxrRcResult LxrReferenceCounting::Allocate(
         {
             ImmixMarkingContext marking = m_marking.load(std::memory_order_acquire)
                 ? ImmixMarkingContext::ConcurrentOrFinalMark : ImmixMarkingContext::Inactive;
-#ifdef LXR_OBJECT_START_WALK
             // The hole is left behind: the span of its objects ends at the used point.
             ClosePinnedSpan(m_pinned_allocator.GetCursor());
-#endif // LXR_OBJECT_START_WALK
             result = m_pinned_allocator.TryRefill(
                 recycled ? ImmixAllocationSource::MutatorPinnedRecycled : ImmixAllocationSource::MutatorPinnedFresh,
                 marking, &status);
@@ -2296,13 +2294,11 @@ LxrRcResult LxrReferenceCounting::Allocate(
             }
             result = m_pinned_allocator.TryAllocate(request, &start, &status);
         }
-#ifdef LXR_OBJECT_START_WALK
         if (result == SideMetadataResult::Success && status == ImmixAllocationStatus::Allocated &&
             m_pinned_span_start == 0)
         {
             m_pinned_span_start = start;
         }
-#endif // LXR_OBJECT_START_WALK
         m_pinned_lock.clear(std::memory_order_release);
         if (result != SideMetadataResult::Success || status != ImmixAllocationStatus::Allocated)
         {
@@ -2786,10 +2782,8 @@ LxrRcResult LxrReferenceCounting::FlushMutators()
     }
     if (!m_observer)
     {
-#ifdef LXR_OBJECT_START_WALK
         // The pinned allocator records a span like a mutator does. Mutators are stopped, so no pinned allocation runs.
         ClosePinnedSpan(m_pinned_allocator.GetCursor());
-#endif // LXR_OBJECT_START_WALK
         while (m_detached_lock.test_and_set(std::memory_order_acquire))
         {
             YieldProcessor();
@@ -3803,6 +3797,8 @@ size_t LxrReferenceCounting::FindCountedSlotBelow(size_t lowerSlot, size_t slot)
     }
 }
 
+#endif // LXR_OBJECT_START_WALK
+
 void LxrReferenceCounting::ClosePinnedSpan(uintptr_t end)
 {
 #if defined(LXR_WALK_NO_PINNED_SPAN_CONTROL)
@@ -3830,9 +3826,7 @@ void LxrReferenceCounting::ClosePinnedSpan(uintptr_t end)
     }
     m_span_metrics[0].fetch_add(1, std::memory_order_relaxed);
     m_span_metrics[1].fetch_add(end - start, std::memory_order_relaxed);
-    m_metrics[AllocatedBytes].fetch_add(end - start, std::memory_order_relaxed);
 }
-#endif // LXR_OBJECT_START_WALK
 
 LxrRcResult LxrReferenceCounting::RelocateRoot(Object** slot, bool interior, bool pinned) const
 {

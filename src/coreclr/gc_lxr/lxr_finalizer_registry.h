@@ -21,6 +21,7 @@
 #ifndef LXR_FINALIZER_REGISTRY_H
 #define LXR_FINALIZER_REGISTRY_H
 
+#include "gc.h"
 #include <atomic>
 #include <algorithm>
 #include <cstddef>
@@ -116,6 +117,8 @@ public:
     size_t GetChunkCount() const { return m_chunks.load(std::memory_order_relaxed); }
 
 private:
+    template<typename T> friend struct cdac_data;
+
     struct Chunk
     {
         Chunk() : next(nullptr), count(0)
@@ -184,6 +187,8 @@ public:
     }
 
 private:
+    template<typename T> friend struct cdac_data;
+
     uintptr_t* m_data;
     size_t m_size;
     size_t m_capacity;
@@ -554,6 +559,8 @@ public:
     bool HasReleases() const { return !m_released.IsEmpty(); }
 
 private:
+    template<typename T> friend struct cdac_data;
+
     static Object* Strip(uintptr_t entry) { return reinterpret_cast<Object*>(entry & ~CriticalBit); }
 
     // The count of an entry that a tracing pause drops or merges. It waits here, where relocation can reach it, and

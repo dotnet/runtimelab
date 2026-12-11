@@ -55,6 +55,8 @@ public static class CoreCLRContracts
         registry.Register<IReJIT>("c1", static t => new ReJIT_1(t));
 
         registry.Register<IGC>("c1", static t => new GC_1(t));
+        registry.Register<IGC>("satori1", static t => new GC_Satori_1(t));
+        registry.Register<IGC>("lxr1", static t => new GC_Lxr_1(t));
 
         registry.Register<IGCInfo>("c1", static t =>
         {

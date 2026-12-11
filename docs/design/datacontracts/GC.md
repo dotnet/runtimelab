@@ -66,6 +66,16 @@ public readonly struct GCOomData
     public TargetNUInt AvailablePagefileMB { get; init; }
     public bool LohP { get; init; }
 }
+
+public readonly record struct GCOutOfMemoryDetail(string Name, ulong Value);
+
+public readonly record struct GCOutOfMemoryInfo(
+    string Reason,
+    ulong RequestedSize,
+    ulong GCIndex,
+    bool IsLargeObject,
+    bool IsPinnedObject,
+    IReadOnlyList<GCOutOfMemoryDetail> Details);
 ```
 
 ```csharp
@@ -142,7 +152,46 @@ public readonly struct GCOomData
 
     // Aligns an object's raw size (base size + component bytes) to the alignment required by its containing segment
     ulong AlignObjectSize(ulong size, GCSegmentClassification generation);
+
+    // Collector-neutral heap inspection. GCs that report GCHeapModel.Ranges implement these instead of
+    // the heap data, generation table and segment APIs above. Version c1 reports GCHeapModel.Default.
+    GCHeapModel GetHeapModel();
+
+    // Enumerates the ranges of the heap that contain objects.
+    IEnumerable<GCHeapRange> EnumerateHeapRanges();
+
+    // Reports readable payload and side-metadata spans needed to walk a selective heap dump.
+    // The caller must also capture the target reads made while collecting these spans.
+    IEnumerable<TargetSpan> EnumerateHeapCaptureRegions();
+
+    // Enumerates the objects of a range in address order, including free objects. The enumeration starts at
+    // startAt, which must be an object or the end of an object previously returned for the range, or at the
+    // start of the range when startAt is null. If the heap cannot be parsed, the last object returned is not valid (see GCHeapObject.IsValid).
+    IEnumerable<GCHeapObject> EnumerateObjects(GCHeapRange range, TargetPointer startAt);
+
+    // Gets the heap range that contains an address.
+    bool TryGetHeapRange(TargetPointer address, out GCHeapRange range);
+
+    // Finds the object that contains an address. Free objects are not reported.
+    bool TryFindContainingObject(TargetPointer address, out GCHeapObject obj);
+
+    // Enumerates registered and ready finalizable objects. Ready objects expose the address of their
+    // root slot; registered objects have a null RootAddress.
+    IEnumerable<GCFinalizableObject> EnumerateFinalizableObjects();
+
+    // Returns the entries and whether the snapshot is complete, including when the list is empty.
+    GCFinalizationSnapshot GetFinalizationSnapshot();
+
+    // Returns the most recently recorded allocation failure for collectors with a range-based heap.
+    bool TryGetOutOfMemoryInfo(out GCOutOfMemoryInfo info);
 ```
+
+`TryGetOutOfMemoryInfo` is implemented by range-based collectors. Its reason and named details are
+collector-neutral at the contract boundary; a collector can expose only the failure context it
+actually records. The default CoreCLR GC continues to use `GetOomData`.
+
+The range-based collectors read the OOM sequence before and after the complete payload. A zero
+or odd sequence, or a sequence that changes during the read, does not describe a published record.
 
 ```csharp
 public enum FreeRegionKind
@@ -182,6 +231,71 @@ public readonly record struct GCHeapSegmentInfo(
     TargetPointer Start,
     TargetPointer End,
     GCSegmentClassification Generation);
+```
+
+```csharp
+public enum GCHeapModel
+{
+    // The CoreCLR GC: heaps, generation tables and segments or regions.
+    Default = 0,
+    // A GC without the CoreCLR GC data structures, described only by heap ranges.
+    Ranges = 1,
+}
+
+public enum GCHeapRangeKind
+{
+    Normal = 0,
+    Large = 1,
+    Pinned = 2,
+    NonGC = 3,
+}
+
+[Flags]
+public enum GCHeapRangeFlags
+{
+    None = 0,
+    // Some objects in the range may not be enumerable, for example because an allocation
+    // or a thread-local collection was in progress in the range.
+    Partial = 0x1,
+}
+
+// Generation is -1 when it is not the same for all objects of the range.
+public readonly record struct GCHeapRange(
+    TargetPointer Start,
+    TargetPointer End,
+    GCHeapRangeKind Kind,
+    int Generation,
+    GCHeapRangeFlags Flags);
+
+// A null MethodTable and a zero Size mean that the heap could not be parsed at Address.
+public readonly record struct GCHeapObject(
+    TargetPointer Address,
+    TargetPointer MethodTable,
+    ulong Size)
+{
+    public bool IsValid => MethodTable != TargetPointer.Null && Size != 0;
+}
+
+public enum GCFinalizableObjectState
+{
+    Registered,
+    Ready,
+}
+
+[Flags]
+public enum GCFinalizableObjectFlags
+{
+    None = 0,
+    Critical = 1,
+    Partial = 2,
+}
+
+public readonly record struct GCFinalizableObject(
+    TargetPointer Address,
+    TargetPointer RootAddress,
+    int Generation,
+    GCFinalizableObjectState State,
+    GCFinalizableObjectFlags Flags);
 ```
 
 ## Version 1
@@ -1202,3 +1316,264 @@ ulong IGC.AlignObjectSize(ulong size, GCSegmentClassification generation)
         : AlignForSmallObject(size);    // (size + ALIGNCONST) & ~ALIGNCONST
 }
 ```
+
+## Version satori1
+
+The version of the contract implemented by the Satori GC (`src/coreclr/gc_satori`). The contract
+name stays `GC`; the version string identifies the collector. Other collectors are expected to
+use their own version strings (for example `lxr1`) and implement the same collector-neutral APIs.
+
+Satori has a single heap and no generation table, segments, or card-table bookkeeping. It does not
+expose the CoreCLR GC's OOM history, but records the most recent allocation failure through
+`TryGetOutOfMemoryInfo`, including the request size, GC count, large/pinned flags, and committed heap
+bytes. Its finalization structures differ from the CoreCLR GC's `CFinalize` layout.
+`GetHeapModel` returns `GCHeapModel.Ranges`, and the
+heap is inspected through `EnumerateHeapRanges`, `EnumerateObjects`, `TryGetHeapRange` and
+`TryFindContainingObject`. The APIs that only apply to the CoreCLR GC data structures
+(`GetHeapData`, `EnumerateHeapSegments`, `GetHeapSegmentData`, the legacy OOM-history APIs,
+`GetPotentialNextObjectAddress`, `AlignObjectSize`, ...) are not implemented.
+`EnumerateFinalizableObjects` reports registered objects from each region's tracker chunks and
+ready objects from the versioned finalization ring. Ready records point to the queue entry's object
+slot; critical-finalizer status comes from the object's method table. Inconsistent tracker or queue
+state is reported with `GCFinalizableObjectFlags.Partial`.
+`GetFinalizationSnapshot` separately reports incompleteness when a queue or tracker is being
+updated or cannot be walked completely, even when no objects could be read.
+
+The handle table is the same as in version `c1`. The handle table APIs are implemented as in version
+`c1`, with the number of handle table slots read from the `HandleTableSlotCount` global.
+
+### Data descriptors used
+
+| Data Descriptor | Field | Type | Meaning |
+| --- | --- | --- | --- |
+| `SatoriGC` | `Heap` | `pointer` | Pointer to the `SatoriHeap` |
+| `SatoriGC` | `FrozenSegments` | `pointer` | Head of the registered external frozen segments |
+| `SatoriFrozenSegment` | `Next`, `Start`, `Allocated`, `Committed` | `pointer` | Next registration and published bounds of this segment |
+| `SatoriHeap` | `UsedMapLength` | `nuint` | Number of used entries of the page map |
+| `SatoriHeap` | `FinalizationQueue` | embedded | Satori finalization ring |
+| `SatoriHeap` | `OutOfMemoryInfo` | embedded | Most recent allocation failure record |
+| `SatoriOutOfMemoryInfo` | `Sequence`, `Reason`, `Flags`, `DetailCount` | `uint32` | Snapshot sequence, reason code, allocation-kind flags, and detail count |
+| `SatoriOutOfMemoryInfo` | `RequestedSize`, `GcCount`, `Details` | `nuint`, `nuint`, `nuint[]` | Failed request size, GC count, and committed heap bytes |
+| `SatoriPage` | `End` | `pointer` | End of the page |
+| `SatoriPage` | `FirstRegion` | `pointer` | Address of the first region of the page |
+| `SatoriPage` | `RegionMap` | `pointer` | Pointer to the region map of the page, with a byte per region granule |
+| `SatoriRegion` | `Generation` | `int32` | -1 for a free region, 0 for a thread-local region, 1 or 2 for ordinary regions, 3 for an immortal region |
+| `SatoriRegion` | `End` | `pointer` | End of the region |
+| `SatoriRegion` | `AllocStart` | `pointer` | Start of the allocation window of the region |
+| `SatoriRegion` | `AllocEnd` | `pointer` | End of the allocation window of the region, null when there is none |
+| `SatoriRegion` | `Committed` | `pointer` | End of the committed memory of the region |
+| `SatoriRegion` | `LocalBitmap` | `pointer` | Non-null while a thread-local collection of the region is in progress |
+| `SatoriRegion` | `UnfinishedAllocationCount` | `int32` | Number of allocations in the region that are still being initialized |
+| `SatoriRegion` | `FirstObject` | `uint8[]` | Address of the first object in the region |
+| `SatoriRegion` | `FinalizableTrackers` | `pointer` | Head of the registered-object tracker chunks |
+| `SatoriRegion` | `FinalizableTrackersLock` | `int32` | Nonzero while the tracker list is locked |
+| `SatoriWorkChunk` | `Top`, `Next`, `Data` | `nuint`, `pointer`, `pointer[]` | Tracker chunk count, next chunk, and registered-object slots |
+| `SatoriFinalizationQueue` | `Enqueue`, `Dequeue`, `SizeMask`, `Data` | `nuint`, `nuint`, `nuint`, `pointer` | Ring indexes, slot mask, and entries |
+| `SatoriFinalizationEntry` | `Value`, `Version` | `pointer`, `nuint` | Ready object and sequence version |
+| `HandleTableMap`, `HandleTableBucket`, `HandleTable`, `TableSegment` | | | As in version `c1` |
+
+The Satori OOM record uses reason code 1 for an allocation failure. Flag bit 0 marks a large-object
+request and bit 1 a pinned-object request. Its sequence is even for a stable snapshot; the single
+detail is committed heap bytes.
+
+### Global variables used
+
+| Global Name | Type | Purpose |
+| --- | --- | --- |
+| `SatoriPageBits` | `uint32` | log2 of the page granularity; the page map is indexed by `address >> SatoriPageBits` |
+| `SatoriRegionBits` | `uint32` | log2 of the region granularity |
+| `SatoriMinFreeSize` | `uint32` | Size of the smallest free object; reserved past the limit of a context allocating from a shared region |
+| `SatoriHeapPageMapOffset` | `uint32` | Offset of the page map in `SatoriHeap` (it does not fit a field offset) |
+| `SatoriGCInstance` | `pointer` | Pointer to the pointer to the `SatoriGC` instance |
+| `SatoriWorkChunkCapacity` | `uint32` | Maximum number of object pointers in each tracker chunk |
+| `MethodTableHasCriticalFinalizerFlag` | `uint32` | Method-table flag identifying critical finalizers |
+| `GCIdentifiers` | `string` | `satori` |
+| `MaxGeneration` | `pointer` | Pointer to the maximum generation number |
+| `StructureInvalidCount` | `pointer` | Pointer to the count of operations that make the GC structures invalid |
+| `HandleTableMap`, `HandlesPerBlock`, `BlockInvalid`, `DebugDestroyedHandleValue`, `HandleMaxInternalTypes`, `HandleSegmentSize`, `InitialHandleTableArraySize`, `HandleBlocksPerSegment` | | As in version `c1` |
+| `HandleTableSlotCount` | `pointer` | Pointer to the number of handle table slots |
+| `GCLowestAddress`, `GCHighestAddress`, `GlobalAllocContext` | | Runtime globals, as in version `c1` |
+
+### Contracts used
+
+| Contract Name |
+| --- |
+| `RuntimeTypeSystem` |
+| `Thread` |
+
+### Heap layout
+
+The page map (at `SatoriHeapPageMapOffset` in `SatoriHeap`) has a pointer to a page for every page
+granule. Entry 0 is never used. A large page has an entry for every page granule it covers, and is
+reported only at the entry of its first granule:
+
+```csharp
+IEnumerable<TargetPointer> EnumeratePages()
+{
+    for (ulong i = 1; i < heap.UsedMapLength; i++)
+    {
+        TargetPointer page = /* pointer at heap + SatoriHeapPageMapOffset + i * PointerSize */;
+        if (page != null && page == i << SatoriPageBits)
+            yield return page;
+    }
+}
+```
+
+A page has a region map with a byte per region granule: 1 for the first granule of a region, `n > 1` for
+a granule that belongs to the region that starts `2^(n-2)` granules back, and 0 for a granule without a region.
+Regions with a generation of -1 are free. They are reported by `GetGCFreeRegions` with
+`FreeRegionKind.FreeRegion` and a size of `Committed - region`, and not by `EnumerateHeapRanges`.
+
+Every other region is reported as a range `[FirstObject, End)` with the generation of the region:
+`NonGC` for generation 3 and `Normal` otherwise. It is `Partial` when
+`UnfinishedAllocationCount != 0` or `LocalBitmap != null`. Registered external frozen segments are
+additional `NonGC` ranges, walked linearly from `Start` to `Allocated`.
+
+Objects start only in the first region granule. A region bigger than a granule contains a single huge object.
+Objects are walked from the start of the range like in the CoreCLR GC (the size of an object is its base size plus
+its component size times its number of components, aligned to the pointer size), skipping:
+
+- thread allocation contexts and the global allocation context: `[Pointer, Limit)` when `Limit` is the `AllocStart` of
+  the region (the context owns the region), otherwise `[Pointer, Limit + SatoriMinFreeSize)`, as the context reserves
+  space to format its unused part as a free object when it is done;
+- the allocation window of the region, `[AllocStart, AllocEnd)` when `AllocEnd` is not null.
+
+The walk stops at the end of the first region granule or at `End`, whichever comes first. If an object can not be
+parsed, a `GCHeapObject` with a null method table is returned and the walk stops.
+
+`TryFindContainingObject` finds the region or external frozen segment and walks its objects from the
+start. It fails for addresses in free objects and allocation gaps. Selective capture includes live
+regions only up to their `Committed` boundary and the published payload of external frozen segments.
+
+`GetGCHeapCount` returns 1, `GetGCHeaps` and `GetGlobalMechanisms` return no entries, `GetCurrentGCState`
+returns 0, `TryGetGCDynamicAdaptationMode` returns false, and `GetGCBookkeepingMemoryRegions` returns no regions.
+
+## Version lxr1
+
+This version describes the experimental 64-bit LXR collector. It uses the collector-neutral
+range model, identifies itself as `lxr`, and supports both the count-plane and bitmap object-start
+variants. It does not interpret Immix blocks as CoreCLR segments or regions.
+
+### Globals
+
+| Name | Type | Meaning |
+| --- | --- | --- |
+| `LxrGCInstance` | pointer | Address of the pointer to the LXR heap |
+| `LxrBlockBytes` | uint32 | Immix block size |
+| `LxrLineBytes` | uint32 | Immix line size |
+| `LxrObjectHeaderSize` | uint32 | Bytes between an allocation start and its managed object address |
+| `LxrMutatorPhase` | uint8 | Engine phase permitting a stable mutator snapshot |
+| `LxrActiveSpanState` | uint8 | Published, active large-object span state |
+| `LxrObjectStartWalk` | uint8 | Nonzero for count-plane starts; zero for bitmap starts |
+| `LxrFinalizerCriticalBit` | nuint | Tag bit identifying critical finalizers in registry entries |
+| `LxrWordArraySize` | uint32 | Size of an embedded registry word array |
+| `LxrFinalizerChunkCapacity` | uint32 | Number of entries in an append-list chunk |
+| `LxrFrozenSegmentCount` | uint32 | Number of slots in the frozen-segment table |
+| `LxrLargePageBytes` | uint32 | Size of a page in the large-object space |
+
+The descriptor also publishes the shared handle-table types and globals used by `GCHandleTable`.
+Handle buckets contain one table slot.
+
+### Types
+
+| Type | Fields |
+| --- | --- |
+| `LxrHeap` | `Engine` (embedded), `InGC` (uint8), `FinalizerRegistry`, `OutOfMemoryInfo`, `FrozenSegments` (embedded) |
+| `LxrFrozenSegment` | `State` (uint8), `Start`, `Allocated`, `Committed` (pointers) |
+| `LxrOutOfMemoryInfo` | `Sequence`, `Reason`, `Flags`, `DetailCount` (uint32), `RequestedSize`, `GcCount`, `Details[8]` (uint64) |
+| `LxrFinalizerRegistry` | `New`, `Released` (embedded append lists), `Entries` and `Ready[2]` (embedded word arrays), `ReadyHead[2]` (nuints) |
+| `LxrAppendList` | `Head` (pointer), `Chunks` (nuint) |
+| `LxrAppendChunk` | `Next` (pointer), `Count` (nuint), `Entries` (nuint array) |
+| `LxrWordArray` | `Data` (pointer), `Size`, `Capacity` (nuint) |
+| `LxrEngine` | `Arena` (pointer), `ImmixCapacity` (nuint), `Phase` (uint8), `Counts` and `Starts` (embedded metadata), `Straddles` (embedded metadata, count-plane variant only), `PinnedStart`, `PinnedCursor`, `Mutators` (pointers), `MutatorCount` (nuint), `ForwardingMask` (uint32), `YoungSpans` and `DetachedSpans` (embedded span lists), `LargeSpans` (pointer) |
+| `LxrMetadata` | `Base` (pointer), `LogBytes`, `LogBits` (uint8) |
+| `LxrMutator` | `State` (uint8), `Context`, `SpanStart`, `PublishedLimit`, `Cursor`, `OverflowStart`, `OverflowCursor` (pointers), `Spans` (embedded span list) |
+| `LxrSpanList` | `Data` (pointer), `Count` (nuint) |
+| `LxrSpan` | `Start`, `End` (pointers) |
+| `LxrLargeSpan` | `Version` (uint32), `State` (uint8), `Object`, `PageStart`, `Next` (pointers), `ObjectBytes`, `PageCount` (nuint) |
+
+`LxrMutator` and `LxrSpan` publish sizes for array traversal. Embedded fields name addresses,
+not pointer slots. The runtime type system supplies object sizes and array/string lengths.
+
+LXR OOM reason codes 1 through 8 represent, respectively, the mutator limit, process/job commit
+limit, native metadata limit, OS commit failure, managed heap hard limit, large-object reservation
+limit, Immix reservation limit, and no free space. Flag bit 0 marks a large-object request and bit 1
+a pinned-object request. Reason 9 indicates a growth failure whose specific cause is unknown:
+admission refusal and storage failure cannot be distinguished from the growth result alone.
+The sequence is even for a stable snapshot; the detail names and values
+are interpreted according to the reason code.
+
+### Heap ranges and snapshot state
+
+The admitted Immix interval is one non-linear `Normal` range. Each active, even-versioned
+large-object span is an individual `Large` range. Active frozen segments are `NonGC` ranges;
+unpublished and retired registrations do not contribute ranges. Ranges are sorted and must not
+overlap. Ordinary objects have generation 2, matching LXR's externally reported generation.
+
+LXR span boundaries and side-metadata indexes use allocation starts (object headers).
+Managed object addresses are allocation starts plus `LxrObjectHeaderSize`. Range endpoints
+are translated by the same amount, so an object's managed address plus its complete size
+does not exceed the range end.
+
+The Immix range describes address coverage including free blocks; its length does not measure
+object bytes. Large-object coverage excludes page rounding. For selective capture, the reader emits
+the committed Immix prefix and its object-start planes, the pages of active large-object spans,
+and the published frozen payloads. Reads during capture provide the span lists and mutator state.
+
+Structures are valid only outside a GC, in `LxrMutatorPhase`, with no odd-versioned large
+span observed. Otherwise all returned ranges are `Partial`; odd-versioned spans are omitted.
+A suspended snapshot is required: reads do not synchronize with a running collector.
+List cycles, excessive counts, invalid metadata and malformed span boundaries fail the walk.
+These checks do not make a mid-GC snapshot complete.
+
+`EnumerateFinalizableObjects` reports counted and newly appended registry entries as `Registered`,
+excluding objects awaiting release, and unconsumed entries in the two ready arrays as `Ready`.
+Critical status is encoded in the low bit of each object entry; the second ready array contains
+critical finalizers. A ready record's `RootAddress` points to the corresponding array slot.
+Concurrent GC activity or inconsistent list/array counts mark returned records `Partial` and
+make `GetFinalizationSnapshot().IsComplete` false, even when the list is empty.
+
+### Object enumeration
+
+For allocation start `A`, a metadata value is decoded as:
+
+```text
+entry = A >> LogBytes
+bits = 1 << LogBits
+bitIndex = entry * bits
+wordAddress = Base + (bitIndex / 64) * 8
+value = (word >> (bitIndex % 64)) & ((1 << bits) - 1)
+```
+
+In the count-plane variant, nonzero counts identify mature starts except at continuation
+lines marked by `Straddles`. In the bitmap variant, a start bit and a nonzero count are
+both required: dead objects may retain stale start bits. Forwarding-state headers are
+excluded because evacuated arrays and strings no longer retain their original lengths.
+An unreadable or malformed object produces an invalid `GCHeapObject`.
+
+Young objects may have neither counts nor start bits. They are parsed linearly from:
+
+- the engine's merged and detached span lists;
+- each active mutator's closed spans, open allocation span and overflow span;
+- the pinned allocator's open span (closed pinned spans join the detached list).
+
+When a mutator has a published fast allocation context, its current allocation pointer,
+minus the header size, supplies the open span's end. Otherwise its allocator cursor does.
+Young objects are deduplicated and merged by address with mature starts, including objects
+that have already been promoted but still belong to a young span.
+
+Enumeration can resume at an arbitrary managed address, skipping earlier starts.
+`TryFindContainingObject` starts at the containing Immix block or the start of a large or frozen
+range. It rejects holes and addresses beyond an object's actual size. Frozen segments are walked
+linearly and are treated as roots by heap-graph consumers.
+
+### Other APIs
+
+The collector reports one logical heap and supports shared handles, bounds, range walking
+and containing-object lookup. It does not expose CoreCLR generation tables, card tables, or
+segment bookkeeping. It exposes the finalizable objects in its registry and records the most
+recent allocation failure, with a collector-specific reason and named numeric details.
+Global allocation-context pointers are null; mutator allocation contexts are handled by
+the collector's own enumeration. `GetGCHeaps`, `GetGlobalMechanisms`,
+`GetGCBookkeepingMemoryRegions` and `GetGCFreeRegions` return no entries,
+`GetCurrentGCState` returns 0, and `TryGetGCDynamicAdaptationMode` returns false.

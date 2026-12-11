@@ -221,6 +221,34 @@ public enum DataType
     CardTableInfo,
     RegionFreeList,
 
+    /* Satori GC Data Types */
+
+    SatoriGC,
+    SatoriFrozenSegment,
+    SatoriHeap,
+    SatoriPage,
+    SatoriRegion,
+    SatoriWorkChunk,
+    SatoriFinalizationQueue,
+    SatoriFinalizationEntry,
+    SatoriOutOfMemoryInfo,
+
+    /* LXR GC Data Types */
+
+    LxrHeap,
+    LxrFrozenSegment,
+    LxrEngine,
+    LxrMetadata,
+    LxrMutator,
+    LxrSpanList,
+    LxrSpan,
+    LxrLargeSpan,
+    LxrFinalizerRegistry,
+    LxrAppendList,
+    LxrAppendChunk,
+    LxrWordArray,
+    LxrOutOfMemoryInfo,
+
     EnCEEClassData,
     EnCAddedFieldElement,
     EnCFieldDesc,

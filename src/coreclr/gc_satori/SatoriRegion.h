@@ -47,6 +47,7 @@ class SatoriRegion
     friend class SatoriObject;
     friend class SatoriRegionQueue;
     friend class SatoriQueue<SatoriRegion>;
+    friend struct ::cdac_data<SatoriRegion>;
 
 public:
     SatoriRegion() = delete;

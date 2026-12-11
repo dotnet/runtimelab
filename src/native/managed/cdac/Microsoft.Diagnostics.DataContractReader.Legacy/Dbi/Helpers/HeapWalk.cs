@@ -34,7 +34,34 @@ internal sealed class HeapWalk : IEnum<COR_HEAPOBJECT>
         _methodTableOffset = (uint)target.GetTypeInfo(DataType.Object).Fields["m_pMethTab"].Offset;
         _methodTableMask = (ulong)~target.ReadGlobal<byte>(Constants.Globals.ObjectToMethodTableUnmask);
 
-        Enumerator = Walk().GetEnumerator();
+        Enumerator = (_gc.GetHeapModel() == GCHeapModel.Ranges ? WalkRanges() : Walk()).GetEnumerator();
+    }
+
+    // Walks the heap of a GC that describes its heap with ranges and parses the objects itself.
+    private IEnumerable<COR_HEAPOBJECT> WalkRanges()
+    {
+        foreach (GCHeapRange range in _gc.EnumerateHeapRanges())
+        {
+            foreach (GCHeapObject obj in _gc.EnumerateObjects(range, TargetPointer.Null))
+            {
+                if (!obj.IsValid)
+                {
+                    // sentinel, show that the rest of the range can not be parsed
+                    yield return default;
+                    break;
+                }
+
+                if (obj.MethodTable == _freeObjectMT)
+                    continue;
+
+                yield return new COR_HEAPOBJECT
+                {
+                    address = obj.Address.Value,
+                    size = obj.Size,
+                    type = new COR_TYPEID { token1 = obj.MethodTable.Value, token2 = 0 },
+                };
+            }
+        }
     }
 
     private IEnumerable<COR_HEAPOBJECT> Walk()

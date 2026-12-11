@@ -63,6 +63,8 @@ public:
     }
 
 private:
+    friend struct ::cdac_data<SatoriFinalizationQueue>;
+
     struct Entry
     {
         SatoriObject* value;

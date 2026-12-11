@@ -400,6 +400,7 @@ private:
 
 class LxrRcMutator final
 {
+    friend struct ::cdac_data<LxrRcMutator>;
 public:
     LxrRcMutator();
     LxrRcMutator(const LxrRcMutator&) = delete;
@@ -440,6 +441,7 @@ private:
 
 class LxrReferenceCounting final
 {
+    friend struct ::cdac_data<LxrReferenceCounting>;
 public:
     static constexpr size_t BufferCapacity = 1024;
     static constexpr size_t FullTraceBatchCapacity = 8192;
@@ -880,12 +882,12 @@ private:
     bool IsContinuationSlot(size_t slot) const;
     // The nearest slot in [lowerSlot, slot] that starts a counted object, or SIZE_MAX.
     size_t FindCountedSlotBelow(size_t lowerSlot, size_t slot) const;
-    // The pinned allocator records the span of its objects as a mutator does. The span is closed at end (a used point).
+    SideMetadataAccessor m_straddle_metadata;
+#endif // LXR_OBJECT_START_WALK
+    // Both object-start variants need spans to expose unpromoted pinned objects to diagnostics.
     // The caller holds m_pinned_lock, or the world is stopped.
     void ClosePinnedSpan(uintptr_t end);
     uintptr_t m_pinned_span_start = 0;
-    SideMetadataAccessor m_straddle_metadata;
-#endif // LXR_OBJECT_START_WALK
     // Interior lookups: 0 = calls, 1 = ticks, 2 = found in the young spans, 3 = checked resolutions of a stale value that
     // needed a span walk (walk variant).
     mutable std::atomic<uint64_t> m_lookup_metrics[4]{};
