@@ -628,8 +628,6 @@ public:
     // The free lines of the Reusable Immix blocks that a trace may evacuate (unpinned), in bytes. 0
     // when mature evacuation is off (LXREvacuateMature=0) or has no headroom (LXRDefragHeadroomPercent=0).
     size_t GetEvacuableReusableFreeBytes() const;
-    // Evacuated source blocks released so far (the releasedBlocks mature metric).
-    uint64_t GetReleasedSourceBlocks() const;
     LxrRcResult GetGrowthResult() const;
     size_t GetImmixReservationBytes() const;
     bool GrowDeadLarge();

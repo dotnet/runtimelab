@@ -205,12 +205,9 @@ public:
     // do not fit a hole, copies larger than a line, fresh nursery blocks and returning memory to the OS all need whole
     // free blocks. Only a trace can evacuate the live objects of those blocks, because reference counts do not record
     // where the incoming pointers are.
-    // evacuatedBlocks: for Full and FinalMark, whether the trace released at least one evacuated block. When it did not,
-    // the evacuable pages that it left do not start another trace; only pages above them do.
     bool FinishLazySweep(
         LxrPauseKind pause, size_t totalPages, size_t maturePages, bool marking,
-        bool concurrentEnabled, bool drained, size_t limitPages, size_t evacuableFreePages = 0,
-        bool evacuatedBlocks = true)
+        bool concurrentEnabled, bool drained, size_t limitPages, size_t evacuableFreePages = 0)
     {
         if (!drained || totalPages == 0 || totalPages > SIZE_MAX / 100 ||
             maturePages > SIZE_MAX / 100 || evacuableFreePages > SIZE_MAX / 100)
@@ -226,17 +223,15 @@ public:
             m_mature.store((3.0 * static_cast<double>(maturePages) + MatureLivePages()) / 4.0,
                 std::memory_order_release);
             m_mature_updated.store(true, std::memory_order_release);
-            size_t floor = m_no_progress_free_pages.load(std::memory_order_acquire);
-            m_no_progress_free_pages.store(
-                evacuatedBlocks ? 0 : (evacuableFreePages > floor ? evacuableFreePages : floor),
-                std::memory_order_release);
         }
         size_t predicted = static_cast<size_t>(MatureLivePages());
         // The pages a trace can reclaim into whole free blocks: the dead cycles (occupied pages above the live
-        // prediction) and the evacuable free lines above those that the last trace failed to evacuate.
-        size_t reclaimablePages = maturePages > predicted ? maturePages - predicted : 0;
-        size_t noProgressPages = m_no_progress_free_pages.load(std::memory_order_acquire);
-        reclaimablePages += evacuableFreePages > noProgressPages ? evacuableFreePages - noProgressPages : 0;
+        // prediction) and the evacuable free lines.
+        size_t reclaimablePages = (maturePages > predicted ? maturePages - predicted : 0) + evacuableFreePages;
+        if (reclaimablePages > SIZE_MAX / 100)
+        {
+            return false;
+        }
         m_cycle.store(!marking && concurrentEnabled &&
             CycleWanted(reclaimablePages, predicted, totalPages, limitPages),
             std::memory_order_release);
@@ -363,8 +358,6 @@ private:
     std::atomic<double> m_reserve_survival{1.0};
     bool m_reserve_measured = false;
     std::atomic<bool> m_cycle{false};
-    // Evacuable free pages that the last trace left without releasing any evacuated block (0 after a trace that did).
-    std::atomic<size_t> m_no_progress_free_pages{0};
     std::atomic<bool> m_emergency{false};
     std::atomic<bool> m_mature_updated{false};
     std::atomic<bool> m_paced{false};

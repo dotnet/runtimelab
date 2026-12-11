@@ -8532,11 +8532,6 @@ size_t LxrReferenceCounting::GetEvacuableReusableFreeBytes() const
     return m_blocks.GetEvacuableFreeLines() * ImmixBlockGeometry::LineBytes;
 }
 
-uint64_t LxrReferenceCounting::GetReleasedSourceBlocks() const
-{
-    return m_mature_metrics[11].load(std::memory_order_relaxed);
-}
-
 size_t LxrReferenceCounting::GetCleanNurseryBlocks() const
 {
     return m_allocation.GetFreshBlocksAcquired() - m_epoch_fresh_blocks.load(std::memory_order_acquire);
