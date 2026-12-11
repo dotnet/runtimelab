@@ -118,6 +118,10 @@ if (NOT CLR_CMAKE_HOST_ARCH_WASM)
         )
     endif()
 
+    if(CLR_CMAKE_ENABLE_LXR_BORROW_TEST AND CLR_CMAKE_TARGET_WIN32)
+        target_link_options(coreclr PRIVATE "/EXPORT:GC_LxrBorrowTest_Run")
+    endif()
+
     if(CLR_CMAKE_ENABLE_LXR_RC_VERTICAL AND CLR_CMAKE_TARGET_WIN32)
         target_link_options(coreclr PRIVATE
             "/EXPORT:GC_LxrRcVerticalObserver_Begin"

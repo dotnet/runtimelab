@@ -3,8 +3,10 @@
 
 #include "common.h"
 #include "gcenv.h"
+#include "env/gcenv.ee.h"
 #include "gcref.h"
 #include "lxr_reference_counting.h"
+#include "lxr_heap_sizing.h"
 #include "lxr_prefetch.h"
 
 #include <new>
@@ -8834,11 +8836,19 @@ LxrRcResult LxrReferenceCounting::BorrowSuspended()
     int64_t started = LxrPauseTimers::Now();
     size_t current = GetImmixCapacityBytes();
     size_t block = ImmixBlockGeometry::BlockBytes;
-    size_t missing = ((request - free) * LxrLargeObjectSpace::PageBytes + block - 1) & ~(block - 1);
+    size_t pagesPerBlock = block / LxrLargeObjectSpace::PageBytes;
+    size_t reserveBlocks = request / pagesPerBlock + (request % pagesPerBlock != 0 ? 1 : 0);
+    size_t reserveBytes = reserveBlocks > SIZE_MAX / block ? SIZE_MAX : reserveBlocks * block;
+    size_t missingPages = request - free;
+    size_t missingBlocks = missingPages / pagesPerBlock + (missingPages % pagesPerBlock != 0 ? 1 : 0);
     // The hard limit equals the whole reservation here (see m_overshoot), so the room is what is left of it, up to the
     // borrow ceiling of the collector.
     size_t borrowReserve = m_configuration.immixBytes;
-    size_t ceiling = m_borrow_ceiling.load(std::memory_order_relaxed);
+    // GrowSuspended has already raised the permanent floor. Round the pause reserve to whole destination blocks,
+    // otherwise the admission alignment could leave fewer free pages than the pause requested.
+    size_t ceiling = LxrHeapSizer::BorrowCeilingBytes(
+        borrowReserve, m_borrow_ceiling.load(std::memory_order_relaxed), m_immix_floor,
+        GetNonFreeBlocks() * block, reserveBytes);
     if (ceiling < borrowReserve)
     {
         borrowReserve = ceiling;
@@ -8849,7 +8859,8 @@ LxrRcResult LxrReferenceCounting::BorrowSuspended()
     limitRoom = room;
 #endif // LXR_SIDE_METADATA_TEST_PLATFORM && LXR_S5B_IGNORE_HARD_LIMIT_CONTROL
     size_t available = (room < limitRoom ? room : limitRoom) & ~(block - 1);
-    size_t increment = missing < available ? missing : available;
+    size_t availableBlocks = available / block;
+    size_t increment = (missingBlocks < availableBlocks ? missingBlocks : availableBlocks) * block;
 #if defined(LXR_SIDE_METADATA_TEST_PLATFORM) && defined(LXR_S5B_IGNORE_PLANE_LIMIT_CONTROL)
     bool fitted = increment != 0;
 #else

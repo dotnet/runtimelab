@@ -36,6 +36,11 @@ The build makes `clrlxrgc.dll` (`libclrlxrgc.so` on Linux). By default it also m
 (`libclrlxrgc-bitmap.so`), a variant that finds object starts with a separate bit plane
 (`CLR_CMAKE_LXR_BUILD_BITMAP_VARIANT`).
 
+The borrowing regression checks are part of `GC_ImmixBlockStateTest_Run`
+(`CLR_CMAKE_ENABLE_IMMIX_BLOCK_STATE_TEST`) and `GC_LxrBorrowTest_Run`
+(`CLR_CMAKE_ENABLE_LXR_BORROW_TEST`). The latter takes a normal strong handle to a `byte[1000]` kept pinned
+during the call, using its managed type for pointer-free test objects. Both exports return zero on success.
+
 ## Use
 
 Put the GC library next to the runtime and select it with `DOTNET_GCName`:
@@ -61,3 +66,10 @@ The settings are read from `DOTNET_LXR*` environment variables. Size settings ar
   default, and the metrics read `UINT64_MAX` while it is off. `DOTNET_LXRWindowStats=1` turns it on.
 
 See `LxrGcHeap::Initialize` in `lxr_gc.cpp` for the full list.
+
+With to-space overshoot enabled, reference-count pauses borrow only for clean nursery survivors. Trace pauses
+(`InitialMark`, `FinalMark`, and `Full`) also borrow mature evacuation headroom when mature evacuation is enabled.
+The temporary ceiling includes that pause's copy reserve above the permanent floor or non-free block bytes,
+whichever is larger, even when retained borrowed blocks exceed the normal sizing allowance. Borrowing does not
+raise the permanent sizing target; unused tail blocks are returned at the end of the pause. The reservation,
+hard limit, and native metadata admission checks still apply.

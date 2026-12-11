@@ -1088,8 +1088,8 @@ void LxrGcHeap::ReportOutOfMemory(size_t size, LxrRcResult growth)
 #endif // TARGET_WINDOWS
 }
 
-// The Immix reservation that the sizer and the to-space borrowing take as their ceiling (see
-// LxrHeapSizer::PolicyReserveBytes). An explicit LXRImmixReserveMB is used as it is.
+// The permanent sizing ceiling (see LxrHeapSizer::PolicyReserveBytes). BorrowSuspended also allows temporary copy
+// space above the permanent capacity. An explicit LXRImmixReserveMB is used as it is.
 size_t LxrGcHeap::PolicyReserveBytes() const
 {
     size_t reservation = m_engine.GetImmixReservationBytes();
@@ -1747,13 +1747,17 @@ void LxrGcHeap::Suspend(void* context)
         size_t headroom = 0;
         if (heap->m_engine.GetDefragHeadroomBytes(&headroom) == LxrRcResult::Success)
         {
+            size_t reserve = heap->m_policy.PauseReservedPages(
+                heap->m_current_pause_kind, heap->m_heap_configuration.evacuateNursery,
+                heap->m_heap_configuration.evacuateMature,
+                heap->m_engine.GetCleanNurseryBlocks() * ImmixBlockGeometry::BlockBytes,
+                headroom, LxrLargeObjectSpace::PageBytes);
             heap->m_pause_free_pages.store(heap->m_engine.GetImmixFreePages(), std::memory_order_release);
-            heap->m_pause_reserve_pages.store(
-                heap->GetCollectionReservedPages(headroom), std::memory_order_release);
-            if (heap->m_heap_configuration.evacuateNursery && heap->m_engine.IsOvershootEnabled())
+            heap->m_pause_reserve_pages.store(reserve, std::memory_order_release);
+            if (heap->m_engine.IsOvershootEnabled() && reserve != 0)
             {
                 // The engine admits the missing blocks right after it has flushed the mutators.
-                heap->m_engine.RequestBorrow(heap->m_pause_reserve_pages.load(std::memory_order_acquire));
+                heap->m_engine.RequestBorrow(reserve);
             }
         }
     }
