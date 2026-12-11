@@ -40,6 +40,33 @@ class SatoriPage;
 class SatoriRegion;
 class SatoriObject;
 
+// Where a timed precommit looks at its deadline: while it searches for a cold granule, and right before each of its OS commits.
+enum class SatoriPrecommitPoint
+{
+    Search = 1,
+    CardSliceCommit = 2,
+    PayloadCommit = 3,
+};
+
+#if _DEBUG
+bool SatoriIsNoGcPrecommitExpired(int64_t deadline, SatoriPrecommitPoint point);
+bool SatoriWantsNoGcCardlessGranules();
+#endif
+
+inline bool SatoriHasPrecommitDeadlineExpired(int64_t deadline, SatoriPrecommitPoint point = SatoriPrecommitPoint::Search)
+{
+    if (deadline == 0)
+    {
+        return false;
+    }
+#if _DEBUG
+    return SatoriIsNoGcPrecommitExpired(deadline, point);
+#else
+    (void)point;
+    return SatoriUtil::GetTimeStamp() - deadline >= 0;
+#endif
+}
+
 class SatoriHeap
 {
 public:
@@ -157,7 +184,7 @@ public:
     // Visits the pages in the order of the page map, starting with the first one at or after the start hint,
     // and wrapping around. The lambda returns true to stop. Returns true if it did.
     template <typename F>
-    bool ForEachPageFrom(size_t startHint, F lambda)
+    bool ForEachPageFrom(size_t startHint, F lambda, int64_t deadline = 0)
     {
         size_t usedLength = m_usedMapLength;
         if (usedLength <= 1)
@@ -170,6 +197,11 @@ public:
         size_t start = startHint % span;
         for (size_t i = 0; i < span; i++)
         {
+            if (deadline != 0 && (i & 63) == 63 && SatoriHasPrecommitDeadlineExpired(deadline))
+            {
+                return false;
+            }
+
             size_t mapIndex = 1 + SatoriUtil::WrapIndex(start + i, span);
             // No acquire: the entry is stored with a release, and the page is read through the pointer that this loads. (see AddLargePage)
             SatoriPage* page = m_pageMap[mapIndex];

@@ -40,13 +40,67 @@
 // needing this many items is likely an indication that finalizer is not keeping up and nothing can help that.
 static const size_t MAX_SIZE = 1 << 25;
 
+// 4K items (65Kb) - roughly the size of 2 region headers
+static const size_t DEFAULT_SIZE = 1 << 12;
+
 #if _DEBUG
 // smaller size in debug to have overflows
 static const size_t INITIAL_SIZE = 1 << 5;
 #else
-// 4K items (65Kb) - roughly the size of 2 region headers
-static const size_t INITIAL_SIZE = 1 << 12;
+static const size_t INITIAL_SIZE = DEFAULT_SIZE;
 #endif
+
+SatoriFinalizationQueue::Entry* SatoriFinalizationQueue::AllocateData(size_t size)
+{
+    size_t allocSize = size * sizeof(Entry);
+    size_t regionSize = SatoriRegion::RegionSizeForAlloc(allocSize);
+
+    // The queue lives as long as the process, so place its region at the highest free granules of a page.
+    // The claim commits the array before it publishes the region, and gives the granules back if it cannot.
+    SatoriRegion* region = m_heap->Allocator()->GetRegionLongLived(regionSize, SatoriRegion::CommitSizeForAlloc(allocSize));
+    if (region == nullptr)
+    {
+        return nullptr;
+    }
+
+    // Nothing is left to commit, so this cannot fail.
+    Entry* data = (Entry*)region->Allocate(allocSize, /*zeroInitialize*/false);
+    _ASSERTE(data != nullptr);
+
+    // The run could come committed beyond the array, and we need only the array.
+    region->TryDecommitAbove((size_t)data + allocSize);
+
+    // format as empty
+    for (size_t i = 0; i < size; i++)
+    {
+        data[i].version = i;
+    }
+
+    return data;
+}
+
+void SatoriFinalizationQueue::ReplaceData(Entry* newData, size_t newSize)
+{
+    // transfer items from the old queue
+    size_t dst = 0;
+    for (size_t src = m_dequeue; src != m_enqueue; src++)
+    {
+        Entry* e = &newData[dst];
+        e->value = m_data[src & m_sizeMask].value;
+        _ASSERTE(e->version == dst);
+        e->version = dst + 1;
+        dst++;
+    }
+
+    SatoriRegion* oldRegion = ((SatoriObject*)m_data)->ContainingRegion();
+    oldRegion->MakeBlank();
+    m_heap->Allocator()->ReturnRegion(oldRegion);
+
+    m_data = newData;
+    m_sizeMask = newSize - 1;
+    m_enqueue = dst;
+    m_dequeue = 0;
+}
 
 bool SatoriFinalizationQueue::Initialize(SatoriHeap* heap)
 {
@@ -56,35 +110,9 @@ bool SatoriFinalizationQueue::Initialize(SatoriHeap* heap)
     m_overflowedGen = 0;
     m_heap = heap;
     m_newData = nullptr;
-
-    size_t size = INITIAL_SIZE;
-
-    m_sizeMask = size - 1;
-    size_t allocSize = size * sizeof(Entry);
-    size_t regionSize = SatoriRegion::RegionSizeForAlloc(allocSize);
-
-    // The queue lives as long as the process, so place its region at the highest free granules of a page.
-    // The claim commits the array before it publishes the region, and gives the granules back if it cannot.
-    SatoriRegion* region = m_heap->Allocator()->GetRegionLongLived(regionSize, SatoriRegion::CommitSizeForAlloc(allocSize));
-    if (region == nullptr)
-    {
-        return false;
-    }
-
-    // Nothing is left to commit, so this cannot fail.
-    m_data = (Entry*)region->Allocate(allocSize, /*zeroInitialize*/false);
-    _ASSERTE(m_data != nullptr);
-
-    // The run could come committed beyond the array, and we need only the array.
-    region->TryDecommitAbove((size_t)m_data + allocSize);
-
-    // format as empty
-    for (size_t i = 0; i < size; i++)
-    {
-        m_data[i].version = i;
-    }
-
-    return true;
+    m_sizeMask = INITIAL_SIZE - 1;
+    m_data = AllocateData(INITIAL_SIZE);
+    return m_data != nullptr;
 }
 
 int SatoriFinalizationQueue::OverflowedGen()
@@ -113,29 +141,10 @@ void SatoriFinalizationQueue::TryResizeIfOverflowing()
     size_t size = (m_sizeMask + 1) * 2;
     if (size <= MAX_SIZE)
     {
-        size_t allocSize = size * sizeof(Entry);
-        size_t regionSize = SatoriRegion::RegionSizeForAlloc(allocSize);
-
-        // The queue is long-lived, so place the new region at the highest free granules of a page.
-        // The old region is returned after the transfer and becomes a hole that other long-lived requests can reuse.
-        // This runs on GC threads, while other threads may scan their stacks, so in the conservative mode a region that is published
-        // could not be freed here. The claim commits the array before it publishes the region, and gives the granules back if it cannot.
-        SatoriRegion* newRegion = m_heap->Allocator()->GetRegionLongLived(regionSize, SatoriRegion::CommitSizeForAlloc(allocSize));
-        if (newRegion)
+        // May run on GC worker threads while other threads scan stacks; AllocateData commits before publishing and never frees a published region.
+        Entry* newData = AllocateData(size);
+        if (newData != nullptr)
         {
-            // Nothing is left to commit, so this cannot fail.
-            Entry* newData = (Entry*)newRegion->Allocate(allocSize, /*zeroInitialize*/false);
-            _ASSERTE(newData != nullptr);
-
-            // The run could come committed beyond the array, and we need only the array.
-            newRegion->TryDecommitAbove((size_t)newData + allocSize);
-
-            // format as empty
-            for (size_t i = 0; i < size; i++)
-            {
-                newData[i].version = i;
-            }
-
             m_newData = newData;
         }
     }
@@ -171,32 +180,53 @@ void SatoriFinalizationQueue::ResetOverflow(int generation)
     {
         Entry* newData = m_newData;
         m_newData = nullptr;
-
-        // transfer items from the old queue
-        size_t dst = 0;
-        for (size_t src = m_dequeue; src != m_enqueue; src++)
-        {
-            Entry* e = &newData[dst];
-            e->value = m_data[src & m_sizeMask].value;
-            _ASSERTE(e->version == dst);
-            e->version = dst + 1;
-            dst++;
-        }
-
-        SatoriRegion* oldRegion = ((SatoriObject*)m_data)->ContainingRegion();
-        oldRegion->MakeBlank();
-        m_heap->Allocator()->ReturnRegion(oldRegion);
-
-        m_data = newData;
-        size_t size = (m_sizeMask + 1) * 2;
-        m_sizeMask = size - 1;
-        m_enqueue = dst;
-        m_dequeue = 0;
+        ReplaceData(newData, (m_sizeMask + 1) * 2);
     }
 
     // we are not in an overflow unless we see a full queue again.
     m_overflowedGen = 0;
 }
+
+#if _DEBUG
+// Called while the runtime is suspended and no GC runs (see SatoriRecycler::StartNoGcRegion).
+void SatoriFinalizationQueue::EnsureDefaultSize()
+{
+    size_t currentSize = m_sizeMask + 1;
+    if (currentSize >= DEFAULT_SIZE)
+    {
+        return;
+    }
+
+    Entry* newData = nullptr;
+    if (m_newData != nullptr && m_newData != m_data && currentSize * 2 == DEFAULT_SIZE)
+    {
+        newData = m_newData;
+        m_newData = nullptr;
+    }
+    else
+    {
+        newData = AllocateData(DEFAULT_SIZE);
+        if (newData == nullptr)
+        {
+            return;
+        }
+
+        if (m_newData != nullptr)
+        {
+            if (m_newData != m_data)
+            {
+                SatoriRegion* unusedRegion = ((SatoriObject*)m_newData)->ContainingRegion();
+                unusedRegion->MakeBlank();
+                m_heap->Allocator()->ReturnRegion(unusedRegion);
+            }
+
+            m_newData = nullptr;
+        }
+    }
+
+    ReplaceData(newData, DEFAULT_SIZE);
+}
+#endif
 
 bool SatoriFinalizationQueue::TryUpdateScanTicket(int currentScanTicket)
 {

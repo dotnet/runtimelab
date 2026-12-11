@@ -30,6 +30,7 @@
 #include "common.h"
 #include "../gc.h"
 #include "SatoriUtil.h"
+#include "ThreadLocalCollection.h"
 
 #include "SatoriRegionQueue.h"
 
@@ -68,10 +69,19 @@ public:
     // Gives the regions from the cache back to the free granules of their pages, where the trimmer can see them.
     // Only where no thread scans a stack: in the trimmer, or in a trim on request after the GC has marked.
     void DrainRegionCache();
+    // A snapshot. The count is ahead of the queue, (see TryCacheRegion) so a region on its way into the cache counts.
+    bool HasCachedRegions() { return m_regionCacheCount != 0; }
+
+    // For a no-GC region: counts distinct ordinary granules that are already committed in full (the regions in the cache first,
+    // then free-and-warm granules, up to `target`), and precommits cold granules without formatting regions.
+    size_t CountUsableGranules(size_t target);
+    bool TryPrecommitColdGranule(size_t& pageHint, bool& outOfMemory, int64_t deadline = 0);
+    void PrepareNoGcGranules(size_t deficit);
 
     size_t GetTotalAllocatedBytes();
     size_t GetTotalAllocatedBytesPrecise();
     void PublishAllocatedBytesOnThreadExit(SatoriAllocationContext* context);
+    void CloseNoGcSmallContextOnThreadExit(SatoriAllocationContext* context);
 
     SatoriWorkChunk* TryGetWorkChunk();
     SatoriWorkChunk* GetWorkChunk();
@@ -103,6 +113,10 @@ private:
     SatoriRegion* m_onHeapRegion;
 
     int m_smallAllocatedBytesCounterCount;
+
+    // Objects of this size and larger are on the LOH to the callers of the GC, whatever the region they are in.
+    // A no-GC region charges them to its allowance for large objects. (see OnLargeOrPinnedAllocated)
+    size_t m_lohThreshold;
 
     // the allocation tick event was enabled when last checked. (see IsAllocationTickEnabled)
     volatile bool m_allocationTickWasEnabled;
@@ -154,8 +168,8 @@ private:
 
 private:
     // A small cache of free 2 MB regions in front of the free granules. Regular requests take from the cache first,
-    // and the regions that are freed go there, while the cache is below its cap. That keeps the reuse of the regions
-    // that were used recently, and the allocation of a region a pop from a queue.
+    // and the regions that are freed go there, while the cache is below its cap, if they are committed in full. That keeps the reuse
+    // of the regions that were used recently, and the allocation of a region a pop from a queue. (see TryCacheRegion)
     // The cached regions are formatted, have valid headers and are members of the queue, so a header may be read
     // only under the lock of the queue. (the queue is of the Allocator kind)
     SatoriShardedRegionQueue* m_regionCache;
@@ -192,6 +206,9 @@ private:
     static void MaybeFireAllocationTick(AllocatedBytesCounter* counter, size_t total, AllocationTickKind kind, SatoriObject* obj, size_t size);
 
     void UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext * context);
+    bool GatedThreadLocalCollectAndRetry(SatoriRegion* region, size_t allocBytes, size_t size, ThreadLocalCollectionTrigger trigger);
+    NOINLINE void RefundUnusedSmallContextForNoGc(SatoriAllocationContext* context);
+    void CheckNoGcAllowanceBySize(SatoriAllocationContext* context, size_t size);
     SatoriObject* AllocRegular(SatoriAllocationContext* context, size_t size, uint32_t flags);
     SatoriObject* AllocRegularShared(SatoriAllocationContext* context, size_t size, uint32_t flags);
     SatoriObject* AllocLarge(SatoriAllocationContext* context, size_t size, uint32_t flags);

@@ -119,7 +119,8 @@ void SatoriTrimmer::Loop()
     size_t peaks[2] = { 0, 0 };
     int64_t peakRotationTs = lastBlockingGcTs;
 
-    // The last pass left free committed memory. If no GC comes, a later pass will decommit it, as the budget shrinks.
+    // The last pass left free committed memory, or regions in the cache. If no GC comes, a later pass will drain the cache
+    // and decommit the memory, as the budget shrinks.
     bool leftWork = false;
 
     while (true)
@@ -176,6 +177,7 @@ void SatoriTrimmer::Loop()
         // The pass starts with the permission to run. The wait above can end without asking for it (when the last pass took longer than
         // a round interval), and a GC could be in progress then. In the conservative mode a GC marks only while the trimmer is not active.
         StopAndWait();
+        _ASSERTE(!recycler->IsNoGcRegionActive());
         if (lastPassTs - lastGcSeenTs >= roundInterval)
         {
             idleRounds = min(idleRounds + 1, 63);
@@ -237,6 +239,8 @@ void SatoriTrimmer::Loop()
                     {
                         StopAndWait();
                     }
+
+                    _ASSERTE(!recycler->IsNoGcRegionActive());
 
                     if (checkForGc())
                     {
@@ -317,7 +321,8 @@ void SatoriTrimmer::Loop()
             }
         );
 
-        leftWork = m_heap->FreeCommittedBytes() != 0;
+        // The regions in the cache are not counted as free, but only an idle pass drains them, so they are work left too.
+        leftWork = m_heap->FreeCommittedBytes() != 0 || m_heap->Allocator()->HasCachedRegions();
     }
 }
 
@@ -456,13 +461,16 @@ void SatoriTrimmer::SetStopSuggested()
             break;
         default:
             _ASSERTE(m_state <= TRIMMER_STATE_STOP_SUGGESTED);
-            Unpause();
+            if (m_paused)
+            {
+                Unpause();
+            }
             return;
         }
     }
 }
 
-void SatoriTrimmer::WaitForStop()
+void SatoriTrimmer::WaitForStop(bool cooperative)
 {
     _ASSERTE(m_state <= TRIMMER_STATE_STOP_SUGGESTED);
 
@@ -476,6 +484,11 @@ void SatoriTrimmer::WaitForStop()
             Unpause();
         }
 
+        if (cooperative)
+        {
+            GCToEEInterface::GcPoll();
+        }
+
         YieldProcessor();
         if ((++cycles & 127) == 0)
         {
@@ -484,6 +497,34 @@ void SatoriTrimmer::WaitForStop()
     }
 
     _ASSERTE(!IsActive());
+}
+
+bool SatoriTrimmer::WaitForStopUntil(int64_t deadline)
+{
+    _ASSERTE(m_state <= TRIMMER_STATE_STOP_SUGGESTED);
+
+    int cycles = 0;
+    while (VolatileLoad(&m_state) == TRIMMER_STATE_STOP_SUGGESTED)
+    {
+        if (m_paused)
+        {
+            Unpause();
+        }
+
+        if (SatoriUtil::GetTimeStamp() - deadline >= 0)
+        {
+            return false;
+        }
+
+        YieldProcessor();
+        if ((++cycles & 127) == 0)
+        {
+            GCToOSInterface::YieldThread(0);
+        }
+    }
+
+    _ASSERTE(!IsActive());
+    return true;
 }
 
 bool SatoriTrimmer::IsActive()

@@ -126,6 +126,11 @@ inline size_t SatoriRegion::CommittedEnd()
     return m_committed;
 }
 
+inline bool SatoriRegion::IsFullyCommitted()
+{
+    return m_committed == m_end;
+}
+
 inline size_t SatoriRegion::UsedEnd()
 {
     return m_used;

@@ -34,6 +34,7 @@ set(GC_SOURCES
   SatoriRecycler.cpp
   SatoriIncrementalRelocation.cpp
   SatoriFullGCNotification.cpp
+  SatoriNoGC.cpp
   SatoriTrimmer.cpp
   SatoriFinalizationQueue.cpp
   SatoriAllocationContext.cpp

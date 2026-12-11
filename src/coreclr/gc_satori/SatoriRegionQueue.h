@@ -43,9 +43,9 @@ public:
     SatoriRegionQueue(QueueKind kind) :
         SatoriQueue<SatoriRegion>(kind) {}
 
-    SatoriRegion* TryDequeueIfHasFreeSpaceInTopBucket();
+    SatoriRegion* TryDequeueIfHasFreeSpaceInTopBucket(bool requireFullyCommitted = false);
     // Takes the first of the first maxScan regions that can serve an allocation of minFree bytes, if any.
-    SatoriRegion* TryPopFitting(size_t minFree, size_t maxScan);
+    SatoriRegion* TryPopFitting(size_t minFree, size_t maxScan, bool requireFullyCommitted = false);
     // TryPopEndUnsafe that also prefetches the header lines that SatoriRecycler::DrainReusableQueue reads from the region
     // that becomes the end.
     SatoriRegion* TryPopEndUnsafePrefetchHeader(bool fromTail);
@@ -293,22 +293,22 @@ public:
         }
     }
 
-    SatoriRegion* TryDequeueIfHasFreeSpaceInTopBucket()
-    {
-        return TryOnShards(
-            [](SatoriRegionQueue* shard)
-            {
-                return shard->TryDequeueIfHasFreeSpaceInTopBucket();
-            }
-        );
-    }
-
-    SatoriRegion* TryPopFitting(size_t minFree, size_t maxScan)
+    SatoriRegion* TryDequeueIfHasFreeSpaceInTopBucket(bool requireFullyCommitted = false)
     {
         return TryOnShards(
             [=](SatoriRegionQueue* shard)
             {
-                return shard->TryPopFitting(minFree, maxScan);
+                return shard->TryDequeueIfHasFreeSpaceInTopBucket(requireFullyCommitted);
+            }
+        );
+    }
+
+    SatoriRegion* TryPopFitting(size_t minFree, size_t maxScan, bool requireFullyCommitted = false)
+    {
+        return TryOnShards(
+            [=](SatoriRegionQueue* shard)
+            {
+                return shard->TryPopFitting(minFree, maxScan, requireFullyCommitted);
             }
         );
     }

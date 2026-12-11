@@ -123,7 +123,7 @@ void SatoriRecycler::InitializeIncrementalRelocation()
     m_incrCandidates = nullptr;
     m_incrSummaryShardCount = 0;
     // The summary is allocated when low latency mode is first seen. (see IncrStartSummarizing)
-    if (SatoriUtil::IsIncrementalRelocation() && SatoriUtil::IsLowLatencyMode())
+    if (SatoriUtil::IsIncrementalRelocation() && IsLowLatencyMode())
     {
         IncrStartSummarizing();
     }

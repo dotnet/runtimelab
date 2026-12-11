@@ -135,6 +135,9 @@ public:
     // When outOfSpace is true, the region ran out of space. If no thread-local GC was even attempted in it,
     // that tells nothing about whether tracking pays off, so the history is left as is.
     static void OnEscapeTrackingEnded(bool outOfSpace = false);
+    // Called by the owning thread when a no-GC region stopped the tracking of its region. That tells nothing about whether
+    // tracking pays off, so there is no backoff. (see SatoriAllocator::GatedThreadLocalCollectAndRetry)
+    static void OnEscapeTrackingSuppressed();
 
     // Thread-local GC paid off in this region: in the current accounting period it returned at least
     // REGION_SIZE_GRANULARITY / 4 of usable space to the free lists. (reclaimed fragments too small to reuse do not count)
@@ -176,6 +179,7 @@ public:
     size_t Size();
     // The end of the committed prefix of the region.
     size_t CommittedEnd();
+    bool IsFullyCommitted();
     // Everything from here to the end of the committed prefix is known to be zero.
     size_t UsedEnd();
     bool IsLarge();

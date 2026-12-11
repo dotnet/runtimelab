@@ -56,6 +56,13 @@ inline size_t SatoriPage::FirstGranule()
     return (m_firstRegion - Start()) >> Satori::REGION_BITS;
 }
 
+inline size_t SatoriPage::InitialWarmGranuleCount()
+{
+    return m_initialCommit > m_firstRegion ?
+        (m_initialCommit - m_firstRegion) >> Satori::REGION_BITS :
+        0;
+}
+
 inline size_t SatoriPage::GranuleStart(size_t granule)
 {
     return Start() + (granule << Satori::REGION_BITS);

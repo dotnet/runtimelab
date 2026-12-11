@@ -254,6 +254,32 @@ public:
         return (size_t)2 << highestBit;
     }
 
+    // Returns the number of set bits in value.
+    // POPCNT (x86/x64) and AdvSimd (arm64) are required by the runtime's baseline, so no CPU check is needed here.
+    static inline int PopCount64(size_t value)
+    {
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(HOST_AMD64)
+        return (int)__popcnt64(value);
+#elif defined(HOST_X86)
+        return (int)__popcnt((unsigned int)value);
+#elif defined(HOST_ARM64)
+        uint64x1_t v = { value };
+        return vaddv_u8(vcnt_u8(vreinterpret_u8_u64(v)));
+#else
+#error "PopCount64 is not implemented for this MSVC target"
+#endif
+#elif defined(HOST_AMD64)
+        // The build does not enable POPCNT, so __builtin_popcountll would be a software fallback,
+        // and a target("popcnt") function could not be inlined into callers without the same target.
+        size_t result;
+        __asm__("popcntq %1, %0" : "=r"(result) : "r"(value) : "cc");
+        return (int)result;
+#else
+        return __builtin_popcountll(value);
+#endif
+    }
+
     // index % count, for an index below 2 * count, such as the sum of two indices below count.
     // Loops that visit count items from a rotated start use this instead of a divide per item.
     static size_t WrapIndex(size_t index, size_t count)
@@ -739,9 +765,15 @@ public:
     }
 
     // DOTNET_GCLatencyMode
-    static bool IsLowLatencyMode()
+    static int InitialLatencyMode()
     {
-        return (GCConfig::GetLatencyMode()) >= 2;
+        int64_t mode = GCConfig::GetLatencyMode();
+        if (mode < 0)
+        {
+            return 1; // pause_interactive
+        }
+
+        return (int)min(mode, (int64_t)3); // pause_sustained_low_latency
     }
 
     // DOTNET_gcIncrReloc

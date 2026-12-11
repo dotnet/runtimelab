@@ -43,7 +43,8 @@ public:
 
     void SetStopSuggested();
     void SetOkToRun();
-    void WaitForStop();
+    void WaitForStop(bool cooperative = false);
+    bool WaitForStopUntil(int64_t deadline);
     bool IsActive();
 
     void TrimNow();

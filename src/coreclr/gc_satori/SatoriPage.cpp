@@ -409,17 +409,23 @@ size_t SatoriPage::TryClaimGranule(bool warmOnly, bool fromTop)
     return SIZE_MAX;
 }
 
-// Claims the granule, if it is free.
-bool SatoriPage::TryClaimGranuleAt(size_t granule)
+// Claims the granule, if it is free, and when asked, only if it is warm.
+bool SatoriPage::TryClaimGranuleAt(size_t granule, bool warmOnly)
 {
     _ASSERTE(granule >= FirstGranule() && granule < GranuleCount());
 
+    size_t word = granule / 64;
     size_t bit = (size_t)1 << (granule % 64);
-    size_t freeBits = VolatileLoadWithoutBarrier(&m_freeBitmap[granule / 64]);
+    size_t freeBits = VolatileLoadWithoutBarrier(&m_freeBitmap[word]);
     while (freeBits & bit)
     {
+        if (warmOnly && !(VolatileLoadWithoutBarrier(&m_warmBitmap[word]) & bit))
+        {
+            return false;
+        }
+
         // an acquire: what the last owner wrote before it set the bit is read after this. (see PublishFreeGranules)
-        size_t seen = Interlocked::CompareExchangeAcq(&m_freeBitmap[granule / 64], freeBits & ~bit, freeBits);
+        size_t seen = Interlocked::CompareExchangeAcq(&m_freeBitmap[word], freeBits & ~bit, freeBits);
         if (seen == freeBits)
         {
             return true;
@@ -430,6 +436,155 @@ bool SatoriPage::TryClaimGranuleAt(size_t granule)
 
     return false;
 }
+
+size_t SatoriPage::CountWarmFreeGranules(size_t limit)
+{
+    size_t count = 0;
+    size_t wordCount = GranuleCount() / 64;
+    for (size_t word = FirstGranule() / 64; word < wordCount && count < limit; word++)
+    {
+        // Relaxed: the unpaused count is advisory, and decisive counts run with mutators, GC, sweep, and trimmer stopped.
+        size_t warmFree = VolatileLoadWithoutBarrier(&m_freeBitmap[word]) & VolatileLoadWithoutBarrier(&m_warmBitmap[word]);
+        if (warmFree != 0)
+        {
+            count += (size_t)SatoriUtil::PopCount64(warmFree);
+        }
+    }
+
+    return min(count, limit);
+}
+
+size_t SatoriPage::TryClaimColdGranule(bool& budgetExpired, int64_t deadline)
+{
+    size_t wordCount = GranuleCount() / 64;
+    for (size_t word = FirstGranule() / 64; word < wordCount; word++)
+    {
+        if (SatoriHasPrecommitDeadlineExpired(deadline))
+        {
+            budgetExpired = true;
+            return SIZE_MAX;
+        }
+
+        size_t eligible = ~(size_t)0;
+#if _DEBUG
+        if (deadline != 0 && SatoriWantsNoGcCardlessGranules())
+        {
+            // Test only: the granules that have no card slice, so that a test can stop a precommit between its two OS commits.
+            eligible = CardlessGranules(word);
+        }
+#endif
+        size_t freeBits = VolatileLoadWithoutBarrier(&m_freeBitmap[word]);
+        while (true)
+        {
+            size_t coldFree = freeBits & ~VolatileLoadWithoutBarrier(&m_warmBitmap[word]) & eligible;
+            if (coldFree == 0)
+            {
+                break;
+            }
+
+            DWORD offset;
+            BitScanForward64(&offset, coldFree);
+            size_t bit = (size_t)1 << offset;
+
+            size_t seen = Interlocked::CompareExchangeAcq(&m_freeBitmap[word], freeBits & ~bit, freeBits);
+            if (seen == freeBits)
+            {
+                return word * 64 + offset;
+            }
+
+            freeBits = seen;
+        }
+    }
+
+    return SIZE_MAX;
+}
+
+bool SatoriPage::TryPrecommitColdGranule(bool& outOfMemory, bool& budgetExpired, int64_t deadline)
+{
+    while (true)
+    {
+        size_t granule = TryClaimColdGranule(budgetExpired, deadline);
+        if (granule == SIZE_MAX)
+        {
+            return false;
+        }
+
+        _ASSERTE(RegionMap()[granule] == 0);
+
+        if (IsCommittedInFull(granule, 1))
+        {
+            // Another thread warmed and freed this granule between reading m_warmBitmap and claiming m_freeBitmap.
+            PublishFreeGranules(granule, 1);
+            continue;
+        }
+
+        if (!TryCommitCardSlices(granule, 1, deadline, &budgetExpired))
+        {
+            PublishFreeGranules(granule, 1);
+            outOfMemory = !budgetExpired;
+            return false;
+        }
+
+        size_t committedUnits = m_commitWatermarks[granule];
+        _ASSERTE(m_dirtyWatermarks[granule] <= committedUnits && committedUnits < Satori::WATERMARK_UNITS_PER_GRANULE);
+
+        size_t granuleStart = GranuleStart(granule);
+#if _DEBUG
+        size_t* p = (size_t*)(granuleStart + ((size_t)m_dirtyWatermarks[granule] << Satori::WATERMARK_UNIT_BITS));
+        size_t* end = (size_t*)(granuleStart + (committedUnits << Satori::WATERMARK_UNIT_BITS));
+        for (; p < end; p++)
+        {
+            _ASSERTE(*p == 0);
+        }
+#endif
+
+        size_t committedEnd = granuleStart + (committedUnits << Satori::WATERMARK_UNIT_BITS);
+        size_t toCommit = Satori::REGION_SIZE_GRANULARITY - (committedUnits << Satori::WATERMARK_UNIT_BITS);
+        if (SatoriHasPrecommitDeadlineExpired(deadline, SatoriPrecommitPoint::PayloadCommit))
+        {
+            // Keep any card slice committed above, return the granule still cold, and stop without reporting OOM.
+            PublishFreeGranules(granule, 1);
+            budgetExpired = true;
+            return false;
+        }
+
+        if (!GCToOSInterface::VirtualCommit((void*)committedEnd, toCommit))
+        {
+            // Any card slice committed above is already accounted for in IncBytesCommitted and m_commitWatermarks[granule].
+            PublishFreeGranules(granule, 1);
+            outOfMemory = true;
+            return false;
+        }
+
+        m_heap->IncBytesCommitted(toCommit);
+#if _DEBUG
+        m_freeStamps[granule] = Interlocked::Increment(&s_freeClock);
+#endif
+        // Keep m_dirtyWatermarks[granule] as-is: the newly committed tail is zeroed by the OS.
+        m_commitWatermarks[granule] = Satori::WATERMARK_UNITS_PER_GRANULE;
+        Interlocked::OrUnordered(&m_warmBitmap[granule / 64], (size_t)1 << (granule % 64));
+        ForgetSeenFree(granule, 1);
+        PublishFreeGranules(granule, 1);
+        return true;
+    }
+}
+
+#if _DEBUG
+// The granules of a word whose card slices are decommitted.
+size_t SatoriPage::CardlessGranules(size_t word)
+{
+    size_t bits = 0;
+    for (size_t i = 0; i < 64; i++)
+    {
+        if (m_commitWatermarks[word * 64 + i] & Satori::WATERMARK_NO_CARDS)
+        {
+            bits |= (size_t)1 << i;
+        }
+    }
+
+    return bits;
+}
+#endif
 
 // The free bits of a word, and when asked, only the free granules that are committed in full.
 // The warm bit of a granule is written before its free bit is set, so a free granule has its warm bit.
@@ -646,7 +801,7 @@ size_t SatoriPage::CardTableCommittedBytes()
 // With OS pages larger than a slice, the OS pages that cover the slices are committed (they may be committed already, for the
 // neighbors that share them), and only the slices of our granules are written.
 // Returns false if a commit failed. The slices that were committed stay so, and their bits say it.
-bool SatoriPage::TryCommitCardSlices(size_t first, size_t count)
+bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadline, bool* budgetExpired)
 {
     size_t osPage = GCToOSInterface::GetPageSize();
     size_t granule = first;
@@ -668,6 +823,13 @@ bool SatoriPage::TryCommitCardSlices(size_t first, size_t count)
         size_t sliceEnd = Start() + runEnd * Satori::CARD_SLICE_SIZE;
         size_t commitStart = ALIGN_DOWN(sliceStart, osPage);
         size_t commitEnd = ALIGN_UP(sliceEnd, osPage);
+        if (SatoriHasPrecommitDeadlineExpired(deadline, SatoriPrecommitPoint::CardSliceCommit))
+        {
+            _ASSERTE(budgetExpired != nullptr);
+            *budgetExpired = true;
+            return false;
+        }
+
         if (!GCToOSInterface::VirtualCommit((void*)commitStart, commitEnd - commitStart))
         {
             return false;

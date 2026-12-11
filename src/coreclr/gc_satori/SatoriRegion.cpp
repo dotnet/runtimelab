@@ -1643,6 +1643,11 @@ void SatoriRegion::OnEscapeTrackingEnded(bool outOfSpace)
     }
 }
 
+void SatoriRegion::OnEscapeTrackingSuppressed()
+{
+    t_trackingHistory.tracking = false;
+}
+
 bool SatoriRegion::IsTlgcProductive(size_t allocBytes)
 {
     // Reclaimed occupancy is not a measure of success - reclaimed space may be too fragmented to reuse,
@@ -3133,32 +3138,6 @@ size_t SatoriRegion::FindUnmovableThreadLocal(size_t from, size_t to, bool inclu
 #include <arm_neon.h>
 #endif
 
-// Returns the number of set bits in value.
-// POPCNT (x86/x64) and AdvSimd (arm64) are required by the runtime's baseline, so no CPU check is needed here.
-static inline int PopCount64(size_t value)
-{
-#if defined(_MSC_VER) && !defined(__clang__)
-#if defined(HOST_AMD64)
-    return (int)__popcnt64(value);
-#elif defined(HOST_X86)
-    return (int)__popcnt((unsigned int)value);
-#elif defined(HOST_ARM64)
-    uint64x1_t v = { value };
-    return vaddv_u8(vcnt_u8(vreinterpret_u8_u64(v)));
-#else
-#error "PopCount64 is not implemented for this MSVC target"
-#endif
-#elif defined(HOST_AMD64)
-    // The build does not enable POPCNT, so __builtin_popcountll would be a software fallback,
-    // and a target("popcnt") function could not be inlined into callers without the same target.
-    size_t result;
-    __asm__("popcntq %1, %0" : "=r"(result) : "r"(value) : "cc");
-    return (int)result;
-#else
-    return __builtin_popcountll(value);
-#endif
-}
-
 // Tells if the bit "lastBit", which is the last of a run of marks, is the start of an object that is not escaped.
 // (a thread-local GC marks such an object, and it may follow an escaped object directly)
 //
@@ -3353,7 +3332,7 @@ size_t SatoriRegion::SkipDenseThreadLocal(size_t from, int32_t* objCount, size_t
             size_t events = (starts ^ expected) | escaped;
             if (events == 0)
             {
-                count += PopCount64(starts);
+                count += SatoriUtil::PopCount64(starts);
                 carry = ends >> 63;
                 continue;
             }
@@ -3361,7 +3340,7 @@ size_t SatoriRegion::SkipDenseThreadLocal(size_t from, int32_t* objCount, size_t
             DWORD offset;
             BitScanForward64(&offset, events);
             size_t eventBit = (size_t)1 << offset;
-            count += PopCount64(starts & (eventBit - 1));
+            count += SatoriUtil::PopCount64(starts & (eventBit - 1));
 
             if (!((starts & expected & escaped) & eventBit))
             {

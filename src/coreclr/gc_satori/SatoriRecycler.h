@@ -103,9 +103,25 @@ public:
     size_t GetNowMillis();
     size_t GetNowUsecs();
 
-    bool& IsLowLatencyMode();
+    int GetLatencyMode()
+    {
+        return m_latencyMode;
+    }
 
-    void Collect(int generation, bool force, bool blocking, bool compact = false, bool aggressive = false);
+    void SetLatencyMode(int mode)
+    {
+        _ASSERTE(mode >= 0 && mode <= 3);
+        m_latencyMode = mode;
+    }
+
+    bool IsLowLatencyMode()
+    {
+        return m_latencyMode >= 2; // pause_low_latency, pause_sustained_low_latency
+    }
+
+    // A forced collection ends a no-GC region first, unless endsNoGcRegion is false. Then it does not collect while a region blocks
+    // collections or while one starts or ends, and no region starts until it has collected. (see StartNoGcRegion)
+    void Collect(int generation, bool force, bool blocking, bool compact = false, bool aggressive = false, bool endsNoGcRegion = true);
     int GetCondemnedGeneration();
     int GetRootScanTicket();
     size_t IncrementGen0Count();
@@ -117,6 +133,122 @@ public:
     bool IsBlockingPhase();
     bool IsIncrementalRelocationPause();
     void WaitForTrimmerToStop();
+
+    // No-GC regions. (see StartNoGcRegion)
+    int StartNoGcRegion(uint64_t totalSize, bool lohSizeKnown, uint64_t lohSize, bool disallowFullBlockingGC, uint64_t physicalLimit);
+    int EndNoGcRegion();
+    enable_no_gc_region_callback_status EnableNoGcRegionCallback(NoGCRegionCallbackFinalizerWorkItem* callback, uint64_t callbackThreshold);
+    // The work items for the finalizer thread, such as the callbacks of no-GC regions. The caller owns them.
+    FinalizerWorkItem* TakeFinalizerWork();
+
+    // Filters and hints, with no ordering. (volatile reads) Where an acquire is needed, the caller loads the state itself.
+    bool NoGcBlocksCollections()
+    {
+        return BlocksCollections(m_noGcState);
+    }
+
+    bool IsNoGcRegionActive()
+    {
+        return m_noGcState == NOGC_ACTIVE;
+    }
+
+    // The sequence of the active region, or 0. Tags of charged allocation contexts compare with this.
+    // m_noGcSequence changes only during the activation pause, while cooperative callers and thread detach cannot run, and RestartEE publishes it.
+    FORCEINLINE uint64_t ActiveNoGcSequence()
+    {
+        return m_noGcState == NOGC_ACTIVE ? m_noGcSequence : 0;
+    }
+
+    FORCEINLINE bool NeedsNoGcAllowanceCheck(size_t size, bool isLarge)
+    {
+        return m_noGcState == NOGC_ACTIVE &&
+            (isLarge ? m_noGcLargeRemaining : m_noGcSmallRemaining) < (int64_t)size;
+    }
+
+    // At the entry of an allocation slow path, before it may trigger a GC or poll for suspension, so it is a GC-safe point.
+    // A hint: OnNoGcAllowanceExhausted checks again under the lock.
+    FORCEINLINE void CheckNoGcAllowance(size_t size, bool isLarge)
+    {
+        if (NeedsNoGcAllowanceCheck(size, isLarge))
+        {
+            OnNoGcAllowanceExhausted(size, isLarge);
+        }
+    }
+
+    // Charges an object by its size. Lock-free. Concurrent threads may each pass the entry check and overshoot by an object;
+    // the next slow-path entry anywhere or EndNoGcRegion sees that.
+    // No ordering is needed: nothing between the check of the state and the charge polls, so a region cannot end and another
+    // one start in between. (see StartNoGcRegion)
+    FORCEINLINE void ChargeNoGcAllowance(size_t bytes, bool isLarge)
+    {
+        if (m_noGcState == NOGC_ACTIVE)
+        {
+            Interlocked::ExchangeAdd64(isLarge ? &m_noGcLargeRemaining : &m_noGcSmallRemaining, -(int64_t)bytes);
+        }
+    }
+
+    // A refill of a small allocation context is charged in full, before its bytes are allocated. It takes the `needed` bytes of the object
+    // that asks for it, and beyond those only what the slack pool has. So the bytes that are charged but not allocated yet, in all contexts,
+    // never exceed the slack of the small allowance, and a negative small balance means that more was allocated than requested.
+    // Returns what it took from the pool, at most `optional`. Racing takes may get less, never more. (see StartNoGcRegion)
+    FORCEINLINE size_t TakeNoGcSmallSlack(size_t optional, size_t needed)
+    {
+        // A refill also takes no more than the small allowance has left, so the allowance is used up before the bytes
+        // beyond the objects are.
+        int64_t left = m_noGcSmallRemaining - (int64_t)needed;
+        int64_t pool = m_noGcSmallSlack;
+        if (left <= 0 || pool <= 0)
+        {
+            return 0;
+        }
+
+        size_t want = ALIGN_DOWN(min(optional, min((size_t)left, (size_t)pool)), Satori::OBJECT_ALIGNMENT);
+        if (want == 0)
+        {
+            return 0;
+        }
+
+        int64_t after = Interlocked::ExchangeAdd64(&m_noGcSmallSlack, -(int64_t)want) - (int64_t)want;
+        if (after >= 0)
+        {
+            return want;
+        }
+
+        // the pool and all takes are multiples of OBJECT_ALIGNMENT
+        size_t shortfall = min(want, (size_t)-after);
+        Interlocked::ExchangeAdd64(&m_noGcSmallSlack, (int64_t)shortfall);
+        return want - shortfall;
+    }
+
+    // Charges a refill to region `seq`. Returns false if that region is no longer active; the refill is not charged then.
+    FORCEINLINE bool ChargeNoGcSmallRefill(size_t bytes, uint64_t seq)
+    {
+        if (ActiveNoGcSequence() != seq)
+        {
+            return false;
+        }
+
+        Interlocked::ExchangeAdd64(&m_noGcSmallRemaining, -(int64_t)bytes);
+        return true;
+    }
+
+    // A small allocation context that region `seq` charged is closed, or the object that asked for its last refill covers it.
+    // The bytes that were not allocated go back to the allowance, and the bytes taken from the slack pool go back to the pool.
+    FORCEINLINE void RefundNoGcSmallAllowance(size_t unused, size_t slack, uint64_t seq)
+    {
+        if (ActiveNoGcSequence() == seq)
+        {
+            if (unused != 0)
+            {
+                Interlocked::ExchangeAdd64(&m_noGcSmallRemaining, (int64_t)unused);
+            }
+
+            if (slack != 0)
+            {
+                Interlocked::ExchangeAdd64(&m_noGcSmallSlack, (int64_t)slack);
+            }
+        }
+    }
 
     bool ShouldDoConcurrent(int generation);
     void ConcurrentWorkerFn();
@@ -263,6 +395,46 @@ private:
 
     volatile int m_gcState;
 
+    // ---- no-GC regions ---- (see StartNoGcRegion)
+    //
+    // The state changes only under m_noGcLock, with Interlocked::Exchange. ENTERING and ENDING exist only while the lock is held,
+    // so a holder of the lock sees only NONE, ACTIVE or ENDED_EARLY.
+    // No collection, global or thread-local, runs while the state is ACTIVE or ENDING, or while it is ENTERING after the
+    // confirmation pause of StartNoGcRegion. Then m_gcState is GC_STATE_NONE.
+    //
+    // No region, or it has ended and EndNoGcRegion has been called.
+    static const int NOGC_NONE = 0;
+    // Collections are blocked; the allowance is not armed yet. Collections admitted earlier drain first.
+    static const int NOGC_ENTERING = 1;
+    // Collections are blocked; allocations are charged to the allowances.
+    static const int NOGC_ACTIVE = 2;
+    // Collections are blocked; allocations are not charged. (the region is being torn down)
+    static const int NOGC_ENDING = 3;
+    // Collections are allowed. EndNoGcRegion reports m_noGcEndStatus, once.
+    static const int NOGC_ENDED_EARLY = 4;
+
+    static bool BlocksCollections(int noGcState)
+    {
+        return noGcState >= NOGC_ENTERING && noGcState <= NOGC_ENDING;
+    }
+
+    volatile int m_noGcState;
+    // The holder may be running or waiting for a collection, or suspending the runtime, so cooperative threads must not
+    // block on it. (see EnterNoGcLockCooperative) Nothing that runs while the runtime is suspended may take it.
+    // Lock order: this lock before the locks of the allocator and of the queues.
+    SatoriLock m_noGcLock;
+    // under m_noGcLock
+    uint64_t m_noGcSequence;
+    int m_noGcEndStatus;
+    int64_t m_noGcSmallAllowance;
+    int64_t m_noGcLargeAllowance;
+    int64_t m_noGcSmallWithheld;
+    int64_t m_noGcLargeWithheld;
+    NoGCRegionCallbackFinalizerWorkItem* m_noGcCallback;
+
+    // the work items for the finalizer thread (see ScheduleFinalizerWork)
+    FinalizerWorkItem* volatile m_finalizerWork;
+
     // Requests name the earliest GC-start sequence that may satisfy them.
     struct CollectionRequest
     {
@@ -361,7 +533,7 @@ private:
     bool m_forceBlocking;
     // the current GC was forced by GC.Collect or the like, see TryStartGC
     bool m_isInduced;
-    bool m_isLowLatencyMode;
+    volatile int m_latencyMode;
     bool m_promoteAllRegions;
     volatile int m_barrierState;
 
@@ -434,6 +606,14 @@ private:
     int64_t m_timeStampTicksPerMilli;
 
     GCGate m_workerGate;
+
+    // What is left of the allowances of a no-GC region. They may go negative. Every allocating thread writes them while a region
+    // is active, so they are on a cache line of their own. (the next field starts a new line)
+    DECLSPEC_ALIGN(Satori::WIDE_CACHE_GRANULARITY)
+    volatile int64_t m_noGcSmallRemaining;
+    volatile int64_t m_noGcLargeRemaining;
+    // What small refills may take beyond the objects that ask for them. (see TakeNoGcSmallSlack)
+    volatile int64_t m_noGcSmallSlack;
 
     // Worker pool coordination state packed into one cache-line-isolated 64-bit word so transitions
     // across counters and gate flags are atomic:
@@ -781,6 +961,14 @@ private:
     void AdjustHeuristics();
     void DeactivateAllocatingRegions();
     void RequestCollection(CollectionRequest* request, size_t requestNumber);
+    void CollectForced(int generation, bool blocking, bool compact, bool aggressive, gc_reason reason);
+
+    void InitializeNoGc();
+    void EnterNoGcLockCooperative();
+    NOINLINE void OnNoGcAllowanceExhausted(size_t size, bool isLarge);
+    void TearDownNoGcRegion(int finalState, int status, bool callbackDue);
+    void ScheduleNoGcCallback(bool abandoned);
+    void ScheduleFinalizerWork(FinalizerWorkItem* item);
 
     void IncrementRootScanTicket();
     void IncrementCardScanTicket();

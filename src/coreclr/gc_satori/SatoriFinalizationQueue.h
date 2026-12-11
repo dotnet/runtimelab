@@ -53,6 +53,9 @@ public:
     void SetOverflow(int generation);
     void TryResizeIfOverflowing();
     void ResetOverflow(int generation);
+#if _DEBUG
+    void EnsureDefaultSize();
+#endif
 
     template <typename F>
     void ForEachObjectRef(F lambda)
@@ -69,6 +72,9 @@ private:
         SatoriObject* value;
         size_t        version;
     };
+
+    Entry* AllocateData(size_t size);
+    void ReplaceData(Entry* newData, size_t newSize);
 
     size_t m_enqueue;
     DECLSPEC_ALIGN(Satori::WIDE_CACHE_GRANULARITY)

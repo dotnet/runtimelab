@@ -277,11 +277,14 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
         }
     }
 
+    m_latencyMode = SatoriUtil::InitialLatencyMode();
     InitializeIncrementalRelocation();
     if (!InitializeFullGCNotification())
     {
         return false;
     }
+
+    InitializeNoGc();
 
     m_gcState = GC_STATE_NONE;
     // The first GC is a full GC (see m_nextGcIsFullGc), thus cards are not needed until then.
@@ -348,8 +351,6 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
 #if _DEBUG
     m_conservativeScans = 0;
 #endif
-
-    m_isLowLatencyMode = SatoriUtil::IsLowLatencyMode();
 
     for (int i = 0; i < 3; i++)
     {
@@ -631,12 +632,13 @@ size_t SatoriRecycler::RegionCount()
 SatoriRegion* SatoriRecycler::TryGetReusable(size_t minFree)
 {
     const size_t MAX_SCAN = 2;
-    SatoriRegion* reusable = m_reusableRegions->TryPopFitting(minFree, MAX_SCAN);
+    bool requireFullyCommitted = IsNoGcRegionActive();
+    SatoriRegion* reusable = m_reusableRegions->TryPopFitting(minFree, MAX_SCAN, requireFullyCommitted);
     if (reusable == nullptr)
     {
         // concurrent filtering parks already filtered regions here until prep.
         // they are usable as-is, no reason to make the app wait for prep to hand them back.
-        reusable = m_reusableRegionsAlternate->TryPopFitting(minFree, MAX_SCAN);
+        reusable = m_reusableRegionsAlternate->TryPopFitting(minFree, MAX_SCAN, requireFullyCommitted);
     }
 
     _ASSERTE(reusable == nullptr || reusable->Occupancy() < Satori::REGION_SIZE_GRANULARITY);
@@ -651,10 +653,11 @@ SatoriRegion* SatoriRecycler::TryGetReusable(size_t minFree)
 // pile up, and that grows the heap when compacting GCs are rare (e.g. in low latency mode).
 SatoriRegion* SatoriRecycler::TryGetReusableForLarge(size_t minFree)
 {
-    SatoriRegion* reusable = m_reusableRegions->TryDequeueIfHasFreeSpaceInTopBucket();
+    bool requireFullyCommitted = IsNoGcRegionActive();
+    SatoriRegion* reusable = m_reusableRegions->TryDequeueIfHasFreeSpaceInTopBucket(requireFullyCommitted);
     if (reusable == nullptr)
     {
-        reusable = m_reusableRegionsAlternate->TryDequeueIfHasFreeSpaceInTopBucket();
+        reusable = m_reusableRegionsAlternate->TryDequeueIfHasFreeSpaceInTopBucket(requireFullyCommitted);
     }
 
     if (reusable == nullptr)
@@ -886,7 +889,12 @@ bool SatoriRecycler::ShouldDoConcurrent(int generation)
 
 void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
 {
-    if (m_gcState != GC_STATE_NONE)
+    // A no-GC region closes admission here, before the CAS below, so m_gcState stays GC_STATE_NONE while a region blocks collections.
+    // That holds because every GC starts on a thread in the cooperative mode, and nothing between this check and the CAS may poll
+    // for suspension or switch to the preemptive mode: the confirmation pause of StartNoGcRegion then sees every GC that passed
+    // the check before the region closed admission. (see StartNoGcRegion)
+    // An acquire: pairs with the final Exchange in TearDownNoGcRegion, before reading collection requests below.
+    if (m_gcState != GC_STATE_NONE || BlocksCollections(VolatileLoad(&m_noGcState)))
     {
         return;
     }
@@ -1882,11 +1890,9 @@ void SatoriRecycler::RequestCollection(CollectionRequest* request, size_t reques
     }
 }
 
-void SatoriRecycler::Collect(int generation, bool force, bool blocking, bool compact, bool aggressive)
+void SatoriRecycler::Collect(int generation, bool force, bool blocking, bool compact, bool aggressive, bool endsNoGcRegion)
 {
     _ASSERTE(generation == 1 || generation == 2);
-
-    size_t requestNumber = VolatileLoad(&m_gcStartSequence) + 1;
 
     // only blocked & forced GC is strictly observable - via finalization.
     // otherwise it is kind of a suggestion to maybe start collecting
@@ -1901,9 +1907,37 @@ void SatoriRecycler::Collect(int generation, bool force, bool blocking, bool com
     if (!force)
     {
         // just check if it is time
+        // NB: a no-GC region stays, TryStartGC does not start a GC while a region blocks collections.
         MaybeTriggerGC(reason);
         return;
     }
+
+    if (!endsNoGcRegion)
+    {
+        // An OS low-memory notification does not end a no-GC region. It is only a hint, which the OS repeats while memory stays low,
+        // so it is dropped while a region blocks collections, or while a region starts or ends. (m_noGcLock is held then)
+        // Otherwise it holds m_noGcLock until it has collected, so no region starts meanwhile: its requests never outlive it into
+        // the first GC after a region.
+        if (m_noGcLock.TryEnter())
+        {
+            // With the lock, a region that blocks collections is active.
+            if (!NoGcBlocksCollections())
+            {
+                CollectForced(generation, blocking, compact, aggressive, reason);
+            }
+
+            m_noGcLock.Leave();
+        }
+
+        return;
+    }
+
+    CollectForced(generation, blocking, compact, aggressive, reason);
+}
+
+void SatoriRecycler::CollectForced(int generation, bool blocking, bool compact, bool aggressive, gc_reason reason)
+{
+    size_t requestNumber = VolatileLoad(&m_gcStartSequence) + 1;
 
     CollectionRequest* blockingRequest = blocking ? &m_blockingRequests[generation - 1] : nullptr;
     CollectionRequest* request = aggressive ? &m_trimRequest :
@@ -1929,6 +1963,26 @@ void SatoriRecycler::Collect(int generation, bool force, bool blocking, bool com
         if (requestsCompleted())
         {
             break;
+        }
+
+        // A blocking request retries if a region starts between this check and TryStartGC.
+        // A low-memory request holds m_noGcLock, so no region starts meanwhile. (see Collect)
+        if (NoGcBlocksCollections())
+        {
+            EnterNoGcLockCooperative();
+
+            // While we waited for the lock, a collection could satisfy the request and a new region could start.
+            bool completed = requestsCompleted();
+            if (!completed && IsNoGcRegionActive())
+            {
+                TearDownNoGcRegion(NOGC_ENDED_EARLY, end_no_gc_induced, /* callbackDue */ false);
+            }
+
+            m_noGcLock.Leave();
+            if (completed)
+            {
+                break;
+            }
         }
 
         TryStartGC(generation, reason);
@@ -2509,6 +2563,8 @@ void SatoriRecycler::BlockingCollectImpl()
     // The handshake with the trimmer relies on no GC starting between m_gcState = GC_STATE_NONE above and this call: a GC that started
     // before it would have its stop request undone here, and in the conservative mode it would mark while the trimmer frees regions.
     // That holds because the EE is still suspended here and every GC starts from a thread in the cooperative mode.
+    // For the same reason, a no-GC region stops the trimmer only after its confirmation pause, and lets it run again before it allows
+    // collections again. (see StartNoGcRegion and TearDownNoGcRegion)
     m_trimmer.SetOkToRun();
 
     m_gcNextTimeTarget = GetNowMillis() + SatoriUtil::GcRate();
@@ -7209,7 +7265,7 @@ bool SatoriRecycler::DrainDeferredSweepQueueConcurrent(int64_t deadline)
 
     // Sweeping and returning could be contentious.
     // If there are workers and we are in a low latency mode, do not participate.
-    if (isWorkerGCThread || ActiveWorkers() <= 0 || !m_isLowLatencyMode)
+    if (isWorkerGCThread || ActiveWorkers() <= 0 || !IsLowLatencyMode())
     {
         // ignore deadline on worker threads, we can't do anything else anyways.
         bool hasDeadline = !isWorkerGCThread && deadline;
@@ -7430,11 +7486,6 @@ size_t SatoriRecycler::GetGcDurationMillis(int generation)
 size_t SatoriRecycler::GetGcAccumulatingDurationMillis(int generation)
 {
     return m_gcAccmulatingDurationUsecs[generation];
-}
-
-bool& SatoriRecycler::IsLowLatencyMode()
-{
-    return m_isLowLatencyMode;
 }
 
 void SatoriRecycler::UpdateGcCounters(int64_t blockingStart)

@@ -135,22 +135,24 @@ tryAgain:
 
 int SatoriGC::GetGcLatencyMode()
 {
-    return m_heap->Recycler()->IsLowLatencyMode() ?
-        2 :  //pause_low_latency
-        1;   //pause_interactive
+    if (m_heap->Recycler()->IsNoGcRegionActive())
+    {
+        return 4; //pause_no_gc
+    }
+
+    return m_heap->Recycler()->GetLatencyMode();
 }
 
 int SatoriGC::SetGcLatencyMode(int newLatencyMode)
 {
-    if (newLatencyMode >= 2) //pause_low_latency
+    // Same as the stock GC: the mode cannot change while a no-GC region is active.
+    // Satori does not change the mode for a region, so the previous mode is reported again when the region ends.
+    if (m_heap->Recycler()->IsNoGcRegionActive())
     {
-        m_heap->Recycler()->IsLowLatencyMode() = true;
-    }
-    else
-    {
-        m_heap->Recycler()->IsLowLatencyMode() = false;
+        return 1; //set_pause_mode_no_gc
     }
 
+    m_heap->Recycler()->SetLatencyMode(newLatencyMode);
     return 0;
 }
 
@@ -210,15 +212,12 @@ int SatoriGC::CollectionCount(int generation, int get_bgc_fgc_coutn)
 
 int SatoriGC::StartNoGCRegion(uint64_t totalSize, bool lohSizeKnown, uint64_t lohSize, bool disallowFullBlockingGC)
 {
-    // NYI
-    // 1 - NotEnoughMemory
-    return 1;
+    return m_heap->Recycler()->StartNoGcRegion(totalSize, lohSizeKnown, lohSize, disallowFullBlockingGC, g_totalPhysicalMem);
 }
 
 int SatoriGC::EndNoGCRegion()
 {
-    // NYI
-    return 0;
+    return m_heap->Recycler()->EndNoGcRegion();
 }
 
 size_t SatoriGC::GetTotalBytesInUse()
@@ -264,12 +263,14 @@ HRESULT SatoriGC::GarbageCollect(int generation, bool low_memory_p, int mode)
     generation = max(1, generation);
 
     // collection_aggressive implies compaction, same as in the stock GC.
+    // A low-memory notification from the OS does not end a no-GC region: the region has committed its reserve already.
     m_heap->Recycler()->Collect(
         generation,
         !(mode & collection_mode::collection_optimized),
         mode & collection_mode::collection_blocking,
         mode & collection_mode::collection_compacting,
-        mode & collection_mode::collection_aggressive
+        mode & collection_mode::collection_aggressive,
+        /* endsNoGcRegion */ !low_memory_p
     );
 
     return S_OK;
@@ -799,6 +800,7 @@ void SatoriGC::FixAllocContext(gc_alloc_context* acontext, void* arg, void* heap
     // this is only called when thread is terminating and about to clear its context.
     // NB: it is called on the terminating thread itself.
     SatoriAllocationContext* context = (SatoriAllocationContext*)acontext;
+    m_heap->Allocator()->CloseNoGcSmallContextOnThreadExit(context);
     context->Deactivate(m_heap->Recycler(), /*detach*/ true);
     m_heap->Allocator()->PublishAllocatedBytesOnThreadExit(context);
 }
@@ -1304,12 +1306,12 @@ int SatoriGC::RefreshMemoryLimit()
 
 enable_no_gc_region_callback_status SatoriGC::EnableNoGCRegionCallback(NoGCRegionCallbackFinalizerWorkItem* callback, uint64_t callback_threshold)
 {
-    return enable_no_gc_region_callback_status();
+    return m_heap->Recycler()->EnableNoGcRegionCallback(callback, callback_threshold);
 }
 
 FinalizerWorkItem* SatoriGC::GetExtraWorkForFinalization()
 {
-    return nullptr;
+    return m_heap->Recycler()->TakeFinalizerWork();
 }
 
 uint64_t SatoriGC::GetGenerationBudget(int generation)

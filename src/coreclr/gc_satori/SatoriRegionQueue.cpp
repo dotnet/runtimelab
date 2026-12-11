@@ -43,7 +43,7 @@ bool SatoriShardedRegionQueue::TryRemove(SatoriRegion* item)
     return queue && IsShard(queue) && queue->TryRemove(item);
 }
 
-SatoriRegion* SatoriRegionQueue::TryDequeueIfHasFreeSpaceInTopBucket()
+SatoriRegion* SatoriRegionQueue::TryDequeueIfHasFreeSpaceInTopBucket(bool requireFullyCommitted)
 {
     if (!m_tail)
     {
@@ -53,7 +53,9 @@ SatoriRegion* SatoriRegionQueue::TryDequeueIfHasFreeSpaceInTopBucket()
     m_lock.Enter();
 
     SatoriRegion* result = m_tail;
-    if (result == nullptr || !result->HasFreeSpaceInTopBucket())
+    if (result == nullptr ||
+        !result->HasFreeSpaceInTopBucket() ||
+        (requireFullyCommitted && !result->IsFullyCommitted()))
     {
         m_lock.Leave();
         return nullptr;
@@ -101,7 +103,7 @@ SatoriRegion* SatoriRegionQueue::TryPopEndUnsafePrefetchHeader(bool fromTail)
     return result;
 }
 
-SatoriRegion* SatoriRegionQueue::TryPopFitting(size_t minFree, size_t maxScan)
+SatoriRegion* SatoriRegionQueue::TryPopFitting(size_t minFree, size_t maxScan, bool requireFullyCommitted)
 {
     if (IsEmpty())
     {
@@ -119,7 +121,8 @@ SatoriRegion* SatoriRegionQueue::TryPopFitting(size_t minFree, size_t maxScan)
             break;
         }
 
-        if (result->CanFitAllocation(minFree))
+        if (result->CanFitAllocation(minFree) &&
+            (!requireFullyCommitted || result->IsFullyCommitted()))
         {
             break;
         }
