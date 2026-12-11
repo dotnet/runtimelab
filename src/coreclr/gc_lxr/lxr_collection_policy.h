@@ -285,6 +285,19 @@ public:
         return bytes / pageBytes + (bytes % pageBytes != 0 ? 1 : 0);
 #endif
     }
+
+    size_t PauseReservedPages(
+        LxrPauseKind kind, bool evacuateNursery, bool evacuateMature,
+        size_t cleanNurseryBytes, size_t defragHeadroomBytes, size_t pageBytes) const
+    {
+        size_t young = evacuateNursery ? CollectionReservedPagesForCopy(cleanNurseryBytes, pageBytes) : 0;
+        bool trace = kind == LxrPauseKind::InitialMark || kind == LxrPauseKind::FinalMark ||
+            kind == LxrPauseKind::Full;
+        size_t mature = evacuateMature && trace
+            ? defragHeadroomBytes / pageBytes + (defragHeadroomBytes % pageBytes != 0 ? 1 : 0) : 0;
+        return mature > SIZE_MAX - young ? SIZE_MAX : young + mature;
+    }
+
     bool CycleHint() const { return m_cycle.load(std::memory_order_acquire); }
     bool EmergencyHint() const { return m_emergency.load(std::memory_order_acquire); }
     // True when the last decision used a pacing rule (not the oracle rule), for the policy trace.

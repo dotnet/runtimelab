@@ -56,7 +56,7 @@ public:
         return share > MinimumNurseryCapBytes ? static_cast<size_t>(share) : MinimumNurseryCapBytes;
     }
 
-    // The Immix reservation that the sizing and the to-space borrowing use as their ceiling. With the default reserve
+    // The Immix reservation that permanent sizing uses as its ceiling. With the default reserve
     // (a large address range) it is the old default reserve while the live size is small, and grows with the live size,
     // so that a small program keeps its heap size and its pauses and a large one can still grow. An explicit setting
     // is used as it is.
@@ -65,6 +65,20 @@ public:
         size_t floor = LxrDefaultLimits::LegacyImmixReserveMB << 20;
         size_t wanted = liveBytes > SIZE_MAX / LiveReserveFactor ? SIZE_MAX : liveBytes * LiveReserveFactor;
         wanted = wanted > floor ? wanted : floor;
+        return wanted < reservationBytes ? wanted : reservationBytes;
+    }
+
+    // In-use borrowed blocks can remain above the permanent floor. Make room for copies above those blocks too,
+    // without counting empty borrowed tail blocks or raising the ceiling used by TargetCapacity.
+    static size_t BorrowCeilingBytes(
+        size_t reservationBytes, size_t policyReserveBytes, size_t floorBytes,
+        size_t inUseBlockBytes, size_t pauseReserveBytes)
+    {
+        size_t base = floorBytes > inUseBlockBytes ? floorBytes : inUseBlockBytes;
+        base = base < reservationBytes ? base : reservationBytes;
+        size_t room = reservationBytes - base;
+        size_t wanted = base + (pauseReserveBytes < room ? pauseReserveBytes : room);
+        wanted = wanted > policyReserveBytes ? wanted : policyReserveBytes;
         return wanted < reservationBytes ? wanted : reservationBytes;
     }
 

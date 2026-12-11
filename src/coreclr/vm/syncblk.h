@@ -941,6 +941,27 @@ class ObjHeader
 #endif
     }
 
+    // The destination copy is not published yet, so no other thread can access this header.
+    DWORD SetGCReservedBitsExclusive(DWORD mask, DWORD shift, DWORD value)
+    {
+        LIMITED_METHOD_CONTRACT;
+
+#ifdef HOST_64BIT
+        _ASSERTE(mask != 0);
+        _ASSERTE(shift < 32);
+        _ASSERTE((value & ~(mask >> shift)) == 0);
+
+        DWORD oldWord = m_GCReservedBits.LoadWithoutBarrier();
+        m_GCReservedBits.RawValue() = (oldWord & ~mask) | ((value << shift) & mask);
+        return (oldWord & mask) >> shift;
+#else
+        UNREFERENCED_PARAMETER(mask);
+        UNREFERENCED_PARAMETER(shift);
+        UNREFERENCED_PARAMETER(value);
+        return 0;
+#endif
+    }
+
     DWORD WaitWhileGCReservedBits(DWORD mask, DWORD shift, DWORD value)
     {
         LIMITED_METHOD_CONTRACT;

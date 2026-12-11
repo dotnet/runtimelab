@@ -540,7 +540,7 @@ set(GC_HEADERS_WKS
 
 if(CLR_CMAKE_ENABLE_IMMIX_BLOCK_STATE_TEST OR CLR_CMAKE_ENABLE_REFERENCE_COUNT_TEST OR
    CLR_CMAKE_ENABLE_IMMIX_ALLOCATION_TEST OR CLR_CMAKE_ENABLE_LARGE_OBJECT_SPACE_TEST OR
-   CLR_CMAKE_ENABLE_LXR_RC_VERTICAL)
+   CLR_CMAKE_ENABLE_LXR_RC_VERTICAL OR CLR_CMAKE_ENABLE_LXR_BORROW_TEST)
     list(APPEND GC_SOURCES_WKS ../gc_lxr/immix_block.cpp)
     list(APPEND GC_HEADERS_WKS ../gc_lxr/immix_block.h)
 endif()
@@ -549,7 +549,7 @@ if(CLR_CMAKE_ENABLE_IMMIX_BLOCK_STATE_TEST)
     list(APPEND GC_SOURCES_WKS ../gc_lxr/tests/immixblockstatetest.cpp)
 endif()
 
-if(CLR_CMAKE_ENABLE_REFERENCE_COUNT_TEST OR CLR_CMAKE_ENABLE_LXR_RC_VERTICAL)
+if(CLR_CMAKE_ENABLE_REFERENCE_COUNT_TEST OR CLR_CMAKE_ENABLE_LXR_RC_VERTICAL OR CLR_CMAKE_ENABLE_LXR_BORROW_TEST)
     list(APPEND GC_SOURCES_WKS ../gc_lxr/reference_count.cpp)
     list(APPEND GC_HEADERS_WKS ../gc_lxr/reference_count.h)
 endif()
@@ -561,7 +561,7 @@ endif()
 if(CLR_CMAKE_ENABLE_LXR_WORK_PACKET_SCHEDULER_TEST OR
    CLR_CMAKE_ENABLE_LXR_DEFERRED_BUCKET_TEST OR
    CLR_CMAKE_ENABLE_LXR_LAZY_COMPLETION_COUNTER_TEST OR
-   CLR_CMAKE_ENABLE_LXR_PAUSE_COORDINATOR_TEST OR CLR_CMAKE_ENABLE_LXR_RC_VERTICAL)
+   CLR_CMAKE_ENABLE_LXR_PAUSE_COORDINATOR_TEST OR CLR_CMAKE_ENABLE_LXR_RC_VERTICAL OR CLR_CMAKE_ENABLE_LXR_BORROW_TEST)
     list(APPEND GC_SOURCES_WKS
         ../gc_lxr/lxr_work_packet.cpp
         ../gc_lxr/lxr_work_scheduler.cpp)
@@ -570,7 +570,7 @@ if(CLR_CMAKE_ENABLE_LXR_WORK_PACKET_SCHEDULER_TEST OR
         ../gc_lxr/lxr_work_scheduler.h)
 endif()
 
-if(CLR_CMAKE_ENABLE_LXR_LAZY_COMPLETION_COUNTER_TEST OR CLR_CMAKE_ENABLE_LXR_RC_VERTICAL)
+if(CLR_CMAKE_ENABLE_LXR_LAZY_COMPLETION_COUNTER_TEST OR CLR_CMAKE_ENABLE_LXR_RC_VERTICAL OR CLR_CMAKE_ENABLE_LXR_BORROW_TEST)
     list(APPEND GC_SOURCES_WKS ../gc_lxr/lxr_completion_counter.cpp)
     list(APPEND GC_HEADERS_WKS
         ../gc_lxr/lxr_completion_counter.h)
@@ -588,7 +588,7 @@ if(CLR_CMAKE_ENABLE_LXR_DEFERRED_BUCKET_TEST)
     list(APPEND GC_SOURCES_WKS ../gc_lxr/tests/lxrdeferredbuckettest.cpp)
 endif()
 
-if(CLR_CMAKE_ENABLE_IMMIX_ALLOCATION_TEST OR CLR_CMAKE_ENABLE_LXR_RC_VERTICAL)
+if(CLR_CMAKE_ENABLE_IMMIX_ALLOCATION_TEST OR CLR_CMAKE_ENABLE_LXR_RC_VERTICAL OR CLR_CMAKE_ENABLE_LXR_BORROW_TEST)
     list(APPEND GC_SOURCES_WKS ../gc_lxr/immix_allocation.cpp)
     list(APPEND GC_HEADERS_WKS
         ../gc_lxr/immix_allocation.h)
@@ -598,7 +598,7 @@ if(CLR_CMAKE_ENABLE_IMMIX_ALLOCATION_TEST)
     list(APPEND GC_SOURCES_WKS ../gc_lxr/tests/immixallocationtest.cpp)
 endif()
 
-if(CLR_CMAKE_ENABLE_LARGE_OBJECT_SPACE_TEST OR CLR_CMAKE_ENABLE_LXR_RC_VERTICAL)
+if(CLR_CMAKE_ENABLE_LARGE_OBJECT_SPACE_TEST OR CLR_CMAKE_ENABLE_LXR_RC_VERTICAL OR CLR_CMAKE_ENABLE_LXR_BORROW_TEST)
     list(APPEND GC_SOURCES_WKS ../gc_lxr/large_object_space.cpp)
     list(APPEND GC_HEADERS_WKS
         ../gc_lxr/large_object_space.h)
@@ -608,7 +608,7 @@ if(CLR_CMAKE_ENABLE_LARGE_OBJECT_SPACE_TEST)
     list(APPEND GC_SOURCES_WKS ../gc_lxr/tests/largeobjectspacetest.cpp)
 endif()
 
-if(CLR_CMAKE_ENABLE_LXR_PAUSE_COORDINATOR_TEST OR CLR_CMAKE_ENABLE_LXR_RC_VERTICAL)
+if(CLR_CMAKE_ENABLE_LXR_PAUSE_COORDINATOR_TEST OR CLR_CMAKE_ENABLE_LXR_RC_VERTICAL OR CLR_CMAKE_ENABLE_LXR_BORROW_TEST)
     list(APPEND GC_SOURCES_WKS
         ../gc_lxr/lxr_pause_coordinator.cpp
         ../gc_lxr/lxr_pause_schedule.cpp)
@@ -621,12 +621,21 @@ if(CLR_CMAKE_ENABLE_LXR_PAUSE_COORDINATOR_TEST)
     list(APPEND GC_SOURCES_WKS ../gc_lxr/tests/lxrpausecoordinatortest.cpp)
 endif()
 
+if(CLR_CMAKE_ENABLE_LXR_RC_VERTICAL OR CLR_CMAKE_ENABLE_LXR_BORROW_TEST)
+    list(APPEND GC_SOURCES_WKS
+        ../gc_lxr/immix_zeroing.cpp
+        ../gc_lxr/lxr_reference_counting.cpp)
+    list(APPEND GC_HEADERS_WKS ../gc_lxr/lxr_reference_counting.h)
+endif()
+
+if(CLR_CMAKE_ENABLE_LXR_BORROW_TEST)
+    list(APPEND GC_SOURCES_WKS ../gc_lxr/tests/lxrborrowtest.cpp)
+endif()
+
 if(CLR_CMAKE_ENABLE_LXR_RC_VERTICAL)
     add_compile_definitions(FEATURE_LXR_RC_VERTICAL)
-    list(APPEND GC_SOURCES_WKS
-        ../gc_lxr/lxr_reference_counting.cpp ../gc_lxr/tests/lxrrcverticaltest.cpp)
-    list(APPEND GC_HEADERS_WKS
-        ../gc_lxr/lxr_reference_counting.h ../gc_lxr/tests/lxrrcverticaltest.h)
+    list(APPEND GC_SOURCES_WKS ../gc_lxr/tests/lxrrcverticaltest.cpp)
+    list(APPEND GC_HEADERS_WKS ../gc_lxr/tests/lxrrcverticaltest.h)
 endif()
 
 if(FEATURE_EVENT_TRACE)

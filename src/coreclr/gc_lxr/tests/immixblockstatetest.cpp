@@ -4,6 +4,8 @@
 #include "common.h"
 #include "gcenv.h"
 #include "immix_block.h"
+#include "lxr_collection_policy.h"
+#include "lxr_heap_sizing.h"
 
 #ifndef DLLEXPORT
 #ifdef _MSC_VER
@@ -27,10 +29,88 @@ namespace
     {
         return (result == SideMetadataResult::Success) && (status == expectedStatus);
     }
+
+    int32_t CheckPauseBorrowing()
+    {
+        LxrCollectionPolicy policy;
+        for (LxrPauseKind kind : {LxrPauseKind::RefCount, LxrPauseKind::InitialMark,
+                LxrPauseKind::FinalMark, LxrPauseKind::Full})
+        {
+            for (bool young : {false, true})
+            {
+                for (bool mature : {false, true})
+                {
+                    size_t expected = (young ? 16 : 0) +
+                        (mature && kind != LxrPauseKind::RefCount ? 2 : 0);
+                    if (policy.PauseReservedPages(kind, young, mature, 32768, 4097, 4096) != expected ||
+                        policy.PauseReservedPages(kind, young, mature, 0, 4097, 4096) !=
+                            (mature && kind != LxrPauseKind::RefCount ? 2 : 0))
+                    {
+                        return 101;
+                    }
+                }
+            }
+        }
+        if (policy.PauseReservedPages(LxrPauseKind::Full, true, true, SIZE_MAX, SIZE_MAX, 1) != SIZE_MAX)
+        {
+            return 102;
+        }
+
+        constexpr size_t MiB = size_t{1} << 20;
+        struct CeilingCase
+        {
+            size_t reservation;
+            size_t policy;
+            size_t floor;
+            size_t inUse;
+            size_t reserve;
+            size_t expected;
+        };
+        const CeilingCase cases[] = {
+            {1024 * MiB, 192 * MiB, 64 * MiB, 64 * MiB, 16 * MiB, 192 * MiB},
+            {1024 * MiB, 192 * MiB, 192 * MiB, 192 * MiB, 16 * MiB, 208 * MiB},
+            {1024 * MiB, 192 * MiB, 256 * MiB, 256 * MiB, 16 * MiB, 272 * MiB},
+            {1024 * MiB, 192 * MiB, 144 * MiB, 192 * MiB, 16 * MiB, 208 * MiB},
+            {1024 * MiB, 192 * MiB, 144 * MiB, 256 * MiB, 16 * MiB, 272 * MiB},
+            {1024 * MiB, 192 * MiB, 144 * MiB, 128 * MiB, 16 * MiB, 192 * MiB},
+            {1024 * MiB, 128 * MiB, 128 * MiB, 128 * MiB, 16 * MiB, 144 * MiB},
+            {512 * MiB, 192 * MiB, 500 * MiB, 500 * MiB, 32 * MiB, 512 * MiB},
+            {512 * MiB, 512 * MiB, 256 * MiB, 256 * MiB, 16 * MiB, 512 * MiB},
+            {SIZE_MAX, 128 * MiB, SIZE_MAX - 7, 0, 16, SIZE_MAX},
+            {SIZE_MAX, 128 * MiB, 0, SIZE_MAX - 7, 16, SIZE_MAX},
+            {512 * MiB, SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX, 512 * MiB},
+        };
+        for (const CeilingCase& entry : cases)
+        {
+            if (LxrHeapSizer::BorrowCeilingBytes(
+                    entry.reservation, entry.policy, entry.floor, entry.inUse, entry.reserve) != entry.expected)
+            {
+                return 103;
+            }
+        }
+
+        LxrHeapSizingConfiguration configuration;
+        configuration.nurseryCapBytes = 16 * MiB;
+        LxrHeapSizer sizer;
+        sizer.Configure(configuration, 16 * MiB);
+        size_t reserve = LxrHeapSizer::PolicyReserveBytes(1024 * MiB, 96 * MiB);
+        if (reserve != 192 * MiB ||
+            sizer.TargetCapacity(64 * MiB, 96 * MiB, reserve) != 112 * MiB ||
+            sizer.TargetCapacity(256 * MiB, 96 * MiB, reserve) != 256 * MiB)
+        {
+            return 104;
+        }
+        return 0;
+    }
 }
 
 extern "C" DLLEXPORT int32_t GC_ImmixBlockStateTest_Run()
 {
+    int32_t borrowing = CheckPauseBorrowing();
+    if (borrowing != 0)
+    {
+        return borrowing;
+    }
 #ifndef HOST_64BIT
     LxrSideMetadataLayout unsupportedLayout;
     return LxrSideMetadataLayout::Create(1, &unsupportedLayout) ==
