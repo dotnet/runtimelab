@@ -175,6 +175,10 @@ if(CLR_CMAKE_ENABLE_LXR_LAZY_COMPLETION_COUNTER_TEST)
   list(APPEND GC_SOURCES ../gc_lxr/tests/lxrcompletioncountertest.cpp)
 endif()
 
+if(CLR_CMAKE_ENABLE_LXR_COLLECTION_POLICY_TEST)
+  list(APPEND GC_SOURCES ../gc_lxr/tests/lxrcollectionpolicytest.cpp)
+endif()
+
 if(CLR_CMAKE_ENABLE_LXR_WORK_PACKET_SCHEDULER_TEST)
   list(APPEND GC_SOURCES ../gc_lxr/tests/lxrworkpacketschedulertest.cpp)
 endif()

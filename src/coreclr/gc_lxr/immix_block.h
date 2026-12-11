@@ -141,6 +141,21 @@ public:
     {
         return m_reusable_free_lines.load(std::memory_order_acquire);
     }
+    // Free lines of the Reusable blocks that a trace may evacuate (blocks that are not pinned), as counted when each
+    // block was last made Reusable.
+    size_t GetEvacuableFreeLines() const
+    {
+        return m_evacuable_free_lines.load(std::memory_order_acquire);
+    }
+    // The owner's byte per block (indexed from arenaStart) whose PinnedBlockFlag marks a pinned block. The flag
+    // changes only when an allocator takes a block, and only after the block left the Reusable state (or when it
+    // stays pinned), so it is stable while a block is Reusable.
+    void SetPinnedBlockFlags(uintptr_t arenaStart, const std::atomic<uint8_t>* flags, uint8_t pinnedFlag)
+    {
+        m_pinned_arena_start = arenaStart;
+        m_pinned_flag = pinnedFlag;
+        m_pinned_flags = flags;
+    }
     SideMetadataResult StartGcPause(ImmixBlockOperationStatus* status);
     SideMetadataResult ReleaseGcPause(ImmixBlockOperationStatus* status);
 
@@ -377,7 +392,8 @@ private:
         uint8_t desiredUnavailableLines,
         ImmixBlockOperationStatus* status);
     // Keeps the block counters in step with a change of the raw state byte of one block.
-    void NoteRawStateChange(uint8_t oldRaw, uint8_t newRaw);
+    void NoteRawStateChange(uintptr_t block, uint8_t oldRaw, uint8_t newRaw);
+    size_t EvacuableFreeLines(uintptr_t block, ImmixBlockState state, uint8_t unavailable) const;
     size_t BeginBlockOperation() const;
     void EndBlockOperation(size_t stripe) const;
     bool HasActiveOperations() const;
@@ -405,6 +421,10 @@ private:
     // Block counters. They change at block state transitions only (about once per block and epoch).
     alignas(64) std::atomic<size_t> m_non_free_blocks{0};
     std::atomic<size_t> m_reusable_free_lines{0};
+    std::atomic<size_t> m_evacuable_free_lines{0};
+    const std::atomic<uint8_t>* m_pinned_flags = nullptr;
+    uintptr_t m_pinned_arena_start = 0;
+    uint8_t m_pinned_flag = 0;
     // Counts the blocks that were made Reusable. A failed search for a recycled block is valid until this changes.
     std::atomic<uint64_t> m_reusable_serial{0};
 #ifdef _DEBUG

@@ -613,6 +613,10 @@ SideMetadataResult ImmixAllocationManager::NotifyBlocksReleased(size_t count)
 void ImmixAllocationManager::SetAcquireNotes(const AcquireNotes& notes)
 {
     m_notes = notes;
+    if (m_blocks != nullptr)
+    {
+        m_blocks->SetPinnedBlockFlags(m_arena_start, notes.pinned_flags, PinnedBlockFlag);
+    }
     InitializeZeroStates(0, m_block_count);
 }
 

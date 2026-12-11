@@ -73,6 +73,8 @@ OPTION(CLR_CMAKE_ENABLE_LXR_DEFERRED_BUCKET_TEST
   "Enable the LXR deferred concurrent bucket validation export" OFF)
 OPTION(CLR_CMAKE_ENABLE_LXR_LAZY_COMPLETION_COUNTER_TEST
   "Enable the LXR lazy completion counter validation export" OFF)
+OPTION(CLR_CMAKE_ENABLE_LXR_COLLECTION_POLICY_TEST
+  "Enable the LXR collection policy validation export" OFF)
 OPTION(CLR_CMAKE_ENABLE_LXR_RC_VERTICAL
   "Enable the experimental integrated LXR reference-counting engine" OFF)
 OPTION(CLR_CMAKE_ENABLE_SATORI_GC

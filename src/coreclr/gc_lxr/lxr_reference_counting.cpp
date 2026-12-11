@@ -8523,6 +8523,15 @@ size_t LxrReferenceCounting::GetImmixOccupiedBytes() const
     return blockBytes > freeBytes ? blockBytes - freeBytes : 0;
 }
 
+size_t LxrReferenceCounting::GetEvacuableReusableFreeBytes() const
+{
+    if (!m_configuration.evacuateMature || m_configuration.defragHeadroomPercent == 0)
+    {
+        return 0;
+    }
+    return m_blocks.GetEvacuableFreeLines() * ImmixBlockGeometry::LineBytes;
+}
+
 size_t LxrReferenceCounting::GetCleanNurseryBlocks() const
 {
     return m_allocation.GetFreshBlocksAcquired() - m_epoch_fresh_blocks.load(std::memory_order_acquire);
@@ -8602,11 +8611,13 @@ bool LxrReferenceCounting::BlockCountersMatchWalk(size_t* walkedNonFree, size_t*
 {
     size_t nonFree = 0;
     size_t freeLines = 0;
+    size_t evacuableLines = 0;
     for (size_t offset = 0; offset < GetImmixCapacityBytes(); offset += ImmixBlockGeometry::BlockBytes)
     {
         ImmixBlockState state;
         uint8_t unavailable;
-        if (m_blocks.GetState(GetReservationStart() + offset, &state, &unavailable) != SideMetadataResult::Success)
+        uintptr_t block = GetReservationStart() + offset;
+        if (m_blocks.GetState(block, &state, &unavailable) != SideMetadataResult::Success)
         {
             return false;
         }
@@ -8616,7 +8627,12 @@ bool LxrReferenceCounting::BlockCountersMatchWalk(size_t* walkedNonFree, size_t*
         }
         if (state == ImmixBlockState::Reusable)
         {
-            freeLines += ImmixBlockGeometry::LinesPerBlock - unavailable;
+            size_t blockFreeLines = ImmixBlockGeometry::LinesPerBlock - unavailable;
+            freeLines += blockFreeLines;
+            if (!IsPinnedBlock(block))
+            {
+                evacuableLines += blockFreeLines;
+            }
         }
     }
     if (walkedNonFree != nullptr)
@@ -8627,7 +8643,8 @@ bool LxrReferenceCounting::BlockCountersMatchWalk(size_t* walkedNonFree, size_t*
     {
         *walkedFreeLines = freeLines;
     }
-    return nonFree == m_blocks.GetNonFreeBlocks() && freeLines == m_blocks.GetReusableFreeLines();
+    return nonFree == m_blocks.GetNonFreeBlocks() && freeLines == m_blocks.GetReusableFreeLines() &&
+        evacuableLines == m_blocks.GetEvacuableFreeLines();
 }
 
 LxrRcResult LxrReferenceCounting::GetGrowthResult() const
