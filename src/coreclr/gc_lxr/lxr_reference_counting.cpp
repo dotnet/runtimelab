@@ -8846,9 +8846,10 @@ LxrRcResult LxrReferenceCounting::BorrowSuspended()
     size_t borrowReserve = m_configuration.immixBytes;
     // GrowSuspended has already raised the permanent floor. Round the pause reserve to whole destination blocks,
     // otherwise the admission alignment could leave fewer free pages than the pause requested.
+    // Include clean nursery blocks, which are in use even while their block state is still Unallocated.
     size_t ceiling = LxrHeapSizer::BorrowCeilingBytes(
         borrowReserve, m_borrow_ceiling.load(std::memory_order_relaxed), m_immix_floor,
-        GetNonFreeBlocks() * block, reserveBytes);
+        m_allocation.GetBlocksInUse() * block, reserveBytes);
     if (ceiling < borrowReserve)
     {
         borrowReserve = ceiling;

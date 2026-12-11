@@ -69,7 +69,7 @@ See `LxrGcHeap::Initialize` in `lxr_gc.cpp` for the full list.
 
 With to-space overshoot enabled, reference-count pauses borrow only for clean nursery survivors. Trace pauses
 (`InitialMark`, `FinalMark`, and `Full`) also borrow mature evacuation headroom when mature evacuation is enabled.
-The temporary ceiling includes that pause's copy reserve above the permanent floor or non-free block bytes,
-whichever is larger, even when retained borrowed blocks exceed the normal sizing allowance. Borrowing does not
-raise the permanent sizing target; unused tail blocks are returned at the end of the pause. The reservation,
+The temporary ceiling includes that pause's copy reserve above the permanent floor or in-use block bytes,
+whichever is larger, including clean nursery blocks and retained borrowed blocks above the normal sizing allowance.
+Borrowing does not raise the permanent sizing target; unused tail blocks are returned at the end of the pause. The reservation,
 hard limit, and native metadata admission checks still apply.

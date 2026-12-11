@@ -77,6 +77,27 @@ namespace
         }
     };
 
+    bool FillBorrowBlocks(BorrowContext* test, LxrRcMutator* mutator, Object* prototype)
+    {
+        constexpr size_t Block = ImmixBlockGeometry::BlockBytes;
+        constexpr size_t ObjectBytes = 1024;
+        for (size_t index = 0; index < BorrowContext::Blocks * Block / ObjectBytes; index++)
+        {
+            Object* object = nullptr;
+            if (test->engine.Allocate(mutator, ObjectBytes, &object) != LxrRcResult::Success)
+            {
+                return false;
+            }
+            // Use a real pointer-free managed type rather than fabricating a MethodTable.
+            memcpy(object, prototype, ObjectBytes - sizeof(uintptr_t));
+            if (index % (Block / ObjectBytes) == 0)
+            {
+                test->roots[index / (Block / ObjectBytes)] = object;
+            }
+        }
+        return true;
+    }
+
     int32_t CheckTraceBorrowing(Object* prototype, bool evacuateNursery, bool grow, bool full)
     {
         constexpr size_t Block = ImmixBlockGeometry::BlockBytes;
@@ -112,19 +133,9 @@ namespace
         {
             return 3;
         }
-        for (size_t index = 0; index < configuration.immixBytes / ObjectBytes; index++)
+        if (!FillBorrowBlocks(&test, mutator, prototype))
         {
-            Object* object = nullptr;
-            if (test.engine.Allocate(mutator, ObjectBytes, &object) != LxrRcResult::Success)
-            {
-                return 4;
-            }
-            // Use a real pointer-free managed type rather than fabricating a MethodTable.
-            memcpy(object, prototype, ObjectBytes - sizeof(uintptr_t));
-            if (index % (Block / ObjectBytes) == 0)
-            {
-                test.roots[index / (Block / ObjectBytes)] = object;
-            }
+            return 4;
         }
         // Pin only during promotion so that each original block becomes a sparse mature block.
         if (test.engine.Collect(BorrowContext::Capture, &test, BorrowContext::Timeout) != LxrRcResult::Success ||
@@ -194,6 +205,73 @@ namespace
         }
         return 0;
     }
+
+    int32_t CheckNurseryBorrowing(Object* prototype)
+    {
+        constexpr size_t Block = ImmixBlockGeometry::BlockBytes;
+        BorrowContext test;
+        test.evacuateNursery = true;
+        test.pin = false;
+        LxrRcConfiguration configuration{
+            BorrowContext::Blocks * Block, Block, 1, BorrowContext::Blocks, 1, 8};
+        configuration.immixReservationBytes = 4 * configuration.immixBytes;
+        configuration.overshootToSpace = true;
+        configuration.evacuateNursery = true;
+        configuration.evacuateMature = true;
+        configuration.defragHeadroomPercent = 20;
+        configuration.lazyDecrements = false;
+        configuration.parallelPauseTrace = false;
+        LxrPauseRuntimeAdapter runtime{BorrowContext::Suspend, BorrowContext::Resume, &test, true};
+        LxrRcObjectModel model{};
+        model.context = &test;
+        model.finishRelocation = BorrowContext::Relocate;
+        if (test.engine.Initialize(configuration, runtime, &model) != LxrRcResult::Success)
+        {
+            return 1;
+        }
+        test.engine.SetBorrowCeiling(configuration.immixBytes);
+        LxrRcMutator* mutator = nullptr;
+        if (test.engine.AttachMutator(&test, &mutator) != LxrRcResult::Success)
+        {
+            return 2;
+        }
+        if (!FillBorrowBlocks(&test, mutator, prototype))
+        {
+            return 3;
+        }
+        // Keep copied survivors above the floor, then fill every nursery block below it again.
+        if (test.engine.Collect(BorrowContext::Capture, &test, BorrowContext::Timeout) != LxrRcResult::Success ||
+            test.engine.Drain(BorrowContext::Timeout) != LxrRcResult::Success)
+        {
+            return 4;
+        }
+        if (test.engine.GetBorrowedBytes() == 0 || test.engine.GetCleanNurseryBlocks() != 0 ||
+            test.engine.GetNonFreeBlocks() >= BorrowContext::Blocks)
+        {
+            return 5;
+        }
+        if (!FillBorrowBlocks(&test, mutator, prototype))
+        {
+            return 6;
+        }
+        if (test.engine.GetImmixFreePages() != 0 ||
+            test.engine.GetCleanNurseryBlocks() != BorrowContext::Blocks)
+        {
+            return 7;
+        }
+        if (test.engine.Collect(BorrowContext::Capture, &test, BorrowContext::Timeout) != LxrRcResult::Success ||
+            test.engine.Drain(BorrowContext::Timeout) != LxrRcResult::Success)
+        {
+            return 8;
+        }
+        if (test.requestedPages == 0 ||
+            test.engine.GetOvershootMetric(LxrReferenceCounting::BorrowBytesLast) !=
+                test.requestedPages * LxrLargeObjectSpace::PageBytes)
+        {
+            return 9;
+        }
+        return 0;
+    }
 }
 
 extern "C" DLLEXPORT int32_t GC_LxrBorrowTest_Run(OBJECTHANDLE prototype)
@@ -216,5 +294,6 @@ extern "C" DLLEXPORT int32_t GC_LxrBorrowTest_Run(OBJECTHANDLE prototype)
             }
         }
     }
-    return 0;
+    int32_t result = CheckNurseryBorrowing(*reinterpret_cast<Object**>(prototype));
+    return result == 0 ? 0 : 3000 + result;
 }

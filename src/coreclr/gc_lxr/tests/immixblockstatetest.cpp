@@ -62,7 +62,7 @@ namespace
             size_t reservation;
             size_t policy;
             size_t floor;
-            size_t nonFree;
+            size_t inUse;
             size_t reserve;
             size_t expected;
         };
@@ -83,7 +83,7 @@ namespace
         for (const CeilingCase& entry : cases)
         {
             if (LxrHeapSizer::BorrowCeilingBytes(
-                    entry.reservation, entry.policy, entry.floor, entry.nonFree, entry.reserve) != entry.expected)
+                    entry.reservation, entry.policy, entry.floor, entry.inUse, entry.reserve) != entry.expected)
             {
                 return 103;
             }

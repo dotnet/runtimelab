@@ -68,13 +68,13 @@ public:
         return wanted < reservationBytes ? wanted : reservationBytes;
     }
 
-    // Non-free borrowed blocks can remain above the permanent floor. Make room for copies above those blocks too,
+    // In-use borrowed blocks can remain above the permanent floor. Make room for copies above those blocks too,
     // without counting empty borrowed tail blocks or raising the ceiling used by TargetCapacity.
     static size_t BorrowCeilingBytes(
         size_t reservationBytes, size_t policyReserveBytes, size_t floorBytes,
-        size_t nonFreeBlockBytes, size_t pauseReserveBytes)
+        size_t inUseBlockBytes, size_t pauseReserveBytes)
     {
-        size_t base = floorBytes > nonFreeBlockBytes ? floorBytes : nonFreeBlockBytes;
+        size_t base = floorBytes > inUseBlockBytes ? floorBytes : inUseBlockBytes;
         base = base < reservationBytes ? base : reservationBytes;
         size_t room = reservationBytes - base;
         size_t wanted = base + (pauseReserveBytes < room ? pauseReserveBytes : room);
