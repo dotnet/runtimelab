@@ -40,6 +40,17 @@ class SatoriPage;
 class SatoriRegion;
 class SatoriObject;
 
+struct SatoriOutOfMemoryInfo
+{
+    uint32_t sequence;
+    uint32_t reason;
+    uint32_t flags;
+    uint32_t detailCount;
+    size_t requestedSize;
+    size_t gcCount;
+    size_t details[1];
+};
+
 class SatoriHeap
 {
 public:
@@ -143,6 +154,8 @@ public:
         return m_committedBytes;
     }
 
+    void RecordOutOfMemory(size_t requestedSize, uint32_t flags, unsigned gcCount);
+
 private:
     // We need to cover the whole addressable space, but no need to handle inaccessible VA.
     // Accessing that should not happen for any valid reason, and will fail anyway.
@@ -169,6 +182,9 @@ private:
     DECLSPEC_ALIGN(64)
     SatoriFinalizationQueue m_finalizationQueue;
 
+    uint32_t m_outOfMemoryLock;
+    SatoriOutOfMemoryInfo m_outOfMemoryInfo;
+
     DECLSPEC_ALIGN(64)
     int8_t m_pageByteMap[1 << pageCountBits]{};
     static int8_t* s_pageByteMap;
@@ -179,6 +195,8 @@ private:
 #endif
 
     SatoriPage* m_pageMap[1];
+
+    friend struct ::cdac_data<SatoriHeap>;
 
     bool CommitMoreMap(size_t currentlyCommitted);
 

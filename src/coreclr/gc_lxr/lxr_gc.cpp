@@ -777,7 +777,7 @@ Object* LxrGcHeap::Alloc(gc_alloc_context* context, size_t size, uint32_t flags)
     {
         if (!m_shutdown.load())
         {
-            ReportOutOfMemory(size, LxrRcResult::CapacityExceeded);
+            ReportOutOfMemory(size, LxrRcResult::CapacityExceeded, flags);
         }
         return nullptr;
     }
@@ -847,7 +847,7 @@ Object* LxrGcHeap::Alloc(gc_alloc_context* context, size_t size, uint32_t flags)
     {
         if (!m_shutdown.load())
         {
-            ReportOutOfMemory(size, growth);
+            ReportOutOfMemory(size, growth, flags);
         }
         return nullptr;
     }
@@ -906,7 +906,6 @@ bool LxrGcHeap::CanAdmitRange(size_t, size_t slotCount, size_t nativeBytes, void
     LxrGcHeap* heap = static_cast<LxrGcHeap*>(context);
     if (nativeBytes > heap->m_native_plane_limit)
     {
-        heap->m_native_refused_bytes.store(nativeBytes, std::memory_order_relaxed);
         return false;
     }
 #ifdef TARGET_WINDOWS
@@ -927,7 +926,6 @@ bool LxrGcHeap::CanAdmitRange(size_t, size_t slotCount, size_t nativeBytes, void
                 !LxrDefaultLimits::FitsCommitLimit(heap->m_process_commit_limit, heap->m_process_commit_headroom,
                     counters.PrivateUsage, added))
             {
-                heap->RecordCommitRefusal(added, counters.PrivateUsage, false);
                 return false;
             }
         }
@@ -935,7 +933,6 @@ bool LxrGcHeap::CanAdmitRange(size_t, size_t slotCount, size_t nativeBytes, void
         if (heap->m_job_commit_limit != 0 && GetJobCommittedBytes(&jobCommitted) &&
             !LxrDefaultLimits::FitsCommitLimit(heap->m_job_commit_limit, heap->m_job_commit_headroom, jobCommitted, added))
         {
-            heap->RecordCommitRefusal(added, jobCommitted, true);
             return false;
         }
     }
@@ -966,12 +963,6 @@ bool LxrGcHeap::GetJobCommittedBytes(uint64_t* committed)
     return false;
 }
 
-void LxrGcHeap::RecordCommitRefusal(uint64_t addedBytes, uint64_t committedBytes, bool jobLimit)
-{
-    m_commit_refused_job.store(jobLimit, std::memory_order_relaxed);
-    m_commit_refused_committed.store(static_cast<size_t>(committedBytes), std::memory_order_relaxed);
-    m_commit_refused_bytes.store(static_cast<size_t>(addedBytes), std::memory_order_relaxed);
-}
 #endif // TARGET_WINDOWS
 
 // Prints one line to stderr that names the limit that stopped an allocation. It runs when Alloc returns null, which the
@@ -979,12 +970,8 @@ void LxrGcHeap::RecordCommitRefusal(uint64_t addedBytes, uint64_t committedBytes
 // time, and a program can catch the exception and allocate again. The text is built in a buffer on the stack and
 // written with one system call, so the method allocates no memory (managed or native) and cannot fail in the same
 // state that it reports. The values are read without a lock, so they can be a little old.
-void LxrGcHeap::ReportOutOfMemory(size_t size, LxrRcResult growth)
+void LxrGcHeap::ReportOutOfMemory(size_t size, LxrRcResult growth, uint32_t flags)
 {
-    if (m_out_of_memory_reported.exchange(true, std::memory_order_acq_rel))
-    {
-        return;
-    }
     constexpr size_t MB = size_t{1} << 20;
     size_t reservation = m_engine.GetReservationBytes();
     size_t immixReserve = m_heap_configuration.immixReservationBytes;
@@ -994,6 +981,79 @@ void LxrGcHeap::ReportOutOfMemory(size_t size, LxrRcResult growth)
     size_t large = admitted > immix ? admitted - immix : 0;
     bool largeRequest = size >= LxrLargeObjectSpace::MinimumObjectBytes;
     size_t block = ImmixBlockGeometry::BlockBytes;
+
+    LxrOutOfMemoryReason reason;
+    uint64_t details[8] = {};
+    uint32_t detailCount = 0;
+    if (growth == LxrRcResult::CapacityExceeded)
+    {
+        reason = LxrOutOfMemoryReason::MutatorLimit;
+        details[detailCount++] = MaximumMutators;
+    }
+    else if (growth == LxrRcResult::OutOfMemory)
+    {
+        // Growth uses the same result for admission refusal and failure to commit storage.
+        reason = LxrOutOfMemoryReason::GrowthFailure;
+        details[detailCount++] = immix;
+        details[detailCount++] = immixReserve;
+        details[detailCount++] = large;
+        details[detailCount++] = largeReserve;
+    }
+    else if (m_hard_limit < reservation && m_hard_limit - (m_hard_limit < admitted ? m_hard_limit : admitted) <
+        (largeRequest ? size : block))
+    {
+        reason = LxrOutOfMemoryReason::ManagedHeapHardLimit;
+        details[detailCount++] = m_hard_limit;
+        details[detailCount++] = admitted;
+    }
+    else if (largeRequest && largeReserve - (large < largeReserve ? large : largeReserve) < size)
+    {
+        reason = LxrOutOfMemoryReason::LargeObjectSpaceLimit;
+        details[detailCount++] = large;
+        details[detailCount++] = largeReserve;
+        details[detailCount++] = size;
+    }
+    else if (!largeRequest && immixReserve - (immix < immixReserve ? immix : immixReserve) < block)
+    {
+        reason = LxrOutOfMemoryReason::ImmixSpaceLimit;
+        details[detailCount++] = immix;
+        details[detailCount++] = immixReserve;
+    }
+    else
+    {
+        reason = LxrOutOfMemoryReason::NoFreeSpace;
+        details[detailCount++] = size;
+        details[detailCount++] = immix;
+        details[detailCount++] = immixReserve;
+        details[detailCount++] = large;
+        details[detailCount++] = largeReserve;
+    }
+
+    while (m_oom_record_lock.exchange(1, std::memory_order_acquire) != 0)
+    {
+        YieldProcessor();
+    }
+
+    m_oom_info.sequence.fetch_add(1, std::memory_order_acq_rel);
+    m_oom_info.reason = static_cast<uint32_t>(reason);
+    m_oom_info.flags =
+        (largeRequest ? 1u : 0u) |
+        ((flags & GC_ALLOC_PINNED_OBJECT_HEAP) != 0 ? 2u : 0u);
+    m_oom_info.detailCount = detailCount;
+    m_oom_info.requestedSize = size;
+    m_oom_info.gcCount = m_collections.load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < detailCount; i++)
+    {
+        m_oom_info.details[i] = details[i];
+    }
+    m_oom_info.sequence.fetch_add(1, std::memory_order_release);
+    m_oom_record_lock.store(0, std::memory_order_release);
+
+    if (m_out_of_memory_reported.exchange(true, std::memory_order_acq_rel))
+    {
+        return;
+    }
+
     char text[640];
     int length;
     if (growth == LxrRcResult::CapacityExceeded)
@@ -1002,36 +1062,11 @@ void LxrGcHeap::ReportOutOfMemory(size_t size, LxrRcResult growth)
             "LXR: out of memory. More than %zu threads allocate at the same time. This limit is fixed.\n",
             MaximumMutators);
     }
-    else if (growth == LxrRcResult::OutOfMemory && m_commit_refused_bytes.load(std::memory_order_relaxed) != 0)
-    {
-        bool jobLimit = m_commit_refused_job.load(std::memory_order_relaxed);
-        length = snprintf(text, sizeof(text),
-            "LXR: out of memory. %s %zu MB committed, and the %s commit limit of the job object is %zu MB. "
-            "A heap growth would commit %zu KB more and leave less than %zu MB for the collector and the runtime "
-            "(Immix capacity %zu MB, LOS %zu MB, native planes %zu MB). Raise the memory limit of the job, or set "
-            "DOTNET_LXRCommitHeadroomMB (decimal MB; 0 switches the check off).\n",
-            jobLimit ? "All processes in the job have" : "The process has",
-            m_commit_refused_committed.load(std::memory_order_relaxed) / MB, jobLimit ? "job" : "per-process",
-            static_cast<size_t>((jobLimit ? m_job_commit_limit : m_process_commit_limit) / MB),
-            m_commit_refused_bytes.load(std::memory_order_relaxed) / 1024,
-            static_cast<size_t>((jobLimit ? m_job_commit_headroom : m_process_commit_headroom) / MB),
-            immix / MB, large / MB, m_engine.GetNativePlaneCommittedBytes() / MB);
-    }
-    else if (growth == LxrRcResult::OutOfMemory && m_native_refused_bytes.load(std::memory_order_relaxed) != 0)
-    {
-        length = snprintf(text, sizeof(text),
-            "LXR: out of memory. The side metadata (native planes) would use %zu MB, and LXRNativePlaneLimitMB is %zu MB%s "
-            "(%zu MB are committed now; Immix capacity %zu MB of %zu MB, LOS %zu MB of %zu MB). "
-            "Raise DOTNET_LXRNativePlaneLimitMB (decimal MB).\n",
-            m_native_refused_bytes.load(std::memory_order_relaxed) / MB, m_native_plane_limit / MB,
-            m_native_limit_defaulted ? " (default, derived from the reservation)" : "",
-            m_engine.GetNativePlaneCommittedBytes() / MB, immix / MB, immixReserve / MB, large / MB, largeReserve / MB);
-    }
     else if (growth == LxrRcResult::OutOfMemory)
     {
         length = snprintf(text, sizeof(text),
-            "LXR: out of memory. The operating system did not commit memory for the heap (Immix capacity %zu MB of %zu MB, "
-            "LOS %zu MB of %zu MB). Check the memory limit of the machine or the container.\n",
+            "LXR: out of memory. Heap growth was refused or could not commit storage (Immix capacity %zu MB of %zu MB, "
+            "LOS %zu MB of %zu MB).\n",
             immix / MB, immixReserve / MB, large / MB, largeReserve / MB);
     }
     else if (m_hard_limit < reservation && m_hard_limit - (m_hard_limit < admitted ? m_hard_limit : admitted) <

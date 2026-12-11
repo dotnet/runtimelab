@@ -45,6 +45,8 @@
 static uint64_t g_totalPhysicalMem;
 static bool g_isRestrictedPhysicalMem;
 
+uint32_t SatoriGC::s_handleTableSlotCount;
+
 bool SatoriGC::IsValidSegmentSize(size_t size)
 {
     // N/A
@@ -500,6 +502,9 @@ HRESULT SatoriGC::Initialize()
     SatoriUtil::Initialize();
     SatoriObject::Initialize();
     SatoriHandlePartitioner::Initialize();
+#if FEATURE_SATORI_EXTERNAL_OBJECTS
+    m_frozenSegmentsLock.Initialize();
+#endif
     m_heap = SatoriHeap::Create();
     if (m_heap == nullptr)
     {
@@ -516,6 +521,13 @@ HRESULT SatoriGC::Initialize()
     {
         return E_FAIL;
     }
+
+    // Matches the slot count of handle table buckets (see getNumberOfSlots in objecthandle.cpp).
+    s_handleTableSlotCount = IsServerHeap() ? GCToOSInterface::GetTotalProcessorCount() : 1;
+
+    // GC structures start as invalid (see GCScan::m_GcStructuresInvalidCnt). They are valid
+    // from now on, except while a blocking collection is in progress.
+    GCScan::GcRuntimeStructuresValid(TRUE);
 
     return S_OK;
 }
@@ -654,7 +666,13 @@ size_t SatoriGC::GetNow()
 
 Object* SatoriGC::Alloc(gc_alloc_context* acontext, size_t size, uint32_t flags)
 {
-    return m_heap->Allocator()->Alloc((SatoriAllocationContext*)acontext, size, flags);
+    Object* result = m_heap->Allocator()->Alloc((SatoriAllocationContext*)acontext, size, flags);
+    if (result == nullptr)
+    {
+        m_heap->RecordOutOfMemory(size, flags, GetGcCount());
+    }
+
+    return result;
 }
 
 void SatoriGC::PublishObject(uint8_t* obj)
@@ -879,23 +897,61 @@ bool SatoriGC::StressHeap(gc_alloc_context* acontext)
 
 segment_handle SatoriGC::RegisterFrozenSegment(segment_info* pseginfo)
 {
-    // N/A
-    // non-null means success;
 #if FEATURE_SATORI_EXTERNAL_OBJECTS
-    return (segment_handle)1;
-#else
-    return NULL;
-#endif
+    if (pseginfo == nullptr || pseginfo->ibFirstObject > pseginfo->ibAllocated ||
+        pseginfo->ibAllocated > pseginfo->ibCommit || pseginfo->ibCommit > pseginfo->ibReserved ||
+        pseginfo->ibReserved > UINTPTR_MAX - reinterpret_cast<uintptr_t>(pseginfo->pvMem))
+    {
+        return nullptr;
+    }
+
+    uintptr_t base = reinterpret_cast<uintptr_t>(pseginfo->pvMem);
+    FrozenSegment* segment = new (nothrow) FrozenSegment{
+        nullptr, base + pseginfo->ibFirstObject, base + pseginfo->ibAllocated,
+        base + pseginfo->ibCommit, base + pseginfo->ibReserved};
+    if (segment != nullptr)
+    {
+        SatoriLockHolder holder(&m_frozenSegmentsLock);
+        segment->next = m_frozenSegments;
+        VolatileStore(&m_frozenSegments, segment);
+    }
+    return reinterpret_cast<segment_handle>(segment);
+#else // FEATURE_SATORI_EXTERNAL_OBJECTS
+    return nullptr;
+#endif // FEATURE_SATORI_EXTERNAL_OBJECTS
 }
 
 void SatoriGC::UnregisterFrozenSegment(segment_handle seg)
 {
-    // N/A
+#if FEATURE_SATORI_EXTERNAL_OBJECTS
+    FrozenSegment* segment = reinterpret_cast<FrozenSegment*>(seg);
+    {
+        SatoriLockHolder holder(&m_frozenSegmentsLock);
+        FrozenSegment** link = &m_frozenSegments;
+        while (*link != nullptr && *link != segment)
+        {
+            link = &(*link)->next;
+        }
+        if (*link == nullptr)
+        {
+            return;
+        }
+        VolatileStore(link, segment->next);
+    }
+    delete segment;
+#endif // FEATURE_SATORI_EXTERNAL_OBJECTS
 }
 
 void SatoriGC::UpdateFrozenSegment(segment_handle seg, uint8_t* allocated, uint8_t* committed)
 {
-    // N/A
+#if FEATURE_SATORI_EXTERNAL_OBJECTS
+    FrozenSegment* segment = reinterpret_cast<FrozenSegment*>(seg);
+    uintptr_t allocatedEnd = reinterpret_cast<uintptr_t>(allocated);
+    uintptr_t committedEnd = reinterpret_cast<uintptr_t>(committed);
+    _ASSERTE(allocatedEnd >= segment->start && committedEnd >= allocatedEnd && segment->reserved >= committedEnd);
+    segment->committed = committedEnd;
+    VolatileStore(&segment->allocated, allocatedEnd);
+#endif // FEATURE_SATORI_EXTERNAL_OBJECTS
 }
 
 bool SatoriGC::IsInFrozenSegment(Object* object)

@@ -7,6 +7,13 @@ public static class Constants
 {
     public static class Globals
     {
+        public const string LxrGCInstance = nameof(LxrGCInstance);
+        public const string LxrBlockBytes = nameof(LxrBlockBytes);
+        public const string LxrLineBytes = nameof(LxrLineBytes);
+        public const string LxrObjectHeaderSize = nameof(LxrObjectHeaderSize);
+        public const string LxrMutatorPhase = nameof(LxrMutatorPhase);
+        public const string LxrActiveSpanState = nameof(LxrActiveSpanState);
+        public const string LxrObjectStartWalk = nameof(LxrObjectStartWalk);
         // See src/coreclr/debug/runtimeinfo/datadescriptor.inc
         public const string AppDomain = nameof(AppDomain);
         public const string SystemDomain = nameof(SystemDomain);
@@ -180,6 +187,25 @@ public static class Constants
         public const string GCHeapFreeableSohSegment = nameof(GCHeapFreeableSohSegment);
         public const string GCHeapFreeableUohSegment = nameof(GCHeapFreeableUohSegment);
         public const string GCHeapFreeRegions = nameof(GCHeapFreeRegions);
+
+        // Globals found on the Satori GC descriptor
+        // see src/coreclr/gc_satori/datadescriptor/datadescriptor.inc
+        public const string SatoriPageBits = nameof(SatoriPageBits);
+        public const string SatoriRegionBits = nameof(SatoriRegionBits);
+        public const string SatoriMinFreeSize = nameof(SatoriMinFreeSize);
+        public const string SatoriHeapPageMapOffset = nameof(SatoriHeapPageMapOffset);
+        public const string SatoriGCInstance = nameof(SatoriGCInstance);
+        public const string SatoriWorkChunkCapacity = nameof(SatoriWorkChunkCapacity);
+        public const string MethodTableHasCriticalFinalizerFlag = nameof(MethodTableHasCriticalFinalizerFlag);
+        public const string HandleTableSlotCount = nameof(HandleTableSlotCount);
+
+        // Globals found on the LXR GC descriptor
+        public const string LxrFinalizerCriticalBit = nameof(LxrFinalizerCriticalBit);
+        public const string LxrWordArraySize = nameof(LxrWordArraySize);
+        public const string LxrFinalizerChunkCapacity = nameof(LxrFinalizerChunkCapacity);
+        public const string LxrFrozenSegmentCount = nameof(LxrFrozenSegmentCount);
+        public const string LxrLargePageBytes = nameof(LxrLargePageBytes);
+
         public const string AuxiliarySymbols = nameof(AuxiliarySymbols);
         public const string AuxiliarySymbolCount = nameof(AuxiliarySymbolCount);
 

@@ -105,6 +105,8 @@ SatoriHeap* SatoriHeap::Create()
     heap->m_reservedMapSize = mapSize;
     heap->m_committedMapSize = commitSize - offsetof(SatoriHeap, m_pageMap);
     heap->m_committedBytes = commitSize;
+    heap->m_outOfMemoryLock = 0;
+    heap->m_outOfMemoryInfo = {};
     InitWriteBarrier(heap->m_pageMap, s_pageByteMap, heap->CommittedMapLength() * Satori::PAGE_SIZE_GRANULARITY - 1);
     heap->m_mapLock.Initialize();
 
@@ -132,6 +134,27 @@ SatoriHeap* SatoriHeap::Create()
         return nullptr;
     }
     return heap;
+}
+
+void SatoriHeap::RecordOutOfMemory(size_t requestedSize, uint32_t flags, unsigned gcCount)
+{
+    while (Interlocked::CompareExchange(&m_outOfMemoryLock, uint32_t{ 1 }, uint32_t{ 0 }) != 0)
+    {
+        YieldProcessor();
+    }
+
+    Interlocked::Increment(&m_outOfMemoryInfo.sequence);
+    m_outOfMemoryInfo.reason = 1; // Allocation failed.
+    m_outOfMemoryInfo.flags =
+        ((flags & GC_ALLOC_LARGE_OBJECT_HEAP) != 0 || requestedSize >= Satori::LARGE_OBJECT_THRESHOLD ? 1u : 0u) |
+        ((flags & GC_ALLOC_PINNED_OBJECT_HEAP) != 0 ? 2u : 0u);
+    m_outOfMemoryInfo.detailCount = 1;
+    m_outOfMemoryInfo.requestedSize = requestedSize;
+    m_outOfMemoryInfo.gcCount = gcCount;
+    m_outOfMemoryInfo.details[0] = GetBytesCommitted();
+    Interlocked::Increment(&m_outOfMemoryInfo.sequence);
+
+    VolatileStore(&m_outOfMemoryLock, uint32_t{ 0 });
 }
 
 bool SatoriHeap::CommitMoreMap(size_t currentCommittedMapSize)

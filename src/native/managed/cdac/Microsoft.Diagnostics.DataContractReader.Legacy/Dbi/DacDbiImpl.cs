@@ -4953,7 +4953,8 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
             hr = ex.HResult;
         }
 #if DEBUG
-        if (_legacy is not null)
+        // The legacy DAC does not support GCs that describe their heap with ranges.
+        if (_legacy is not null && !IsRangesHeapModel())
         {
             nuint legacyHandle = 0;
             int hrLocal = _legacy.CreateHeapWalk(&legacyHandle);
@@ -5110,35 +5111,43 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
             bool regions = gcIdentifiers.Contains(GCIdentifiers.Regions);
             bool isWorkstation = gcIdentifiers.Contains(GCIdentifiers.Workstation);
 
-            uint heapIndex = 0;
-            foreach (GCHeapData heapData in EnumerateHeaps(gc, isWorkstation))
+            if (gc.GetHeapModel() == GCHeapModel.Ranges)
             {
-                TargetPointer gen0AllocStart = heapData.GenerationTable[0].AllocationStart;
-                TargetPointer gen1AllocStart = heapData.GenerationTable[1].AllocationStart;
-
-                // In segments mode, Gen0 lives outside the segment list - synthesize it as a
-                // heap-level entry bracketed by [gen0.AllocationStart, alloc_allocated).
-                if (!regions)
-                    segments.Add((gen0AllocStart.Value, heapData.AllocAllocated.Value, (int)CorDebugGenerationTypes.CorDebug_Gen0, heapIndex));
-
-                foreach (GCHeapSegmentInfo raw in gc.EnumerateHeapSegments(heapData))
+                foreach (GCHeapRange range in gc.EnumerateHeapRanges())
+                    segments.Add((range.Start.Value, range.End.Value, (int)ToCorDebugGenerationType(range), 0));
+            }
+            else
+            {
+                uint heapIndex = 0;
+                foreach (GCHeapData heapData in EnumerateHeaps(gc, isWorkstation))
                 {
-                    if (raw.Generation != GCSegmentClassification.Ephemeral)
-                    {
-                        segments.Add((raw.Start.Value, raw.End.Value, (int)ToCorDebugGenerationType(raw.Generation), heapIndex));
-                    }
-                    else
-                    {
-                        // Segments mode only: split the ephemeral marker into the Gen1 piece
-                        // ([gen1.AllocationStart, gen0.AllocationStart)) plus an optional Gen2
-                        // prefix ([raw.Start, gen1.AllocationStart)).
-                        segments.Add((gen1AllocStart.Value, gen0AllocStart.Value, (int)CorDebugGenerationTypes.CorDebug_Gen1, heapIndex));
-                        if (raw.Start != gen1AllocStart)
-                            segments.Add((raw.Start.Value, gen1AllocStart.Value, (int)CorDebugGenerationTypes.CorDebug_Gen2, heapIndex));
-                    }
-                }
+                    TargetPointer gen0AllocStart = heapData.GenerationTable[0].AllocationStart;
+                    TargetPointer gen1AllocStart = heapData.GenerationTable[1].AllocationStart;
 
-                heapIndex++;
+                    // In segments mode, Gen0 lives outside the segment list - synthesize it as a
+                    // heap-level entry bracketed by [gen0.AllocationStart, alloc_allocated).
+                    if (!regions)
+                        segments.Add((gen0AllocStart.Value, heapData.AllocAllocated.Value, (int)CorDebugGenerationTypes.CorDebug_Gen0, heapIndex));
+
+                    foreach (GCHeapSegmentInfo raw in gc.EnumerateHeapSegments(heapData))
+                    {
+                        if (raw.Generation != GCSegmentClassification.Ephemeral)
+                        {
+                            segments.Add((raw.Start.Value, raw.End.Value, (int)ToCorDebugGenerationType(raw.Generation), heapIndex));
+                        }
+                        else
+                        {
+                            // Segments mode only: split the ephemeral marker into the Gen1 piece
+                            // ([gen1.AllocationStart, gen0.AllocationStart)) plus an optional Gen2
+                            // prefix ([raw.Start, gen1.AllocationStart)).
+                            segments.Add((gen1AllocStart.Value, gen0AllocStart.Value, (int)CorDebugGenerationTypes.CorDebug_Gen1, heapIndex));
+                            if (raw.Start != gen1AllocStart)
+                                segments.Add((raw.Start.Value, gen1AllocStart.Value, (int)CorDebugGenerationTypes.CorDebug_Gen2, heapIndex));
+                        }
+                    }
+
+                    heapIndex++;
+                }
             }
 
             foreach ((ulong start, ulong end, int generation, uint heap) in segments)
@@ -5150,7 +5159,7 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
         }
 
 #if DEBUG
-        if (_legacy is not null)
+        if (_legacy is not null && !IsRangesHeapModel())
         {
             DebugEnumerateHeapSegments.Clear();
             delegate* unmanaged<ulong, ulong, int, uint, nint, void> debugCallbackPtr = &EnumerateHeapSegmentsDebugCallback;
@@ -5204,6 +5213,32 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
         // emitted output.
         _ => throw new ArgumentOutOfRangeException(nameof(generation), generation, null),
     };
+
+    private static CorDebugGenerationTypes ToCorDebugGenerationType(GCHeapRange range) => range.Kind switch
+    {
+        GCHeapRangeKind.Large => CorDebugGenerationTypes.CorDebug_LOH,
+        GCHeapRangeKind.Pinned => CorDebugGenerationTypes.CorDebug_POH,
+        GCHeapRangeKind.NonGC => CorDebugGenerationTypes.CorDebug_NonGC,
+        _ => range.Generation switch
+        {
+            0 => CorDebugGenerationTypes.CorDebug_Gen0,
+            1 => CorDebugGenerationTypes.CorDebug_Gen1,
+            // Ranges with objects of several generations are reported as the oldest generation.
+            _ => CorDebugGenerationTypes.CorDebug_Gen2,
+        },
+    };
+
+    private bool IsRangesHeapModel()
+    {
+        try
+        {
+            return _target.Contracts.GC.GetHeapModel() == GCHeapModel.Ranges;
+        }
+        catch (System.Exception)
+        {
+            return false;
+        }
+    }
 
     public int IsValidObject(ulong obj, Interop.BOOL* pResult)
     {
@@ -5775,7 +5810,7 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
         }
 
 #if DEBUG
-        if (_legacy is not null)
+        if (_legacy is not null && !IsRangesHeapModel())
         {
             COR_HEAPINFO resultLocal;
             int hrLocal = _legacy.GetGCHeapInformation(&resultLocal);

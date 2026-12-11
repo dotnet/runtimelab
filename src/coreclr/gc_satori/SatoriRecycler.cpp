@@ -1595,6 +1595,9 @@ void SatoriRecycler::BlockingCollectImpl()
 
     m_gcState = GC_STATE_BLOCKED;
 
+    // Diagnostic readers (the cDAC) must not trust the heap layout while objects may move.
+    GCScan::GcRuntimeStructuresValid(FALSE);
+
     // assume that we will relocate. we will rethink later.
     m_isRelocating = m_condemnedGeneration == 2 ? SatoriUtil::IsRelocatingInGen2() : SatoriUtil::IsRelocatingInGen1();
 
@@ -1695,6 +1698,8 @@ void SatoriRecycler::BlockingCollectImpl()
 
     // The reported pause ends here, before telling EE and firing GCEnd/GCHeapStats - same as in the stock GC.
     m_blockingWorkEndTicks = minipal_hires_ticks();
+
+    GCScan::GcRuntimeStructuresValid(TRUE);
 
     // we may still have some deferred sweeping to do, but
     // that is unobservable to EE, so tell EE that we are done

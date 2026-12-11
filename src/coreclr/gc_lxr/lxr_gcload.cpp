@@ -16,6 +16,8 @@ namespace
     LxrGcHeap* Heap = nullptr;
 }
 
+extern "C" uint8_t GCContractDescriptorLxr[];
+
 LXR_EXPORT void LOCALGC_CALLCONV GC_VersionInfo(VersionInfo* info)
 {
     g_runtimeSupportedVersion = *info;
@@ -64,6 +66,7 @@ LXR_EXPORT HRESULT LOCALGC_CALLCONV GC_Initialize(
     *handles = manager;
     // Stock WKS/SVR DAC layouts are not LXR layouts. Version zero fails closed in DAC.
     *dac = {};
+    dac->gc_descriptor = GCContractDescriptorLxr;
     return S_OK;
 }
 

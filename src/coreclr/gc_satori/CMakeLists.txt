@@ -161,10 +161,7 @@ if(FEATURE_STANDALONE_GC)
   add_library_clr(satorigc SHARED ${GC_SOURCES} $<TARGET_OBJECTS:satori_writebarrier>)
   add_dependencies(satorigc eventing_headers)
   target_link_libraries(satorigc PRIVATE ${GC_LINK_LIBRARIES})
-  # target_link_libraries(satorigc PRIVATE gc_dll_wks_descriptor)
-  # if(FEATURE_SVR_GC)
-  #   target_link_libraries(satorigc PRIVATE gc_dll_svr_descriptor)
-  # endif()
+  target_link_libraries(satorigc PRIVATE satori_dll_descriptor)
   install_clr(TARGETS satorigc DESTINATIONS . COMPONENT runtime)
 
   add_definitions(-DBUILD_AS_STANDALONE)
@@ -181,8 +178,8 @@ if(FEATURE_STANDALONE_GC)
 
   include_directories(../gc/env)
 
-  # add_definitions(-DGC_DESCRIPTOR)
-  # add_subdirectory(datadescriptor)
+  add_definitions(-DGC_DESCRIPTOR)
+  add_subdirectory(datadescriptor)
 
   install_clr(TARGETS satorigc DESTINATIONS . sharedFramework COMPONENT runtime)
 endif(FEATURE_STANDALONE_GC)

@@ -375,6 +375,7 @@ private:
 
 class ImmixBumpAllocator final
 {
+    friend struct ::cdac_data<ImmixBumpAllocator>;
 public:
     ImmixBumpAllocator();
     ImmixBumpAllocator(const ImmixBumpAllocator&) = delete;

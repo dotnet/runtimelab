@@ -130,6 +130,9 @@ internal class GcScanContext
 
     private TargetPointer GetInteriorPointer(TargetPointer obj)
     {
+        if (_gc.GetHeapModel() == GCHeapModel.Ranges)
+            return _gc.TryFindContainingObject(obj, out GCHeapObject containingObject) ? containingObject.Address : TargetPointer.Null;
+
         TargetPointer outerObj = TargetPointer.Null;
         foreach ((GCHeapSegmentInfo seg, GCHeapData _) in _gc.EnumerateAllSegments())
         {

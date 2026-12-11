@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
@@ -531,7 +532,16 @@ public class TestPlaceholderTarget : Target
     }
     #endregion subclass reader helpers
 
-    public override TargetPointer ReadPointerFromSpan(ReadOnlySpan<byte> bytes) => throw new NotImplementedException();
+    public override TargetPointer ReadPointerFromSpan(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length < PointerSize)
+            throw new ArgumentException("Span is too small to contain a pointer", nameof(bytes));
+
+        ulong value = PointerSize == sizeof(ulong)
+            ? (IsLittleEndian ? BinaryPrimitives.ReadUInt64LittleEndian(bytes) : BinaryPrimitives.ReadUInt64BigEndian(bytes))
+            : (IsLittleEndian ? BinaryPrimitives.ReadUInt32LittleEndian(bytes) : BinaryPrimitives.ReadUInt32BigEndian(bytes));
+        return new TargetPointer(value);
+    }
 
     public override Target.TypeInfo GetTypeInfo(string typeName)
     {

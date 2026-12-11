@@ -736,3 +736,108 @@ interface ISOSDacInterface18 : IUnknown
         [out, size_is(count), length_is(*pNeeded)] SOSGCSlotLifetime* lifetimes,
         [out] ULONG* pNeeded);
 }
+
+cpp_quote("#ifndef _SOS_GCHeapWalkData")
+cpp_quote("#define _SOS_GCHeapWalkData")
+
+typedef struct _SOSGCHeapInfo
+{
+    // 0 = the CoreCLR GC (use the ISOSDacInterface GC APIs), 1 = heap described only by ranges
+    unsigned int HeapModel;
+    unsigned int MaxGeneration;
+    unsigned int HeapCount;
+    BOOL StructuresValid;
+} SOSGCHeapInfo;
+
+typedef struct _SOSGCHeapRange
+{
+    CLRDATA_ADDRESS Start;
+    CLRDATA_ADDRESS End;
+    // 0 = normal, 1 = large objects, 2 = pinned objects, 3 = non-GC (frozen) objects
+    unsigned int Kind;
+    // The generation of the objects in the range, or -1 when it is not the same for all objects
+    int Generation;
+    // 1 = some objects of the range may not be enumerable
+    unsigned int Flags;
+    unsigned int Reserved;
+} SOSGCHeapRange;
+
+typedef struct _SOSGCHeapObject
+{
+    CLRDATA_ADDRESS Address;
+    // 0 when the heap could not be parsed at Address
+    CLRDATA_ADDRESS MethodTable;
+    UINT64 Size;
+} SOSGCHeapObject;
+
+typedef struct _SOSGCFinalizableObject
+{
+    CLRDATA_ADDRESS Address;
+    // Null for registered objects; otherwise the slot that roots a ready object.
+    CLRDATA_ADDRESS RootAddress;
+    int Generation;
+    // 0 = registered, 1 = ready
+    unsigned int State;
+    // 1 = critical finalizer, 2 = partial snapshot
+    unsigned int Flags;
+} SOSGCFinalizableObject;
+
+typedef struct _SOSGCOutOfMemoryInfo
+{
+    WCHAR Reason[128];
+    UINT64 RequestedSize;
+    UINT64 GCIndex;
+    unsigned int Flags;
+    unsigned int DetailCount;
+    WCHAR DetailNames[8][64];
+    UINT64 DetailValues[8];
+} SOSGCOutOfMemoryInfo;
+
+cpp_quote("#endif //_SOS_GCHeapWalkData")
+
+// Collector-neutral access to the GC heap, for GCs that do not have the data structures of the
+// CoreCLR GC (generation tables, segments, ...). Only available when the heap is described by ranges.
+[
+    object,
+    local,
+    uuid(e4e74ee4-41b0-432a-b4ab-a0cc8bbe913c)
+]
+interface ISOSGCHeapWalk : IUnknown
+{
+    HRESULT GetGCName(
+        [in] unsigned int count,
+        [out, size_is(count)] WCHAR *name,
+        [out] unsigned int *pNeeded);
+
+    HRESULT GetHeapInfo([out] SOSGCHeapInfo *info);
+
+    HRESULT GetHeapRanges(
+        [in] unsigned int count,
+        [out, size_is(count), length_is(*pNeeded)] SOSGCHeapRange *ranges,
+        [out] unsigned int *pNeeded);
+
+    // Returns S_FALSE when the end of the range has been reached.
+    HRESULT GetHeapRangeObjects(
+        [in] CLRDATA_ADDRESS rangeStart,
+        [in] CLRDATA_ADDRESS startAt,
+        [in] unsigned int count,
+        [out, size_is(count), length_is(*pFetched)] SOSGCHeapObject *objects,
+        [out] unsigned int *pFetched);
+
+    // Returns S_FALSE if the address is not in the heap.
+    HRESULT GetHeapRange([in] CLRDATA_ADDRESS address, [out] SOSGCHeapRange *range);
+
+    // Returns S_FALSE if no object contains the address.
+    HRESULT FindContainingObject([in] CLRDATA_ADDRESS address, [out] SOSGCHeapObject *obj);
+
+    // Enumerates registered and ready finalizable objects by index. Returns S_FALSE when the end is reached.
+    // startAt == ULONG_MAX and count == 0 queries snapshot status: S_OK complete, 2 partial.
+    // Older implementations return S_FALSE (status unknown).
+    HRESULT GetFinalizableObjects(
+        [in] unsigned int startAt,
+        [in] unsigned int count,
+        [out, size_is(count), length_is(*pFetched)] SOSGCFinalizableObject *objects,
+        [out] unsigned int *pFetched);
+
+    HRESULT GetOutOfMemoryInfo([out] SOSGCOutOfMemoryInfo *info);
+}

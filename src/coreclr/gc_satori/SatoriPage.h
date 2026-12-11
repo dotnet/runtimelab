@@ -160,6 +160,8 @@ public:
     void ForEachRegion(F lambda);
 
 private:
+    friend struct ::cdac_data<SatoriPage>;
+
     union
     {
         // 1bit  - 64  bytes

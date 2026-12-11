@@ -17,7 +17,108 @@ public static class GCIdentifiers
     public const string Background = "background";
 
     public const string DynamicHeapCount = "dynamic_heap";
+
+    public const string Satori = "satori";
+    public const string Lxr = "lxr";
 }
+
+/// <summary>
+/// Describes how the heap of the target GC can be inspected.
+/// </summary>
+public enum GCHeapModel
+{
+    /// <summary>
+    /// The CoreCLR GC: heaps, generation tables and segments or regions
+    /// (see <see cref="IGC.GetHeapData()"/> and <see cref="IGC.EnumerateHeapSegments"/>).
+    /// </summary>
+    Default = 0,
+
+    /// <summary>
+    /// A GC without the CoreCLR GC data structures. The heap is described only by
+    /// <see cref="IGC.EnumerateHeapRanges"/>, and objects are found with <see cref="IGC.EnumerateObjects"/>.
+    /// </summary>
+    Ranges = 1,
+}
+
+public enum GCHeapRangeKind
+{
+    Normal = 0,
+    Large = 1,
+    Pinned = 2,
+    NonGC = 3,
+}
+
+[Flags]
+public enum GCHeapRangeFlags
+{
+    None = 0,
+
+    /// <summary>
+    /// Some objects in the range may not be enumerable, for example because an allocation or
+    /// a thread-local collection was in progress in the range.
+    /// </summary>
+    Partial = 0x1,
+}
+
+/// <summary>
+/// A range of the GC heap that contains objects.
+/// </summary>
+/// <param name="Start">The address of the first object in the range.</param>
+/// <param name="End">The end of the range.</param>
+/// <param name="Generation">The generation of the objects in the range, or -1 when it is not the same for all objects.</param>
+public readonly record struct GCHeapRange(
+    TargetPointer Start,
+    TargetPointer End,
+    GCHeapRangeKind Kind,
+    int Generation,
+    GCHeapRangeFlags Flags);
+
+/// <summary>
+/// An object found on the GC heap. A <see cref="MethodTable"/> of <see cref="TargetPointer.Null"/> and a <see cref="Size"/>
+/// of zero mean that the heap could not be parsed at <see cref="Address"/>.
+/// </summary>
+public readonly record struct GCHeapObject(
+    TargetPointer Address,
+    TargetPointer MethodTable,
+    ulong Size)
+{
+    public bool IsValid => MethodTable != TargetPointer.Null && Size != 0;
+}
+
+public enum GCFinalizableObjectState
+{
+    Registered,
+    Ready,
+}
+
+[Flags]
+public enum GCFinalizableObjectFlags
+{
+    None = 0,
+    Critical = 1,
+    Partial = 2,
+}
+
+public readonly record struct GCFinalizableObject(
+    TargetPointer Address,
+    TargetPointer RootAddress,
+    int Generation,
+    GCFinalizableObjectState State,
+    GCFinalizableObjectFlags Flags);
+
+public readonly record struct GCFinalizationSnapshot(
+    IReadOnlyList<GCFinalizableObject> Objects,
+    bool IsComplete);
+
+public readonly record struct GCOutOfMemoryDetail(string Name, ulong Value);
+
+public readonly record struct GCOutOfMemoryInfo(
+    string Reason,
+    ulong RequestedSize,
+    ulong GCIndex,
+    bool IsLargeObject,
+    bool IsPinnedObject,
+    IReadOnlyList<GCOutOfMemoryDetail> Details);
 
 public enum HandleType
 {
@@ -181,6 +282,37 @@ public interface IGC : IContract
 
     // Aligns an object's raw size to the alignment required by its containing segment.
     ulong AlignObjectSize(ulong size, GCSegmentClassification generation) => throw new NotImplementedException();
+
+    // Collector-neutral heap inspection. GCs that report GCHeapModel.Ranges implement these instead of
+    // the heap data, generation table and segment APIs above.
+    GCHeapModel GetHeapModel() => GCHeapModel.Default;
+
+    // Enumerates the ranges of the heap that contain objects.
+    IEnumerable<GCHeapRange> EnumerateHeapRanges() => throw new NotImplementedException();
+
+    // Reports readable payload and side-metadata spans needed to walk a selective heap dump.
+    // A caller capturing a dump must also include the reads made while collecting these spans.
+    IEnumerable<TargetSpan> EnumerateHeapCaptureRegions() => throw new NotImplementedException();
+
+    // Enumerates the objects of a range in address order, including free objects. The enumeration starts at
+    // startAt, which must be an object or the end of an object previously returned for the range, or at the
+    // start of the range when startAt is null. If the heap cannot be parsed, the last object returned is not valid (see GCHeapObject.IsValid).
+    IEnumerable<GCHeapObject> EnumerateObjects(GCHeapRange range, TargetPointer startAt) => throw new NotImplementedException();
+
+    // Gets the heap range that contains an address.
+    bool TryGetHeapRange(TargetPointer address, out GCHeapRange range) => throw new NotImplementedException();
+
+    // Finds the object that contains an address. Free objects are not reported.
+    bool TryFindContainingObject(TargetPointer address, out GCHeapObject obj) => throw new NotImplementedException();
+
+    // Enumerates registered and ready finalizable objects for collectors that do not use the
+    // CoreCLR GC's finalization fill-pointer layout.
+    IEnumerable<GCFinalizableObject> EnumerateFinalizableObjects() => throw new NotImplementedException();
+
+    GCFinalizationSnapshot GetFinalizationSnapshot() => throw new NotImplementedException();
+
+    // Returns the most recently recorded allocation failure for collectors with a range-based heap.
+    bool TryGetOutOfMemoryInfo(out GCOutOfMemoryInfo info) => throw new NotImplementedException();
 }
 
 public readonly struct GC : IGC

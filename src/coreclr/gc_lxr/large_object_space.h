@@ -48,6 +48,7 @@ struct LxrLargeObjectAllocation
 
 class LxrLargeObjectSpace final
 {
+    friend struct ::cdac_data<LxrLargeObjectSpace>;
 public:
     static constexpr size_t PageBytes = 4 * 1024;
     static constexpr size_t MinimumObjectBytes = ImmixBlockGeometry::BlockBytes;
