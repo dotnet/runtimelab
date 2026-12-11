@@ -34,10 +34,10 @@ namespace
             Sweep(LxrPauseKind::Full, 40000, 0);
         }
 
-        bool Sweep(LxrPauseKind pause, size_t maturePages, size_t evacuableFreePages)
+        bool Sweep(LxrPauseKind pause, size_t occupiedPages, size_t evacuableFreePages)
         {
             ok &= policy.FinishLazySweep(
-                pause, TotalPages, maturePages, false, true, true, SIZE_MAX, evacuableFreePages);
+                pause, TotalPages, occupiedPages, false, true, true, SIZE_MAX, evacuableFreePages);
             return policy.CycleHint();
         }
 

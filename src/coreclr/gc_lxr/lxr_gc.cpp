@@ -1637,8 +1637,8 @@ LxrRcResult LxrGcHeap::FinishLazy(LxrReferenceCounting* engine, void* context)
     {
         heap->m_concurrent_done.Set();
     }
-    size_t mature;
-    LxrRcResult result = engine->GetOccupiedPages(&mature);
+    size_t occupiedPages;
+    LxrRcResult result = engine->GetOccupiedPages(&occupiedPages);
     if (result != LxrRcResult::Success)
     {
         return result;
@@ -1659,7 +1659,7 @@ LxrRcResult LxrGcHeap::FinishLazy(LxrReferenceCounting* engine, void* context)
     size_t immixRoom = immixReserve > immixCapacity ? immixReserve - immixCapacity : 0;
     size_t limit = admitted + immixRoom < heap->m_hard_limit ? admitted + immixRoom : heap->m_hard_limit;
     if (!heap->m_policy.FinishLazySweep(
-            heap->m_current_pause_kind, admitted / LxrLargeObjectSpace::PageBytes, mature,
+            heap->m_current_pause_kind, admitted / LxrLargeObjectSpace::PageBytes, occupiedPages,
             engine->GetTracePhase() == LxrTracePhase::Concurrent, heap->m_concurrent_enabled.load(), true,
             limit / LxrLargeObjectSpace::PageBytes,
             engine->GetEvacuableReusableFreeBytes() / LxrLargeObjectSpace::PageBytes))
