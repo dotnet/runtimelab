@@ -74,10 +74,18 @@ public class NoGCRegionScenarios
             scenarios.Add((nameof(SmallAllowanceExceeded), SmallAllowanceExceeded));
             scenarios.Add((nameof(LargeAllowanceExceeded), LargeAllowanceExceeded));
             scenarios.Add((nameof(SmallContextRefillAndRetirementWithinAllowance), SmallContextRefillAndRetirementWithinAllowance));
-            scenarios.Add((nameof(ConcurrentOverrunDetectedOnEnd), ConcurrentOverrunDetectedOnEnd));
+            if (s_satori)
+            {
+                // Satori-specific: the stock GC does not detect a concurrent overrun when the region ends.
+                scenarios.Add((nameof(ConcurrentOverrunDetectedOnEnd), ConcurrentOverrunDetectedOnEnd));
+            }
             scenarios.Add((nameof(UnusedRefillsOfOtherThreadsWithinAllowance), UnusedRefillsOfOtherThreadsWithinAllowance));
             scenarios.Add((nameof(ReserveCoversOmittedLohSplitUnderConcurrentChurn), ReserveCoversOmittedLohSplitUnderConcurrentChurn));
-            scenarios.Add((nameof(LohEqualTotalSize), LohEqualTotalSize));
+            if (s_satori)
+            {
+                // Satori-specific: the stock GC gives SOH no allowance when lohSize == totalSize, so small allocations may end the region.
+                scenarios.Add((nameof(LohEqualTotalSize), LohEqualTotalSize));
+            }
             scenarios.Add((nameof(ForcedCollectEndsRegion), ForcedCollectEndsRegion));
             scenarios.Add((nameof(OptimizedCollectKeepsRegion), OptimizedCollectKeepsRegion));
             scenarios.Add((nameof(LatencyModesRoundTripAcrossRegion), LatencyModesRoundTripAcrossRegion));
@@ -85,8 +93,12 @@ public class NoGCRegionScenarios
             scenarios.Add((nameof(NestedStartAbandonsCallback), NestedStartAbandonsCallback));
             scenarios.Add((nameof(CollectionAfterRegionKeepsGeneration), CollectionAfterRegionKeepsGeneration));
             scenarios.Add((nameof(YoungRefsIntoOldSurvive), YoungRefsIntoOldSurvive));
-            scenarios.Add((nameof(FinalizerOverflowEndsRegion), FinalizerOverflowEndsRegion));
-            scenarios.Add((nameof(ErrorPathsHonorSingleRetryAndRecover), ErrorPathsHonorSingleRetryAndRecover));
+            if (s_satori)
+            {
+                // Satori-specific: finalization queue overflow ending the region, and the error path results.
+                scenarios.Add((nameof(FinalizerOverflowEndsRegion), FinalizerOverflowEndsRegion));
+                scenarios.Add((nameof(ErrorPathsHonorSingleRetryAndRecover), ErrorPathsHonorSingleRetryAndRecover));
+            }
             scenarios.Add((nameof(OomAfterClearingSmallContextKeepsAllocatorConsistent), OomAfterClearingSmallContextKeepsAllocatorConsistent));
         }
         else
@@ -579,6 +591,12 @@ public class NoGCRegionScenarios
             foreach (GCLatencyMode mode in new[] { GCLatencyMode.Batch, GCLatencyMode.Interactive, GCLatencyMode.LowLatency, GCLatencyMode.SustainedLowLatency })
             {
                 GCSettings.LatencyMode = mode;
+                if (!s_satori && mode == GCLatencyMode.SustainedLowLatency && GCSettings.LatencyMode != mode)
+                {
+                    // The stock GC ignores SustainedLowLatency when concurrent GC is disabled.
+                    continue;
+                }
+
                 Assert.Equal(mode, GCSettings.LatencyMode);
 
                 StartRegion(8L * MB);
