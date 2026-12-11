@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <GCStressIncompatible>true</GCStressIncompatible>
+    <CLRTestTargetUnsupported Condition="'$(RuntimeFlavor)' != 'coreclr'">true</CLRTestTargetUnsupported>
+    <Nullable>enable</Nullable>
+    <WarningsAsErrors>nullable</WarningsAsErrors>
+    <DefineConstants>$(DefineConstants);OVER_SELECTION_PROBE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="IncrementalRelocation.cs" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcIncrReloc" Value="1" />
+    <!-- 330 us leaves 30 us (120k units) above the initial 300 us fixed estimate, so a 256 KB sparse region
+         (~300k units) exceeds 1x budget while still fitting 4x over-selection (480k units). -->
+    <CLRTestEnvironmentVariable Include="DOTNET_gcIncrRelocBudget" Value="0x14a" />
+  </ItemGroup>
+</Project>

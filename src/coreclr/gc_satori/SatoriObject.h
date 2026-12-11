@@ -64,10 +64,15 @@ public:
     bool IsExternal();
 
     bool IsEscaped();
+    // NB: IsMarked reads the mark as ordinary memory, for the code that has the bitmap of the region to itself.
+    //     IsMarkedAtomic reads it with a volatile load, for use while the GC marks. (see SatoriRegion::m_bitmap)
     bool IsMarked();
+    bool IsMarkedAtomic();
     bool IsMarkedOrOlderThan(int generation);
     void SetMarked();
     void SetMarkedAtomic();
+    bool TrySetMarkedAtomic();
+    void ClearMarked();
 
     int GetMarkBitAndWord(size_t* bitmapIndex);
 
@@ -102,7 +107,8 @@ public:
     bool HasEphemeralCollectibleAllocator();
     void DirtyCardsForContent();
 
-    void EscapeCheckOnHandleCreation();
+    // Escapes the object if the current thread tracks it. Returns true if the object is in gen2 or older.
+    bool EscapeCheckOnHandleCreation();
 
     bool IsFinalizationSuppressed();
     void SuppressFinalization();

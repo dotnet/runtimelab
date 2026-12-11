@@ -93,6 +93,24 @@ bool GCScan::GcDhReScan(ScanContext* sc)
     return Ref_ScanDependentHandlesForPromotion(pDhContext);
 }
 
+#ifdef FEATURE_SATORI_GC
+void GCScan::GcDhConcurrentScan(dh_func* fn, int condemned, int max_gen, ScanContext* sc)
+{
+    Ref_ScanDependentHandlesConcurrent(condemned, max_gen, sc, fn);
+}
+
+void GCScan::SetDeferHandleDestroy(defer_destroy_func* fn)
+{
+    Ref_SetDeferHandleDestroy(fn);
+}
+
+void GCScan::DestroyDeferredHandles(OBJECTHANDLE* handles, size_t count, uint32_t type)
+{
+    _ASSERTE(count <= UINT32_MAX);
+    HndDestroyHandles(type, handles, (uint32_t)count);
+}
+#endif
+
 /*
  * Scan for dead weak pointers
  */

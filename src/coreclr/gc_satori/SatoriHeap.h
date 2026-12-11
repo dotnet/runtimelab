@@ -40,6 +40,33 @@ class SatoriPage;
 class SatoriRegion;
 class SatoriObject;
 
+// Where a timed precommit looks at its deadline: while it searches for a cold granule, and right before each of its OS commits.
+enum class SatoriPrecommitPoint
+{
+    Search = 1,
+    CardSliceCommit = 2,
+    PayloadCommit = 3,
+};
+
+#if _DEBUG
+bool SatoriIsNoGcPrecommitExpired(int64_t deadline, SatoriPrecommitPoint point);
+bool SatoriWantsNoGcCardlessGranules();
+#endif
+
+inline bool SatoriHasPrecommitDeadlineExpired(int64_t deadline, SatoriPrecommitPoint point = SatoriPrecommitPoint::Search)
+{
+    if (deadline == 0)
+    {
+        return false;
+    }
+#if _DEBUG
+    return SatoriIsNoGcPrecommitExpired(deadline, point);
+#else
+    (void)point;
+    return SatoriUtil::GetTimeStamp() - deadline >= 0;
+#endif
+}
+
 class SatoriHeap
 {
 public:
@@ -49,7 +76,10 @@ public:
     static SatoriHeap* Create();
 
     bool TryAddRegularPage(SatoriPage*& newPage);
-    SatoriPage* AddLargePage(size_t size);
+    // Adds a page for a region of the given size, and claims the region in it before the page is published.
+    // Returns the page, and the region in `region`, or nullptr if the page can't be added or the region can't be formatted.
+    // The region has at least commitSize bytes from its start committed. (see SatoriPage::FormatClaimed)
+    SatoriPage* AddLargePage(size_t size, bool longLived, SatoriRegion*& region, size_t commitSize);
 
     SatoriAllocator* Allocator()
     {
@@ -110,26 +140,96 @@ public:
         }
     }
 
+    template <typename F, typename S>
+    void ForEachPageUntil(size_t startMapIndex, F lambda, S onSkip)
+    {
+        size_t usedLength = m_usedMapLength;
+        if (usedLength <= 1)
+        {
+            return;
+        }
+
+        for (size_t mapIndex = min(startMapIndex, usedLength - 1); mapIndex > 0; mapIndex--)
+        {
+            SatoriPage* page = m_pageMap[mapIndex];
+            if (page && IsFirstMapEntryOfPage(page, mapIndex))
+            {
+                if (lambda(page, mapIndex))
+                {
+                    return;
+                }
+            }
+            else if (onSkip(mapIndex - 1))
+            {
+                return;
+            }
+        }
+    }
+
     template <typename F>
     void ForEachPageUntil(F lambda)
     {
-        for (size_t mapIndex = m_usedMapLength - 1; mapIndex > 0; mapIndex--)
+        ForEachPageUntil(
+            SIZE_MAX,
+            [&](SatoriPage* page, size_t)
+            {
+                return lambda(page);
+            },
+            [](size_t)
+            {
+                return false;
+            });
+    }
+
+    // Visits the pages in the order of the page map, starting with the first one at or after the start hint,
+    // and wrapping around. The lambda returns true to stop. Returns true if it did.
+    template <typename F>
+    bool ForEachPageFrom(size_t startHint, F lambda, int64_t deadline = 0)
+    {
+        size_t usedLength = m_usedMapLength;
+        if (usedLength <= 1)
         {
+            return false;
+        }
+
+        // map index 0 is never used
+        size_t span = usedLength - 1;
+        size_t start = startHint % span;
+        for (size_t i = 0; i < span; i++)
+        {
+            if (deadline != 0 && (i & 63) == 63 && SatoriHasPrecommitDeadlineExpired(deadline))
+            {
+                return false;
+            }
+
+            size_t mapIndex = 1 + SatoriUtil::WrapIndex(start + i, span);
+            // No acquire: the entry is stored with a release, and the page is read through the pointer that this loads. (see AddLargePage)
             SatoriPage* page = m_pageMap[mapIndex];
             if (page && IsFirstMapEntryOfPage(page, mapIndex))
             {
                 if (lambda(page))
                 {
-                    return;
+                    return true;
                 }
             }
         }
+
+        return false;
     }
 
     void IncBytesCommitted(size_t bytes)
     {
         Interlocked::ExchangeAdd64(&m_committedBytes, bytes);
         _ASSERTE((ptrdiff_t)m_committedBytes > 0);
+
+        // Only the trimmer reads this, as a hint.
+        m_lastCommitTs = SatoriUtil::GetTimeStamp();
+    }
+
+    // When memory was committed last, in GetTimeStamp() ticks. The trimmer leaves a growing heap alone.
+    int64_t GetLastCommitTimeStamp()
+    {
+        return m_lastCommitTs;
     }
 
     void DecBytesCommitted(size_t bytes)
@@ -142,6 +242,26 @@ public:
     {
         return m_committedBytes;
     }
+
+    // What the free granules of all pages have committed. A snapshot, see SatoriPage::FreeCommittedBytes.
+    size_t FreeCommittedBytes();
+
+    // What is committed and not free: the regions, the cards and the map. A snapshot.
+    size_t InUseBytes();
+
+    // The trimmer claims a run of free granules before it decommits them, and they are not free then, but still counted as committed.
+    // It says how much that is, so that InUseBytes does not count it. (see SatoriPage::TryTrimRun)
+    void SetTrimmingBytes(size_t bytes)
+    {
+        m_trimmingBytes = bytes;
+    }
+
+#if _DEBUG
+    // Checks that the free granules of all pages are consistent with the region maps and the regions,
+    // and that what the heap counts as committed is what the pages, the regions and the free granules have.
+    // Reports the problems and returns their number. The heap must be quiet: no allocations or frees.
+    size_t VerifyGranules(bool report);
+#endif
 
 private:
     // We need to cover the whole addressable space, but no need to handle inaccessible VA.
@@ -162,9 +282,13 @@ private:
     size_t m_nextPageIndex;
     // pages are placed below this map index, where the process can map memory.
     size_t m_maxPageIndex;
+    // Takes the map lock to commit more of the map. A thread that adds a regular page holds the page-add lock
+    // of the allocator then, and nothing may take that lock while holding this one.
     SatoriLock m_mapLock;
 
     size_t m_committedBytes;
+    size_t m_trimmingBytes;
+    int64_t m_lastCommitTs;
 
     DECLSPEC_ALIGN(64)
     SatoriFinalizationQueue m_finalizationQueue;

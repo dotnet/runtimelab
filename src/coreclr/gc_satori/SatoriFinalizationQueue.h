@@ -29,6 +29,7 @@
 
 #include "common.h"
 #include "../gc.h"
+#include "SatoriUtil.h"
 
 class SatoriObject;
 class SatoriHeap;
@@ -52,6 +53,9 @@ public:
     void SetOverflow(int generation);
     void TryResizeIfOverflowing();
     void ResetOverflow(int generation);
+#if _DEBUG
+    void EnsureDefaultSize();
+#endif
 
     template <typename F>
     void ForEachObjectRef(F lambda)
@@ -69,10 +73,13 @@ private:
         size_t        version;
     };
 
+    Entry* AllocateData(size_t size);
+    void ReplaceData(Entry* newData, size_t newSize);
+
     size_t m_enqueue;
-    DECLSPEC_ALIGN(64)
+    DECLSPEC_ALIGN(Satori::WIDE_CACHE_GRANULARITY)
     size_t m_dequeue;
-    DECLSPEC_ALIGN(64)
+    DECLSPEC_ALIGN(Satori::WIDE_CACHE_GRANULARITY)
     size_t m_sizeMask;
     int m_overflowedGen;
     int m_scanTicket;

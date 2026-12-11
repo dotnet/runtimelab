@@ -34,6 +34,8 @@ A simple garbage collector that incorporates various ideas that I had over time.
   - "nearly pauseless" mode when blocking phases sensitive to the heap size are turned off.
 - [x] Trimming of committed set.
   - lazy return of unused memory to the OS.
+- [x] No-GC regions.
+  - `GC.TryStartNoGCRegion` stops all collections, including thread-local ones, until `GC.EndNoGCRegion`, a forced collection, or until the requested amount is allocated.
 
 ### Supported Platforms: ###
 |         | x64                 | arm64               |

@@ -32,6 +32,9 @@ set(GC_SOURCES
   SatoriRegionQueue.cpp
   SatoriAllocator.cpp
   SatoriRecycler.cpp
+  SatoriIncrementalRelocation.cpp
+  SatoriFullGCNotification.cpp
+  SatoriNoGC.cpp
   SatoriTrimmer.cpp
   SatoriFinalizationQueue.cpp
   SatoriAllocationContext.cpp
@@ -92,6 +95,7 @@ if (CLR_CMAKE_TARGET_WIN32)
     SatoriHeap.h
     SatoriPage.h
     SatoriRegion.h
+    ThreadLocalCollection.h
     SatoriRegion.inl
     SatoriObject.h
     SatoriObject.inl

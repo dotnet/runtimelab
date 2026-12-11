@@ -159,8 +159,25 @@ OBJECTHANDLE GCHandleManager::CreateDuplicateHandle(OBJECTHANDLE handle)
     return ::HndCreateHandle(HndGetHandleTable(handle), HNDTYPE_DEFAULT, ::HndFetchHandle(handle));
 }
 
+#ifdef FEATURE_SATORI_GC
+static thread_local Ref_defer_destroy_func* t_deferHandleDestroy;
+
+void Ref_SetDeferHandleDestroy(Ref_defer_destroy_func* fn)
+{
+    t_deferHandleDestroy = fn;
+}
+#endif
+
 void GCHandleManager::DestroyHandleOfType(OBJECTHANDLE handle, HandleType type)
 {
+#ifdef FEATURE_SATORI_GC
+    Ref_defer_destroy_func* defer = t_deferHandleDestroy;
+    if (defer != nullptr && defer(handle, (uint32_t)type))
+    {
+        return;
+    }
+#endif
+
     ::HndDestroyHandle(::HndGetHandleTable(handle), type, handle);
 }
 

@@ -33,14 +33,9 @@
 #include "../env/gcenv.os.h"
 #include "../env/gcenv.ee.h"
 #include "SatoriRegion.h"
+#include "../gceventstatus.h"
 #include "SatoriPage.h"
 #include "SatoriWorkChunk.h"
-
-inline bool SatoriRegion::CanSplitWithoutCommit(size_t size)
-{
-    size_t minCommitted = ALIGN_UP(m_end - size + offsetof(SatoriRegion, m_syncBlock) + SatoriUtil::MinZeroInitSize(), SatoriUtil::CommitGranularity());
-    return m_committed >= min(minCommitted, m_end);
-}
 
 inline bool SatoriRegion::IsEscapeTracking()
 {
@@ -124,6 +119,21 @@ inline size_t SatoriRegion::End()
 inline size_t SatoriRegion::Size()
 {
     return End() - Start();
+}
+
+inline size_t SatoriRegion::CommittedEnd()
+{
+    return m_committed;
+}
+
+inline bool SatoriRegion::IsFullyCommitted()
+{
+    return m_committed == m_end;
+}
+
+inline size_t SatoriRegion::UsedEnd()
+{
+    return m_used;
 }
 
 inline bool SatoriRegion::IsLarge()
@@ -253,6 +263,18 @@ inline SatoriObject* SatoriRegion::FirstObject()
     return &m_firstObject;
 }
 
+inline bool SatoriRegion::ThreadLocalCollectionEventEnabled()
+{
+#ifdef BUILD_AS_STANDALONE
+    if (g_runtimeSupportedVersion.MajorVersion < 6)
+    {
+        return false;
+    }
+#endif
+
+    return EVENT_ENABLED(GCThreadLocalCollection);
+}
+
 inline void SatoriRegion::StartEscapeTrackingRelease(size_t threadTag, size_t allocBytes, size_t minAllocSize)
 {
     _ASSERTE(m_generation == -1 || m_reusableFor == ReuseLevel::Gen0);
@@ -275,7 +297,7 @@ inline void SatoriRegion::StopEscapeTracking()
 {
     if (IsEscapeTracking())
     {
-        _ASSERTE(!HasPinnedObjects());
+        _ASSERTE(!IsPinnedByMark());
         ClearMarks();
 
         // must clear ownership after clearing marks
@@ -319,7 +341,7 @@ inline bool SatoriRegion::ClearStaleEscapeMarks()
     }
 
     _ASSERTE(!IsEscapeTracking());
-    _ASSERTE(!HasPinnedObjects());
+    _ASSERTE(!IsPinnedByMark());
     ClearMarks();
 
     // must reset the flag after clearing marks
@@ -332,12 +354,15 @@ inline bool SatoriRegion::ClearStaleEscapeMarks()
 inline void SatoriRegion::SetCardsForObject(SatoriObject* o, size_t size)
 {
     _ASSERTE(this->Size() == Satori::REGION_SIZE_GRANULARITY);
+    // The region is tenured by now (see IndividuallyPromote), so a child in it needs no card.
+    _ASSERTE(Generation() >= 2);
 
     o->ForEachObjectRef(
         [&](SatoriObject** ppObject)
         {
             SatoriObject* child = VolatileLoadWithoutBarrier(ppObject);
             if (child &&
+                !child->SameRegion(this) &&
                 !child->IsExternal() &&
                 child->ContainingRegion()->Generation() < 2)
            {
@@ -421,23 +446,16 @@ bool SatoriRegion::PendFinalizables(F markFn, int condemnedGeneration)
         int32_t toPendCF = 0;
         size_t count = chunk->Count();
         items += count;
-        for (size_t i = 0; i < count; i++)
+
+        // handles the tracker at i, its finalizable was not marked when checked
+        auto pendUnmarked = [&](size_t i)
         {
             SatoriObject* finalizable = chunk->Item(i);
-            _ASSERTE(((size_t)finalizable & Satori::FINALIZATION_PENDING_ANY) == 0);
 
-            if (finalizable == nullptr)
+            // an object may be tracked more than once (re-registered), an earlier tracker may have marked it since the check.
+            if (finalizable->IsMarkedAtomic())
             {
-                nulls++;
-                continue;
-            }
-
-            // reachable finalizables are not iteresting in any state.
-            // finalizer can be suppressed and re-registered again without creating new trackers.
-            // (this is preexisting behavior)
-            if (finalizable->IsMarked())
-            {
-                continue;
+                return;
             }
 
             // eager finalization does not respect suppression (preexisting behavior)
@@ -479,6 +497,56 @@ bool SatoriRegion::PendFinalizables(F markFn, int condemnedGeneration)
             }
 
             chunk->Item(i) = finalizable;
+        };
+
+        // Nothing has read an unreachable finalizable in this GC, thus handling one would wait for its memory.
+        // Those wait in a FIFO while their header, type and fields (a weak reference handle) are prefetched.
+        size_t unmarked[FINALIZABLE_PREFETCH_QUEUE];
+        size_t pushed = 0;
+        size_t popped = 0;
+        for (size_t i = 0; i < count; i++)
+        {
+            if (i + FINALIZABLE_MARK_PREFETCH_DISTANCE < count)
+            {
+                if (SatoriObject* ahead = chunk->Item(i + FINALIZABLE_MARK_PREFETCH_DISTANCE))
+                {
+                    size_t bitmapIndex;
+                    ahead->GetMarkBitAndWord(&bitmapIndex);
+                    SatoriUtil::Prefetch(&m_bitmap[bitmapIndex]);
+                }
+            }
+
+            SatoriObject* finalizable = chunk->Item(i);
+            _ASSERTE(((size_t)finalizable & Satori::FINALIZATION_PENDING_ANY) == 0);
+
+            if (finalizable == nullptr)
+            {
+                nulls++;
+                continue;
+            }
+
+            // reachable finalizables are not iteresting in any state.
+            // finalizer can be suppressed and re-registered again without creating new trackers.
+            // (this is preexisting behavior)
+            if (finalizable->IsMarkedAtomic())
+            {
+                continue;
+            }
+
+            // the lines of the syncblock, the type and the first field
+            SatoriUtil::Prefetch((size_t*)finalizable - 1);
+            SatoriUtil::Prefetch((size_t*)finalizable + 1);
+            if (pushed - popped == FINALIZABLE_PREFETCH_QUEUE)
+            {
+                pendUnmarked(unmarked[popped++ % FINALIZABLE_PREFETCH_QUEUE]);
+            }
+
+            unmarked[pushed++ % FINALIZABLE_PREFETCH_QUEUE] = i;
+        }
+
+        while (popped < pushed)
+        {
+            pendUnmarked(unmarked[popped++ % FINALIZABLE_PREFETCH_QUEUE]);
         }
 
         if (toPend)
@@ -650,6 +718,7 @@ inline void SatoriRegion::SweepPrefetchAdvance(SweepPrefetcher& prefetcher, Sato
 inline void SatoriRegion::SweepPrefetchNext(SweepPrefetcher& prefetcher)
 {
     // NB: the sweep may clear marks behind us, but we are ahead and see the words before they are touched.
+    // NB: marking is done and the caller has the region to itself, see m_bitmap.
     while (prefetcher.m_word == 0)
     {
         if (prefetcher.m_index >= BITMAP_LENGTH - 1)
@@ -687,13 +756,14 @@ bool SatoriRegion::Sweep()
         if (!IsMarked(o))
         {
             _ASSERTE(this->NothingMarked());
-            _ASSERTE(!this->HasPinnedObjects());
+            _ASSERTE(!this->IsPinnedByMark());
 #if _DEBUG
             size_t fistObjStart = FirstObject()->Start();
             SatoriObject::FormatAsFree(fistObjStart, objLimit - fistObjStart);
             this->HasMarksSet() = false;
 #endif
             this->DoNotSweep() = true;
+            this->m_hasPinnedObjects = false;
             SetOccupancy(0, 0);
             return false;
         }
@@ -709,10 +779,13 @@ bool SatoriRegion::Sweep()
     size_t occupancy = 0;
     int32_t objCount = 0;
     bool hasFinalizables = false;
+    // only a region that may have pinned objects needs to look for them
+    bool checkUnmovable = this->m_hasPinnedObjects;
+    bool hasUnmovable = false;
     SatoriObject* o = FirstObject();
     SweepPrefetcher prefetcher;
     SweepPrefetchStart(prefetcher, o);
-    SatoriRelocatedRefQueue<8> updateQueue;
+    SatoriRelocatedRefQueue<16> updateQueue;
     do
     {
         if (!CheckAndClearMarked(o))
@@ -755,6 +828,12 @@ bool SatoriRegion::Sweep()
             hasFinalizables = true;
         }
 
+        if (checkUnmovable && o->IsUnmovable())
+        {
+            hasUnmovable = true;
+            checkUnmovable = false;
+        }
+
         objCount++; 
         occupancy += size;
         o = (SatoriObject*)(o->Start() + size);
@@ -774,7 +853,8 @@ bool SatoriRegion::Sweep()
     this->HasUnmarkedDemotedObjects() = IsDemoted();
     this->m_hasFinalizables = hasFinalizables;
     this->DoNotSweep() = true;
-    this->HasPinnedObjects() = false;
+    this->m_hasPinnedObjects = hasUnmovable;
+    this->NotePinnedForNextMark();
     this->m_individuallyPromoted = false;
     this->m_maxParseableEnd = objLimit;
 
@@ -805,6 +885,12 @@ inline bool SatoriRegion::HasFinalizables()
     return m_hasFinalizables;
 }
 
+inline size_t SatoriRegion::PreSweptFinalizableBytes()
+{
+    _ASSERTE(IsPreSwept());
+    return m_preSweptFinalizableBytes;
+}
+
 inline bool& SatoriRegion::HasPendingFinalizables()
 {
     return m_hasPendingFinalizables;
@@ -825,12 +911,12 @@ inline int32_t SatoriRegion::ObjCount()
     return m_objCount;
 }
 
-inline bool& SatoriRegion::HasPinnedObjects()
+inline bool SatoriRegion::HasPinnedObjects()
 {
     return m_hasPinnedObjects;
 }
 
-// Markers call this for every pinned object they see, possibly on many threads at once.
+// Called for every pinned object heap allocation.
 // Store only if not set yet, so that repeated calls do not take the cache line exclusive.
 inline void SatoriRegion::SetHasPinnedObjects()
 {
@@ -838,6 +924,50 @@ inline void SatoriRegion::SetHasPinnedObjects()
     {
         m_hasPinnedObjects = true;
     }
+}
+
+inline bool SatoriRegion::IsPinnedByMark()
+{
+    return m_pinnedByMark;
+}
+
+// Markers call this for every pinned root they see, possibly on many threads at once.
+// Store only if not set yet, same as above.
+// A pinned region is not relocated, so if it is a relocation candidate, references to it need not be recorded.
+// (a marker that does not see that yet just records a few more, which planning skips)
+inline void SatoriRegion::SetPinnedByMark()
+{
+    if (!m_pinnedByMark)
+    {
+        m_pinnedByMark = true;
+        if (m_relocationCandidateIndex != 0)
+        {
+            m_relocationCandidateIndex = 0;
+        }
+    }
+}
+
+inline bool SatoriRegion::WasPinnedByMark()
+{
+    return m_wasPinnedByMark;
+}
+
+// Sweeping clears the marking state. Remember if marking found the region pinned.
+// Every marked region is swept before its generation is marked again,
+// so this keeps the result of the most recent marking of the region.
+inline void SatoriRegion::NotePinnedForNextMark()
+{
+    m_wasPinnedByMark = m_pinnedByMark;
+    m_pinnedByMark = false;
+}
+
+// The region cannot be moved by the GC in progress. Meaningful after marking.
+//  - it may have pinned object heap objects. (exact if the region is pre-swept)
+//  - marking found it pinned.
+//  - it has demoted objects. A Gen2 GC frees demoted trackers while marking, so this happens only in Gen1 GCs.
+inline bool SatoriRegion::IsUnmovable()
+{
+    return m_hasPinnedObjects || m_pinnedByMark || IsDemoted();
 }
 
 #if _DEBUG
@@ -862,9 +992,19 @@ inline bool& SatoriRegion::IsRelocated()
     return m_isRelocated;
 }
 
+inline uint16_t& SatoriRegion::RelocationCandidateIndex()
+{
+    return m_relocationCandidateIndex;
+}
+
 inline bool& SatoriRegion::AcceptedPromotedObjects()
 {
     return m_acceptedPromotedObjects;
+}
+
+inline bool& SatoriRegion::AcceptedRelocatedFinalizables()
+{
+    return m_acceptedRelocatedFinalizables;
 }
 
 inline bool& SatoriRegion::IndividuallyPromoted()
@@ -999,15 +1139,19 @@ inline void SatoriRegion::SetMarkedAtomic(SatoriObject* o)
     //NB: this does not need to be a full fence, if possible. 
     //    just need to set a bit atomically.
     //    ordering WRT other writes is unimportant, as long as the bit is set.
-#ifdef _MSC_VER
-#if defined(TARGET_AMD64)
-    _InterlockedOr64((long long*)&m_bitmap[bitmapIndex], mask);
-#else
-    _InterlockedOr64_nf((long long*)&m_bitmap[bitmapIndex], mask);
-#endif
-#else
-    __atomic_or_fetch(&m_bitmap[bitmapIndex], mask, __ATOMIC_RELAXED);
-#endif
+    Interlocked::OrUnordered(&m_bitmap[bitmapIndex], mask);
+}
+
+FORCEINLINE bool SatoriRegion::TrySetMarkedAtomic(SatoriObject* o)
+{
+    _ASSERTE(o->SameRegion(this));
+    _ASSERTE(!o->IsFree());
+
+    size_t word = o->Start();
+    size_t bitmapIndex = (word >> 9) & (SatoriRegion::BITMAP_LENGTH - 1);
+
+    // unordered, as in SetMarkedAtomic
+    return !Interlocked::BitTestAndSetUnordered(&m_bitmap[bitmapIndex], (word >> 3) & 63);
 }
 
 inline void SatoriRegion::ClearMarked(SatoriObject* o)
@@ -1019,6 +1163,18 @@ inline void SatoriRegion::ClearMarked(SatoriObject* o)
     size_t mask = (size_t)1 << ((word >> 3) & 63);
 
     m_bitmap[bitmapIndex] &= ~mask;
+}
+
+inline bool SatoriRegion::IsMarkedAtomic(SatoriObject* o)
+{
+    _ASSERTE(o->SameRegion(this));
+
+    size_t word = o->Start();
+    size_t bitmapIndex = (word >> 9) & (SatoriRegion::BITMAP_LENGTH - 1);
+    size_t mask = (size_t)1 << ((word >> 3) & 63);
+
+    // other threads may be setting marks in the same word, see m_bitmap.
+    return VolatileLoadWithoutBarrier(&m_bitmap[bitmapIndex]) & mask;
 }
 
 inline bool SatoriRegion::IsMarked(SatoriObject* o)
@@ -1040,7 +1196,7 @@ inline bool SatoriRegion::CheckAndClearMarked(SatoriObject* o)
     size_t bitmapIndex = (word >> 9) & (SatoriRegion::BITMAP_LENGTH - 1);
     size_t mask = (size_t)1 << ((word >> 3) & 63);
 
-    volatile size_t& bitmapWord = m_bitmap[bitmapIndex];
+    size_t& bitmapWord = m_bitmap[bitmapIndex];
     bool wasMarked = bitmapWord & mask;
     bitmapWord &= ~mask;
     return wasMarked;
@@ -1139,6 +1295,8 @@ inline size_t SatoriRegion::SizeLocal(SatoriObject* o)
     return size;
 }
 
+// NB: the escape bits exist only in the regions that are escape tracked, and whoever looks at them
+//     has the bitmap of the region to itself, see m_bitmap.
 inline bool SatoriRegion::IsEscaped(SatoriObject* o)
 {
     return IsMarked(o + MarkOffset::Escaped);
@@ -1153,6 +1311,12 @@ inline void SatoriRegion::SetEscaped(SatoriObject* o)
     // NB: the bits are cleared together when tracking stops or when GC takes over the region.
     _ASSERTE(o->SameRegion(this));
 
+    // NB: the caller has the bitmap to itself, but the stores are volatile on purpose.
+    //     This runs in the write barrier (see EscapeFn), which does not preserve vector registers, and with ordinary
+    //     stores the compiler may use them - to update the two adjacent words at once here, or to fill the range
+    //     in SetEscapedExtent. Volatile keeps the stores scalar.
+    volatile size_t* bitmap = m_bitmap;
+
     size_t word = o->Start();
     size_t bitmapIndex = (word >> 9) & (SatoriRegion::BITMAP_LENGTH - 1);
     size_t bit = (word >> 3) & 63;
@@ -1160,14 +1324,14 @@ inline void SatoriRegion::SetEscaped(SatoriObject* o)
     {
         // the mark and escape bits are adjacent and in the same word, set both at once.
         // SetMarked(o) and SetMarked(o + MarkOffset::Escaped)
-        m_bitmap[bitmapIndex] |= (size_t)3 << bit;
+        bitmap[bitmapIndex] |= (size_t)3 << bit;
     }
     else
     {
         // the mark bit is the last in the word, the escape bit is the first in the next word.
         // NB: o is not at the end of the region, so the next word is still in the bitmap.
-        m_bitmap[bitmapIndex] |= (size_t)1 << 63;    // SetMarked(o)
-        m_bitmap[bitmapIndex + 1] |= 1;              // SetMarked(o + MarkOffset::Escaped)
+        bitmap[bitmapIndex] |= (size_t)1 << 63;    // SetMarked(o)
+        bitmap[bitmapIndex + 1] |= 1;              // SetMarked(o + MarkOffset::Escaped)
     }
 }
 
@@ -1189,6 +1353,10 @@ inline void SatoriRegion::SetEscapedExtent(SatoriObject* o, size_t size)
     _ASSERTE(o->SameRegion(this));
     _ASSERTE(size == o->Size());
 
+    // NB: the stores are volatile on purpose - this runs in the write barrier and must not turn into vector code
+    //     or a call to memset. (see SetEscaped)
+    volatile size_t* bitmap = m_bitmap;
+
     // bit index in the map is the index of the word in the region
     size_t first = (o->Start() >> 3) & (SatoriRegion::BITMAP_LENGTH * 64 - 1);
     size_t last = first + (size >> 3) - 1;
@@ -1198,24 +1366,24 @@ inline void SatoriRegion::SetEscapedExtent(SatoriObject* o, size_t size)
     size_t lastMask = ~(size_t)0 >> (63 - (last & 63));
     if (firstIndex == lastIndex)
     {
-        m_bitmap[firstIndex] |= firstMask & lastMask;
+        bitmap[firstIndex] |= firstMask & lastMask;
     }
     else
     {
-        m_bitmap[firstIndex] |= firstMask;
+        bitmap[firstIndex] |= firstMask;
         for (size_t i = firstIndex + 1; i < lastIndex; i++)
         {
-            m_bitmap[i] = ~(size_t)0;
+            bitmap[i] = ~(size_t)0;
         }
 
-        m_bitmap[lastIndex] |= lastMask;
+        bitmap[lastIndex] |= lastMask;
     }
 }
 
 inline bool SatoriRegion::IsExposed(SatoriObject** location)
 {
     // check the mark bit corresponding to the location
-    //same as: return IsMarked((SatoriObject*)location);
+    // NB: like the escape bits, the exposed bits are looked at only by the code that has the bitmap to itself.
     return IsMarked((SatoriObject*)location);
 }
 
@@ -1282,7 +1450,7 @@ void SatoriRegion::UpdatePointersInPromotedObjects()
 
     size_t objLimit = Start() + Satori::REGION_SIZE_GRANULARITY;
     SatoriObject* o = FirstObject();
-    SatoriRelocatedRefQueue<8> updateQueue;
+    SatoriRelocatedRefQueue<16> updateQueue;
     do
     {
         o = SkipUnmarked(o);
