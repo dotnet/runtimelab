@@ -14,6 +14,10 @@ public static class BlockingCollect
 
     public static bool IsSatori => GC.GetConfigurationVariables().TryGetValue("SatoriGC", out object? value) && value is true;
     public static bool IsSerialSatori => IsSatori && Environment.GetEnvironmentVariable("DOTNET_gcParallel") == "0";
+    public static bool IsSingleWorkerSatori =>
+        IsSatori &&
+        Environment.GetEnvironmentVariable("DOTNET_gcParallel") == "1" &&
+        Environment.GetEnvironmentVariable("DOTNET_gcConcurrent") != "0";
 
     [ConditionalTheory(typeof(BlockingCollect), nameof(IsSatori))]
     [InlineData(-1, false)]
@@ -140,6 +144,32 @@ public static class BlockingCollect
         Assert.True(before - GC.GetGCMemoryInfo().HeapSizeBytes >= MinimumReclaimedBytes);
         GC.KeepAlive(graph);
         Console.WriteLine("Nonblocking collection retained concurrent marking and deferred sweeping.");
+    }
+
+    [ConditionalFact(typeof(BlockingCollect), nameof(IsSingleWorkerSatori))]
+    public static void SingleNonblockingInvitationCompletesAcrossWorkerTimeout()
+    {
+        Node graph = CreateGraph();
+        PrepareHeap();
+
+        // Wait across the 10-second idle-worker retirement timeout with no GC activity,
+        // then issue a single nonblocking collection request and do not allocate or re-invite.
+        Thread.Sleep(10_050);
+
+        int collectionCount = GC.CollectionCount(2);
+        GC.Collect(2, GCCollectionMode.Forced, blocking: false);
+
+        long deadline = Environment.TickCount64 + 30_000;
+        while (GC.CollectionCount(2) == collectionCount)
+        {
+            Assert.True(Environment.TickCount64 < deadline, "Concurrent collection did not complete from a single invitation.");
+            Thread.Sleep(10);
+        }
+
+        GCMemoryInfo info = GC.GetGCMemoryInfo();
+        Assert.True(info.Concurrent);
+        GC.KeepAlive(graph);
+        Console.WriteLine("Single nonblocking invitation completed concurrent collection.");
     }
 
     [ConditionalTheory(typeof(BlockingCollect), nameof(IsSatori))]

@@ -113,20 +113,45 @@ public:
         }
     }
 
-    template <typename F>
-    void ForEachPageUntil(F lambda)
+    template <typename F, typename S>
+    void ForEachPageUntil(size_t startMapIndex, F lambda, S onSkip)
     {
-        for (size_t mapIndex = m_usedMapLength - 1; mapIndex > 0; mapIndex--)
+        size_t usedLength = m_usedMapLength;
+        if (usedLength <= 1)
+        {
+            return;
+        }
+
+        for (size_t mapIndex = min(startMapIndex, usedLength - 1); mapIndex > 0; mapIndex--)
         {
             SatoriPage* page = m_pageMap[mapIndex];
             if (page && IsFirstMapEntryOfPage(page, mapIndex))
             {
-                if (lambda(page))
+                if (lambda(page, mapIndex))
                 {
                     return;
                 }
             }
+            else if (onSkip(mapIndex - 1))
+            {
+                return;
+            }
         }
+    }
+
+    template <typename F>
+    void ForEachPageUntil(F lambda)
+    {
+        ForEachPageUntil(
+            SIZE_MAX,
+            [&](SatoriPage* page, size_t)
+            {
+                return lambda(page);
+            },
+            [](size_t)
+            {
+                return false;
+            });
     }
 
     // Visits the pages in the order of the page map, starting with the first one at or after the start hint,

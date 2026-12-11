@@ -1762,7 +1762,7 @@ ThreadLocalCollectionOutcome SatoriRegion::ThreadLocalCollect(size_t allocBytes,
     if (data != nullptr)
     {
         data->durationNs = (double)(minipal_hires_ticks() - eventStartTicks) * 1e9 / (double)minipal_hires_tick_frequency();
-        data->collectionIndex = static_cast<uint32_t>(count);
+        data->collectionIndex = (uint32_t)count;
         data->occupancyAfter = m_occupancy;
         data->escapedBytesAfter = m_escapedSize;
     }
@@ -1774,8 +1774,8 @@ void SatoriRegion::ReportThreadLocalCollection(const ThreadLocalCollectionData& 
     ThreadLocalCollectionTrigger trigger, ThreadLocalCollectionOutcome outcome, ThreadLocalCollectionRetry retry)
 {
     FIRE_EVENT(GCThreadLocalCollection, data.collectionIndex,
-        static_cast<uint32_t>(outcome), static_cast<uint32_t>(trigger), static_cast<uint32_t>(retry),
-        t_trackingHistory.collected, static_cast<uint64_t>(Start()), static_cast<uint64_t>(requestedBytes),
+        (uint32_t)outcome, (uint32_t)trigger, (uint32_t)retry,
+        t_trackingHistory.collected, (uint64_t)Start(), (uint64_t)requestedBytes,
         data.allocationProgress, data.usableBefore, data.usableAfter,
         data.occupancyBefore, data.occupancyAfter, data.escapedBytesBefore, data.escapedBytesAfter, data.durationNs);
 }

@@ -332,6 +332,10 @@ private:
 
     volatile int m_ccHelpersNum;
 
+    // The start sequence of the GC whose concurrent phase a worker polls for more work and for the completion, or 0.
+    // (see ConcurrentWorkerFn)
+    volatile size_t m_ccPollingGc;
+
     int m_syncBlockCacheScanDone;
 
     int m_condemnedGeneration;
@@ -431,16 +435,18 @@ private:
 
     GCGate m_workerGate;
 
-    // Idle workers poll this while spinning. Keep it on a cache line of its own, away from the counters
-    // below, which are updated with interlocked operations. (the next field starts a new line)
+    // Worker pool coordination state packed into one cache-line-isolated 64-bit word so transitions
+    // across counters and gate flags are atomic:
+    //   bits  0..14: active workers (running m_activeWorkerFn; blocking phases wait for this to reach 0)
+    //   bits 15..29: spinning workers (polling m_workerState; invites skip WakeOne while non-zero)
+    //   bits 30..44: busy-inactive workers (spawning, poller yielding, or worker running the blocking stage)
+    //   bits 45..59: total registered worker threads
+    //   bit  60:     gate signaled (an invite is pending)
+    //   bit  61:     worker woken (a wake is in flight on m_workerGate)
     DECLSPEC_ALIGN(Satori::WIDE_CACHE_GRANULARITY)
-    volatile int m_gateSignaled;
+    volatile size_t m_workerState;
 
     DECLSPEC_ALIGN(Satori::WIDE_CACHE_GRANULARITY)
-    volatile int m_workerWoken;
-    volatile int m_activeWorkers;
-    volatile int m_totalWorkers;
-
     void(SatoriRecycler::* volatile m_activeWorkerFn)();
 
     int64_t m_noWorkSince;
@@ -664,15 +670,108 @@ private:
     template <bool isConservative>
     static void MarkFnConcurrent(PTR_PTR_Object ppObject, ScanContext* sc, uint32_t flags);
 
+    static_assert(sizeof(size_t) == 8, "Satori requires 64-bit size_t");
+    static constexpr int WORKER_COUNT_BITS = 15;
+    static constexpr size_t WORKER_COUNT_MASK = ((size_t)1 << WORKER_COUNT_BITS) - 1;
+    static constexpr int WORKER_ACTIVE_SHIFT = 0;
+    static constexpr int WORKER_SPINNING_SHIFT = WORKER_COUNT_BITS;
+    static constexpr int WORKER_BUSY_INACTIVE_SHIFT = WORKER_COUNT_BITS * 2;
+    static constexpr int WORKER_TOTAL_SHIFT = WORKER_COUNT_BITS * 3;
+
+    static constexpr size_t WORKER_ONE_ACTIVE = (size_t)1 << WORKER_ACTIVE_SHIFT;
+    static constexpr size_t WORKER_ONE_SPINNER = (size_t)1 << WORKER_SPINNING_SHIFT;
+    static constexpr size_t WORKER_ONE_BUSY_INACTIVE = (size_t)1 << WORKER_BUSY_INACTIVE_SHIFT;
+    static constexpr size_t WORKER_ONE_TOTAL = (size_t)1 << WORKER_TOTAL_SHIFT;
+    static constexpr size_t WORKER_STATE_SIGNALED = (size_t)1 << (WORKER_COUNT_BITS * 4);
+    static constexpr size_t WORKER_STATE_WOKEN = (size_t)1 << (WORKER_COUNT_BITS * 4 + 1);
+    static constexpr size_t WORKER_VALID_BITS = ((size_t)1 << (WORKER_COUNT_BITS * 4 + 2)) - 1;
+
+    FORCEINLINE static int WorkerActive(size_t state)
+    {
+        return (int)((state >> WORKER_ACTIVE_SHIFT) & WORKER_COUNT_MASK);
+    }
+
+    FORCEINLINE static int WorkerSpinning(size_t state)
+    {
+        return (int)((state >> WORKER_SPINNING_SHIFT) & WORKER_COUNT_MASK);
+    }
+
+    FORCEINLINE static int WorkerBusyInactive(size_t state)
+    {
+        return (int)((state >> WORKER_BUSY_INACTIVE_SHIFT) & WORKER_COUNT_MASK);
+    }
+
+    FORCEINLINE static int WorkerTotal(size_t state)
+    {
+        return (int)((state >> WORKER_TOTAL_SHIFT) & WORKER_COUNT_MASK);
+    }
+
+    // Workers that can pick up an invite without spawning a new thread: spinners and waiters on m_workerGate.
+    FORCEINLINE static int WorkerAvailable(size_t state)
+    {
+        return WorkerTotal(state) - WorkerActive(state) - WorkerBusyInactive(state);
+    }
+
+    FORCEINLINE static void ValidateWorkerState(size_t state)
+    {
+        _ASSERTE((state & ~WORKER_VALID_BITS) == 0);
+        _ASSERTE(WorkerSpinning(state) <= WorkerAvailable(state));
+    }
+
+    FORCEINLINE int ActiveWorkers()
+    {
+        return WorkerActive(VolatileLoad(&m_workerState));
+    }
+
+    FORCEINLINE size_t AdjustWorkerState(size_t delta)
+    {
+        size_t prev = Interlocked::ExchangeAdd64(&m_workerState, delta);
+        ValidateWorkerState(prev);
+        ValidateWorkerState(prev + delta);
+        return prev;
+    }
+
+    FORCEINLINE bool TryUpdateWorkerState(size_t next, size_t& state)
+    {
+        ValidateWorkerState(state);
+        ValidateWorkerState(next);
+        size_t prev = Interlocked::CompareExchange(&m_workerState, next, state);
+        if (prev == state)
+        {
+            return true;
+        }
+
+        ValidateWorkerState(prev);
+        state = prev;
+        return false;
+    }
+
+    FORCEINLINE bool TryClaimSpinningInvite(size_t& state)
+    {
+        _ASSERTE(WorkerSpinning(state) > 0);
+        while (state & WORKER_STATE_SIGNALED)
+        {
+            size_t next = (state - WORKER_ONE_SPINNER + WORKER_ONE_ACTIVE) & ~WORKER_STATE_SIGNALED;
+            if (TryUpdateWorkerState(next, state))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     static void WorkerThreadMainLoop(void* param);
     int MaxWorkers();
     int64_t HelpQuantumTimeStampTicks();
     int64_t HelpQuantumOsTicks();
     void AskForHelp();
+    void AskForHelpAll();
+    void AskForHelpCore(bool wakeAll);
     void MaybeAskForHelpOnce(bool& askedForHelp);
     void RunWithHelp(void(SatoriRecycler::* method)());
-    bool HelpOnceCore(bool minQuantum);
-    bool HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority);
+    bool HelpOnceCore(bool minQuantum, bool* pScannedStacks = nullptr, bool* pWaitingForDh = nullptr);
+    bool HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority, bool& scannedStacks, bool& waitingForDh);
 
     void PushToEphemeralQueues(SatoriRegion* region);
     void PushNurseryRegion(SatoriShardedRegionQueue* queue, SatoriRegion* region);
@@ -709,14 +808,14 @@ private:
     bool DrainMarkQueuesConcurrentCore(SatoriWorkChunk* srcChunk, int64_t deadline);
 
     bool HasDirtyCards();
-    bool CleanCardsConcurrent(int64_t deadline);
-    template <bool recording>
+    bool CleanCardsConcurrent(int64_t deadline, bool claiming = true);
+    template <bool recording, bool claiming>
     bool CleanCardsConcurrentCore(int64_t deadline);
     void CleanCards();
     template <bool recording>
     void CleanCardsCore();
     bool MarkHandles(int64_t deadline = 0);
-    bool MarkDependentHandlesConcurrent(int64_t deadline);
+    bool MarkDependentHandlesConcurrent(int64_t deadline, bool* pWaitingForDh = nullptr);
     static void MarkDhSecondaryConcurrent(PTR_PTR_Object ppPrimary, PTR_PTR_Object ppSecondary, ScanContext* sc);
     void ShortWeakPtrScan();
     void ShortWeakPtrScanWorker();

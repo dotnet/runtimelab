@@ -322,6 +322,6 @@ size_t SatoriFinalizationQueue::Count()
     size_t deq = VolatileLoadWithoutBarrier(&m_dequeue);
     // The consumer may pass the sampled enqueue position. Do not report unsigned underflow.
     // The difference can equal the full capacity, so the slot-index mask must not be applied.
-    ptrdiff_t count = static_cast<ptrdiff_t>(enq - deq);
-    return count > 0 ? static_cast<size_t>(count) : 0;
+    ptrdiff_t count = (ptrdiff_t)(enq - deq);
+    return count > 0 ? (size_t)count : 0;
 }

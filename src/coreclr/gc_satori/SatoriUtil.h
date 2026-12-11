@@ -160,6 +160,9 @@ namespace Satori
     static const int BYTES_PER_CARD_GROUP = REGION_SIZE_GRANULARITY / 2;
     static const int CARD_BYTES_IN_CARD_GROUP = Satori::BYTES_PER_CARD_GROUP / BYTES_PER_CARD_BYTE;
 
+    // concurrent card cleaning that does not claim card groups cleans at most this many cards between deadline checks.
+    static const size_t NONCLAIMING_CARD_RUN = 16;
+
     // The cards of a granule are a slice of the card table of its page: 4 KB, at the granule's index times this from the start of the page.
     // The slices of the granules of the card table itself hold the page's header, the metadata, and are always committed.
     static const size_t CARD_SLICE_SIZE = REGION_SIZE_GRANULARITY / BYTES_PER_CARD_BYTE;

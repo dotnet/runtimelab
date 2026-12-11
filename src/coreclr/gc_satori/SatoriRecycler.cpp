@@ -221,10 +221,7 @@ private:
 bool SatoriRecycler::Initialize(SatoriHeap* heap)
 {
     new (&m_workerGate) GCGate();
-    m_gateSignaled = 0;
-    m_workerWoken = 0;
-    m_activeWorkers= 0;
-    m_totalWorkers = 0;
+    m_workerState = 0;
 
     m_noWorkSince = 0;
 
@@ -347,6 +344,7 @@ bool SatoriRecycler::Initialize(SatoriHeap* heap)
     m_ccStackMarkState = CC_MARK_STATE_NONE;
     m_ccStackMarkingThreadsNum = 0;
     m_reusableFilterThreadsNum = 0;
+    m_ccPollingGc = 0;
 #if _DEBUG
     m_conservativeScans = 0;
 #endif
@@ -387,7 +385,10 @@ void SatoriRecycler::ShutDown()
 void SatoriRecycler::WorkerThreadMainLoop(void* param)
 {
     SatoriRecycler* recycler = (SatoriRecycler*)param;
-    Interlocked::Increment(&recycler->m_activeWorkers);
+
+    // AskForHelpCore counted this thread in total and busyInactive while spawning it.
+    // Move into active so initial entry and turnaround after work share the same path.
+    recycler->AdjustWorkerState(WORKER_ONE_ACTIVE - WORKER_ONE_BUSY_INACTIVE);
 
     // workers run at a higher priority in blocking phases. The priority is switched lazily, when released into a different phase.
     bool boosted = false;
@@ -395,12 +396,22 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
 
     for (;;)
     {
-        Interlocked::Decrement(&recycler->m_activeWorkers);
+        size_t state = VolatileLoad(&recycler->m_workerState);
+        while (state & WORKER_STATE_SIGNALED)
+        {
+            if (recycler->TryUpdateWorkerState(state & ~WORKER_STATE_SIGNALED, state))
+            {
+                goto released;
+            }
+        }
+
+        // Transition directly from active to spinning. While spinning > 0, invites do not wake sleeping workers.
+        recycler->AdjustWorkerState(WORKER_ONE_SPINNER - WORKER_ONE_ACTIVE);
 
         for (;;)
         {
-            if (recycler->m_gateSignaled &&
-               Interlocked::CompareExchange(&recycler->m_gateSignaled, 0, 1) == 1)
+            state = VolatileLoad(&recycler->m_workerState);
+            if (recycler->TryClaimSpinningInvite(state))
             {
                 goto released;
             }
@@ -422,7 +433,7 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
 
             // We do not know how long YieldProcessor takes, it varies a lot between hardware.
             // Start with a short batch and keep doubling it, but only while batches take less than a microsecond.
-            // After that the batch stays the same, so the clock is read about once per microsecond
+            // After that the batch stays the same, so the worker state and clock are read about once per microsecond
             // and we overshoot the limit by no more than one batch.
             int i = 1;
             int64_t now;
@@ -432,12 +443,12 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
                 while (--j > 0)
                 {
                     YieldProcessor();
+                }
 
-                    if (recycler->m_gateSignaled &&
-                        Interlocked::CompareExchange(&recycler->m_gateSignaled, 0, 1) == 1)
-                    {
-                        goto released;
-                    }
+                state = VolatileLoad(&recycler->m_workerState);
+                if (recycler->TryClaimSpinningInvite(state))
+                {
+                    goto released;
                 }
 
                 now = minipal_hires_ticks();
@@ -456,22 +467,84 @@ void SatoriRecycler::WorkerThreadMainLoop(void* param)
             }
             while (now < limit);
 
+            // Stop counting as spinning only if the gate is still not signaled; otherwise claim the invite.
+            state = VolatileLoad(&recycler->m_workerState);
+            for (;;)
+            {
+                if (recycler->TryClaimSpinningInvite(state))
+                {
+                    goto released;
+                }
+
+                if (recycler->TryUpdateWorkerState(state - WORKER_ONE_SPINNER, state))
+                {
+                    break;
+                }
+            }
+
             // Wait returns true if was woken up.
             if (!recycler->m_workerGate.TimedWait(10000))
             {
-                // we timed out (very rare case)
-                // we did not consume the wake, but there could be no more workers sleeping.
-                Interlocked::Decrement(&recycler->m_totalWorkers);
-                return;
+                // We timed out without consuming a wake. If an invite is pending and no other worker is available
+                // to take it (within MaxWorkers), claim it instead of retiring; otherwise unregister and exit.
+                int maxWorkers = -1;
+                state = VolatileLoad(&recycler->m_workerState);
+                for (;;)
+                {
+                    _ASSERTE(WorkerAvailable(state) >= 1);
+                    bool claim = false;
+                    if ((state & WORKER_STATE_SIGNALED) && WorkerAvailable(state) == 1)
+                    {
+                        if (maxWorkers < 0)
+                        {
+                            maxWorkers = recycler->MaxWorkers();
+                        }
+
+                        claim = WorkerTotal(state) <= maxWorkers;
+                    }
+
+                    size_t next = claim ?
+                        (state + WORKER_ONE_ACTIVE) & ~WORKER_STATE_SIGNALED :
+                        state - WORKER_ONE_TOTAL;
+                    if (recycler->TryUpdateWorkerState(next, state))
+                    {
+                        if (claim)
+                        {
+                            goto released;
+                        }
+
+                        return;
+                    }
+                }
             }
 
-            // if there is a wake, clear it as it may no longer wake anything
-            Interlocked::And(&recycler->m_workerWoken, 0);
+            // Acknowledge any pending wake; claim the gate immediately if signaled, or re-enter spinning.
+            state = VolatileLoad(&recycler->m_workerState);
+            for (;;)
+            {
+                _ASSERTE(WorkerAvailable(state) >= 1);
+                if (!(state & (WORKER_STATE_SIGNALED | WORKER_STATE_WOKEN)))
+                {
+                    recycler->AdjustWorkerState(WORKER_ONE_SPINNER);
+                    break;
+                }
+
+                bool claim = (state & WORKER_STATE_SIGNALED) != 0;
+                size_t next = (state & ~(WORKER_STATE_WOKEN | WORKER_STATE_SIGNALED)) +
+                    (claim ? WORKER_ONE_ACTIVE : WORKER_ONE_SPINNER);
+                if (recycler->TryUpdateWorkerState(next, state))
+                {
+                    if (claim)
+                    {
+                        goto released;
+                    }
+
+                    break;
+                }
+            }
         }
 
     released:
-        Interlocked::Increment(&recycler->m_activeWorkers);
-
         bool blocking = recycler->IsBlockingPhase();
         if (blocking != boosted)
         {
@@ -953,7 +1026,7 @@ int64_t SatoriRecycler::HelpQuantumOsTicks()
                 6); // 15 usec
 }
 
-bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority)
+bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prepPriority, bool& scannedStacks, bool& waitingForDh)
 {
 
     if (m_ccStackMarkState == CC_MARK_STATE_MARKING)
@@ -961,6 +1034,7 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prep
         _ASSERTE(IsBarrierConcurrent());
         // help with marking stacks and f-queue, this is urgent since EE is stopped for this.
         BlockingMarkForConcurrentImpl();
+        scannedStacks = true;
     }
 
     int64_t timeStamp = SatoriUtil::GetTimeStamp();
@@ -1034,7 +1108,8 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prep
     // Handles are claimed per partition and cards per group - neither has an inner deadline,
     // so an app thread may overshoot its quantum. Only low latency cares: otherwise a
     // compacting blocking GC dwarfs anything an app thread might overshoot here.
-    bool canTakeBigChunks = IsWorkerThread() || m_activeWorkers == 0 || !IsLowLatencyMode();
+    // (while workers are active, low latency app threads help with card cleaning in short runs, see below)
+    bool canTakeBigChunks = IsWorkerThread() || ActiveWorkers() == 0 || !IsLowLatencyMode();
 
     if (canTakeBigChunks)
     {
@@ -1096,8 +1171,13 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prep
     {
         if (!canTakeBigChunks)
         {
-            // the cleaning still has to happen, we just may not be the one doing it
-            DrainMarkQueuesConcurrent(nullptr, deadline);
+            // help with cleaning in short runs, without claiming any groups.
+            // the claimers will complete the cleaning, we just may not be one of them.
+            if (!CleanCardsConcurrent(deadline, /* claiming */ false))
+            {
+                DrainMarkQueuesConcurrent(nullptr, deadline);
+            }
+
             return true;
         }
 
@@ -1107,7 +1187,7 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prep
         }
 
         // the cleaning has marked what it could, which makes more primaries reachable
-        if (MarkDependentHandlesConcurrent(deadline))
+        if (MarkDependentHandlesConcurrent(deadline, &waitingForDh))
         {
             return true;
         }
@@ -1122,7 +1202,7 @@ bool SatoriRecycler::HelpOnceCoreInner(bool minQuantum, bool& ranPrep, int& prep
         !m_concurrentCardsDone;
 }
 
-bool SatoriRecycler::HelpOnceCore(bool minQuantum)
+bool SatoriRecycler::HelpOnceCore(bool minQuantum, bool* pScannedStacks, bool* pWaitingForDh)
 {
     if (m_condemnedGeneration == 0)
     {
@@ -1143,15 +1223,27 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
     // set if this thread drives the marking of stacks, see BlockingMarkForConcurrent
     bool ranPrep = false;
     int prepPriority = 0;
+    bool scannedStacks = false;
+    bool waitingForDh = false;
 
     if (moreWork && m_concurrentCleaningState != CC_CLEAN_STATE_WAIT_FOR_HELPERS)
     {
         Interlocked::Increment(&m_ccHelpersNum);
         if (m_concurrentCleaningState != CC_CLEAN_STATE_WAIT_FOR_HELPERS)
         {
-            moreWork = HelpOnceCoreInner(minQuantum, ranPrep, prepPriority);
+            moreWork = HelpOnceCoreInner(minQuantum, ranPrep, prepPriority, scannedStacks, waitingForDh);
         }
         Interlocked::Decrement(&m_ccHelpersNum);
+    }
+
+    if (pScannedStacks != nullptr)
+    {
+        *pScannedStacks = scannedStacks;
+    }
+
+    if (pWaitingForDh != nullptr)
+    {
+        *pWaitingForDh = waitingForDh;
     }
 
     if (!moreWork)
@@ -1198,10 +1290,14 @@ bool SatoriRecycler::HelpOnceCore(bool minQuantum)
             m_ccDhRound = 0;
             m_ccDhFinished = 0;
             m_ccDhMarked = 0;
-            m_ccDhNext = SatoriHandlePartitioner::PartitionCount();
+            m_ccDhNext = SatoriHandlePartitioner::PartitionCount() + 1;
             m_ccDhState = CC_DH_STATE_IDLE;
             // Publish the ticket before a helper can start cleaning.
             VolatileStore((int*)&m_concurrentCleaningState, (int)CC_CLEAN_STATE_CLEANING);
+            // The helpers that could not help while we waited for them have left and are likely asleep by now.
+            // App threads keep dirtying cards while we clean, so bring the workers in at once rather than one invite
+            // at a time. Those that find no work go back to sleep.
+            AskForHelpAll();
         }
     }
 
@@ -1249,7 +1345,7 @@ bool SatoriRecycler::HelpOnce(bool waitForGC)
     if (gcState != GC_STATE_NONE)
     {
         if (gcState == GC_STATE_CONCURRENT &&
-            (waitForGC || SatoriUtil::IsPacingEnabled() || m_activeWorkers == 0) &&
+            (waitForGC || SatoriUtil::IsPacingEnabled() || ActiveWorkers() == 0) &&
             m_condemnedGeneration != 0)
         {
             int64_t start = minipal_hires_ticks();
@@ -1258,6 +1354,12 @@ bool SatoriRecycler::HelpOnce(bool waitForGC)
             if (moreWork)
             {
                 m_noWorkSince = minipal_hires_ticks();
+
+                // We leave after a short quantum. If we leave work to share, make sure a worker comes for it.
+                if (!m_workList->IsEmpty())
+                {
+                    MaybeAskForHelp();
+                }
             }
             else
             {
@@ -1304,26 +1406,118 @@ bool SatoriRecycler::HelpOnce(bool waitForGC)
     return moreWork;
 }
 
+// Concurrent work is shared through the work list and the helpers that make work available invite
+// others (see the callers of MaybeAskForHelp). Thus a worker that finds work keeps working here and
+// invites another worker only when it sees work to share, and a worker that cannot help now leaves.
+// It will be invited when there is work again.
+// The concurrent phase ends when helping sees no work for a while, so while the phase lasts, one
+// worker that finds no work stays and polls - until there is work again or the phase is over.
 void SatoriRecycler::ConcurrentWorkerFn()
 {
-    // workers have deadline too, just to come here and check the stage.
-    while (m_gcState == GC_STATE_CONCURRENT)
+    // Serve only the GC that we joined. This thread could run the blocking stage of this GC
+    // when it sees the concurrent work done, and another GC could start right after that.
+    size_t gcStartSequence = VolatileLoad(&m_gcStartSequence);
+    bool polling = false;
+
+    while (m_gcState == GC_STATE_CONCURRENT && VolatileLoad(&m_gcStartSequence) == gcStartSequence)
     {
-        if (HelpOnceCore(/*minQuantum*/ false))
+        bool scannedStacks = false;
+        bool waitingForDh = false;
+        if (HelpOnceCore(/*minQuantum*/ false, &scannedStacks, &waitingForDh))
         {
             m_noWorkSince = minipal_hires_ticks();
+
+            // Nobody can help while we wait for helpers to leave before cleaning.
+            // The helper that leaves last starts cleaning and invites helpers.
+            int cleaningState = m_concurrentCleaningState;
+            if (cleaningState == CC_CLEAN_STATE_WAIT_FOR_HELPERS ||
+                cleaningState == CC_CLEAN_STATE_SETTING_UP)
+            {
+                break;
+            }
+
+            if (!m_workList->IsEmpty())
+            {
+                MaybeAskForHelp();
+            }
+            else if ((waitingForDh &&
+                      VolatileLoad(&m_ccDhState) == CC_DH_STATE_SCANNING &&
+                      VolatileLoad(&m_ccDhNext) == SatoriHandlePartitioner::PartitionCount()) ||
+                     (scannedStacks && m_ccStackMarkState == CC_MARK_STATE_MARKING))
+            {
+                // Nothing left for this worker to claim right now: either another thread is
+                // finishing the last dependent-handle partition, or we have marked the stacks
+                // that we could claim and the prep thread will invite helpers on RestartEE.
+                break;
+            }
+
+            continue;
         }
-        else if (m_concurrentCleaningState == CC_CLEAN_STATE_NOT_READY)
+
+        int cleaningState = VolatileLoad(&m_concurrentCleaningState);
+        if (cleaningState == CC_CLEAN_STATE_CLEANING)
         {
-            // we saw no work available and may not be coming soon, so will exit.
-            // if more work is generated we will be invited back.
+            // Cleaning became runnable after HelpOnceCore looked - go back in and help.
+            continue;
+        }
+
+        if (cleaningState != CC_CLEAN_STATE_DONE)
+        {
+            // NOT_READY, WAIT_FOR_HELPERS, or SETTING_UP: nothing to do right now,
+            // and the thread that advances the phase invites helpers when work is ready.
             break;
         }
 
-        // past CC_CLEAN_STATE_NOT_READY stage we spin while GC_STATE_CONCURRENT - to check
-        // for more work or for completion condition.
-        MaybeAskForHelp();
-        break;
+        // In CC_CLEAN_STATE_DONE somebody needs to check for more work and for the completion
+        // condition while GC_STATE_CONCURRENT. One worker is enough for that.
+        // NB: the poller of the previous GC may not have let go yet - it could be the thread that ran the blocking stage
+        //     of that GC. Thus a worker claims polling for the GC that it serves, not just a flag.
+        //     GC start sequences only grow, so a claim for a later GC is never replaced with one for an earlier GC.
+        if (!polling)
+        {
+            size_t pollingGc = m_ccPollingGc;
+            while (pollingGc < gcStartSequence && VolatileLoad(&m_gcStartSequence) == gcStartSequence)
+            {
+                size_t observed = Interlocked::CompareExchange(&m_ccPollingGc, gcStartSequence, pollingGc);
+                if (observed == pollingGc)
+                {
+                    polling = true;
+                    break;
+                }
+
+                // the previous poller let go, or another worker claimed polling. Look again.
+                pollingGc = observed;
+            }
+
+            if (!polling)
+            {
+                break;
+            }
+        }
+
+        // The completion needs at least 62.5 usec without work, so a few microseconds between checks is often enough.
+        // Let a ready thread run meanwhile, if there is one on this CPU. App threads may need the CPU more than we do.
+        // We may not get the CPU back for a whole quantum then, so do not count as active while we yield - if another
+        // thread starts the blocking stage meanwhile, the blocking stage waits for the active workers to leave.
+        // We cannot take an invite while we yield either, so count as busy-inactive meanwhile.
+        // NB: the blocking stage changes the GC state before it waits for active workers, and we look at the state after
+        //     we count as active again. Both sides have full fences in between, thus either the blocking stage waits for us,
+        //     or we see the state change and leave without helping.
+        AdjustWorkerState(WORKER_ONE_BUSY_INACTIVE - WORKER_ONE_ACTIVE);
+        GCToOSInterface::YieldThread(0);
+        AdjustWorkerState(WORKER_ONE_ACTIVE - WORKER_ONE_BUSY_INACTIVE);
+
+        int64_t pollDeadline = minipal_hires_ticks() + m_osTicksPerMicro * 4;
+        while (m_gcState == GC_STATE_CONCURRENT && minipal_hires_ticks() < pollDeadline)
+        {
+            YieldProcessor();
+        }
+    }
+
+    if (polling)
+    {
+        // let go, unless a worker of a later GC has claimed polling already
+        Interlocked::CompareExchange(&m_ccPollingGc, (size_t)0, gcStartSequence);
     }
 }
 
@@ -1432,15 +1626,34 @@ bool SatoriRecycler::BlockingMarkForConcurrent(int* pPriority)
     {
         // The state is published by the CAS above, so filtering that starts from now on will
         // see it and do nothing. Wait for the ones already inside to leave before touching the
-        // queues. This is before suspending, so the wait is not a part of the pause.
+        // queues. A filterer leaves when its quantum runs out, after the region in hand, so the
+        // wait is normally short and is not a part of the pause.
+        // One that is still inside after 250 usec was likely preempted by app threads, which keep
+        // running until suspended. Suspend them to free the CPUs, then finish the wait.
+        int64_t spinDeadline = SatoriUtil::GetTimeStamp() + (m_timeStampTicksPerMilli >> 2);
+        int spins = 0;
         while (m_reusableFilterThreadsNum)
         {
             YieldProcessor();
+            if ((++spins & 127) == 0 && (SatoriUtil::GetTimeStamp() - spinDeadline) > 0)
+            {
+                break;
+            }
         }
 
         size_t blockingStart = minipal_hires_ticks();
         int priority = SatoriUtil::BoostCurrentThreadPriority();
         GCToEEInterface::SuspendEE(SUSPEND_FOR_GC_PREP);
+
+        // This thread may run at a raised priority now. Let a filterer that is ready on this CPU have it.
+        while (m_reusableFilterThreadsNum)
+        {
+            YieldProcessor();
+            if ((++spins & 127) == 0)
+            {
+                GCToOSInterface::YieldThread(0);
+            }
+        }
 
         // The barrier became concurrent while EE was running. EE is suspended now anyway, so let it switch to
         // a barrier that assumes concurrent marking rather than checks the barrier state.
@@ -1455,8 +1668,12 @@ bool SatoriRecycler::BlockingMarkForConcurrent(int* pPriority)
         m_reusableRegionsAlternate = leftovers;
 
         // signal to everybody to start marking roots
+        // NB: not MaybeAskForHelp - the helpers that left while EE was suspending may still count as active.
         VolatileStore((int*)&m_ccStackMarkState, CC_MARK_STATE_MARKING);
-        MaybeAskForHelp();
+        if (m_activeWorkerFn)
+        {
+            AskForHelp();
+        }
 
         // mark demoted regions if any attached to thread contexts
         MarkContext c(this);
@@ -1492,6 +1709,14 @@ bool SatoriRecycler::BlockingMarkForConcurrent(int* pPriority)
 
         GCToEEInterface::RestartEE(false);
 
+        // Helpers leave when they have marked the stacks that they could claim.
+        // Invite them back if the roots that we found are still waiting to be marked through.
+        // NB: not MaybeAskForHelp - the helpers that are leaving may still count as active.
+        if (!m_workList->IsEmpty() && m_activeWorkerFn)
+        {
+            AskForHelp();
+        }
+
         // Not restoring the priority yet. The cleaning cannot start while we count as a helper, and the app threads
         // that were just restarted would preempt us, often for a scheduler quantum.
         *pPriority = priority;
@@ -1516,12 +1741,12 @@ int SatoriRecycler::MaxWorkers()
         }
     }
 
-    return workerCount;
+    return min(workerCount, (int)WORKER_COUNT_MASK);
 }
 
 void SatoriRecycler::MaybeAskForHelp()
 {
-    if (m_activeWorkerFn && m_activeWorkers < MaxWorkers())
+    if (m_activeWorkerFn && ActiveWorkers() < MaxWorkers())
     {
         AskForHelp();
     }
@@ -1529,29 +1754,98 @@ void SatoriRecycler::MaybeAskForHelp()
 
 void SatoriRecycler::AskForHelp()
 {
-    if (!m_gateSignaled && Interlocked::CompareExchange(&m_gateSignaled, 1, 0) == 0)
+    AskForHelpCore(/* wakeAll */ false);
+}
+
+// Like MaybeAskForHelp, but wakes all sleeping workers rather than one, when a lot of work becomes available
+// at once and workers joining one at a time would be too slow. Workers that find no work go back to sleep.
+// NB: this is a handoff - the workers that left because they could not help may still count as active,
+//     so unlike MaybeAskForHelp this does not skip the invite when the active workers seem to be enough.
+void SatoriRecycler::AskForHelpAll()
+{
+    if (m_activeWorkerFn)
     {
-        // we signaled the gate, but need to make sure a worker will see it, even if all workers have gone to sleep.
-        // if there is no pending wake, lets wake one thread.
-        if (!m_workerWoken && Interlocked::CompareExchange(&m_workerWoken, 1, 0) == 0)
+        AskForHelpCore(/* wakeAll */ true);
+    }
+}
+
+void SatoriRecycler::AskForHelpCore(bool wakeAll)
+{
+    bool wakeOne = false;
+    bool createWorker = false;
+    int maxWorkers = -1;
+
+    size_t state = VolatileLoad(&m_workerState);
+    for (;;)
+    {
+        size_t next = state | WORKER_STATE_SIGNALED;
+        wakeOne = false;
+        createWorker = false;
+
+        int total = WorkerTotal(state);
+        int active = WorkerActive(state);
+        int spinning = WorkerSpinning(state);
+        int available = WorkerAvailable(state);
+
+        if (wakeAll)
         {
-            // wake can fold with other wakes, but the presence of wake ensures that something will wake up and check for work.
-            // except if a worker times out and exits, which is very rare, then we may have noone to wake.
-            m_workerGate.WakeOne();
+            next |= WORKER_STATE_WOKEN;
+        }
+        else if (!(state & (WORKER_STATE_SIGNALED | WORKER_STATE_WOKEN)) && spinning == 0 && available > 0)
+        {
+            // We are signaling the gate from 0 to 1 with no spinners and no wake already in flight,
+            // so the available workers are waiting on m_workerGate.
+            next |= WORKER_STATE_WOKEN;
+            wakeOne = true;
+        }
+
+        // If all registered workers are active, create another one up to MaxWorkers.
+        // NB: unlike available == 0, this ignores busy-inactive workers: the poller looks idle while it yields,
+        //     and so does a worker running the blocking stage. Neither is a reason to spawn another worker.
+        if (active == total)
+        {
+            if (maxWorkers < 0)
+            {
+                maxWorkers = MaxWorkers();
+            }
+
+            if (total < maxWorkers)
+            {
+                next += WORKER_ONE_TOTAL + WORKER_ONE_BUSY_INACTIVE;
+                createWorker = true;
+            }
+        }
+
+        if (next == state)
+        {
+            if (wakeAll)
+            {
+                MemoryBarrier();
+            }
+
+            break;
+        }
+
+        if (TryUpdateWorkerState(next, state))
+        {
+            break;
         }
     }
 
-    // if all workers are busy, make another one, up to a limit.
-    // if workers are spining/sleeping, we will not add more workers.
-    int totalWorkers = m_totalWorkers;
-    if (m_activeWorkers >= totalWorkers &&
-        totalWorkers < MaxWorkers() &&
-        Interlocked::CompareExchange(&m_totalWorkers, totalWorkers + 1, totalWorkers) == totalWorkers)
+    if (wakeAll)
+    {
+        m_workerGate.WakeAll();
+    }
+    else if (wakeOne)
+    {
+        m_workerGate.WakeOne();
+    }
+
+    if (createWorker)
     {
         if (!GCToEEInterface::CreateThread(WorkerThreadMainLoop, this, false, "Satori GC Worker Thread"))
         {
-            Interlocked::Decrement(&m_totalWorkers);
-            return;
+            AdjustWorkerState(0 - (WORKER_ONE_TOTAL + WORKER_ONE_BUSY_INACTIVE));
         }
     }
 }
@@ -1973,8 +2267,9 @@ void SatoriRecycler::BlockingCollectImpl()
     m_activeWorkerFn = nullptr;
     if (IsWorkerThread())
     {
-        // do not consider ourselves a worker to not wait forever when we need workers to leave.
-        Interlocked::Decrement(&m_activeWorkers);
+        // do not consider ourselves active to not wait forever when we need workers to leave.
+        // We still cannot take an invite, so a worker that times out must not leave it to us.
+        AdjustWorkerState(WORKER_ONE_BUSY_INACTIVE - WORKER_ONE_ACTIVE);
     }
     else
     {
@@ -1982,7 +2277,7 @@ void SatoriRecycler::BlockingCollectImpl()
         MemoryBarrier();
     }
 
-    while (m_activeWorkers > 0)
+    while (ActiveWorkers() > 0)
     {
         YieldProcessor();
     }
@@ -2098,7 +2393,7 @@ void SatoriRecycler::BlockingCollectImpl()
     {
         // interlocked because even though we saw no workers after m_activeWorkerFn was reset,
         // some delayed workers may later still come and look for work.
-        Interlocked::Increment(&m_activeWorkers);
+        AdjustWorkerState(WORKER_ONE_ACTIVE - WORKER_ONE_BUSY_INACTIVE);
     }
 
     m_gcCount[0]++;
@@ -2226,12 +2521,12 @@ void SatoriRecycler::RunWithHelp(void(SatoriRecycler::* method)())
     {
         (this->*method)();
         YieldProcessor();
-    } while (m_activeWorkers > 0);
+    } while (ActiveWorkers() > 0);
 
     m_activeWorkerFn = nullptr;
     // make sure everyone sees the new Fn before waiting for workers to drain.
     MemoryBarrier();
-    while (m_activeWorkers > 0)
+    while (ActiveWorkers() > 0)
     {
         // TUNING: are we wasting too many cycles here?
         //         should we find something more useful to do than mmpause,
@@ -2596,7 +2891,7 @@ bool SatoriRecycler::MarkDemotedAndDrainQueuesConcurrent(int64_t deadline)
 
     // Going through demoted could be contentious.
     // If there are workers, let workers do that.
-    if (IsWorkerThread() || m_activeWorkers == 0)
+    if (IsWorkerThread() || ActiveWorkers() == 0)
     {
         // in blocking case we go through demoted together with marking all stacks
         // in concurrent case we do it here, since going through demoted does not need EE stopped.
@@ -2636,6 +2931,12 @@ bool SatoriRecycler::MarkDemotedInReusableConcurrent(int64_t deadline)
     _ASSERTE(deadline > 0);
 
     if (!IsWorkerThread())
+    {
+        return false;
+    }
+
+    // Once prep has started, there is nothing to do here. Do not touch the count then - prep is polling it.
+    if (m_ccStackMarkState != CC_MARK_STATE_NONE)
     {
         return false;
     }
@@ -3475,12 +3776,22 @@ int64_t SatoriRecycler::GlobalGcIndex()
 
 struct ConcurrentCardsRestart
 {
-    int64_t gcId;
+    // which GC and which kind of walk the state belongs to
+    int64_t walkId;
     SatoriPage* page;
+    size_t mapIndex;
     size_t ii;
     size_t rndOffset;
+    // only cleaning without claiming stops within a group and keeps track of its pass.
+    size_t j;
+    bool passDone;
 };
 
+// Concurrent marking through cards and both kinds of concurrent cleaning share the restart state, each with its own walkId.
+// A walk that finds the state of another walk starts over. Positions are not interchangeable: claiming advances the ticket
+// of a page once it is past all groups of the page, thus it must not continue from where cleaning without claiming stopped.
+// Starting over is rare. Marking is done before cleaning starts, and a thread switches between cleaning with and without
+// claiming only when GC workers join or leave.
 thread_local
 ConcurrentCardsRestart t_concurrentCardState;
 
@@ -3490,15 +3801,16 @@ bool SatoriRecycler::MarkThroughCardsConcurrent(int64_t deadline)
     bool revisit = false;
 
     // Use Gen1 count to identify the current GC. Not Gen0 as that could be changing concurrently.
-    // Multiply by 2 to not intersect with concurrent card cleaner, which uses the same restart state.
-    int64_t gcId = m_gcCount[1] * 2;
+    // Multiply by 3 to not intersect with concurrent card cleaning, which uses the same restart state.
+    int64_t walkId = m_gcCount[1] * 3;
     ConcurrentCardsRestart* pRestart = &t_concurrentCardState;
-    if (pRestart->gcId != gcId)
+    if (pRestart->walkId != walkId)
     {
-        pRestart->gcId = gcId;
+        pRestart->walkId = walkId;
         pRestart->page = nullptr;
+        pRestart->mapIndex = SIZE_MAX;
         pRestart->ii = 0;
-        pRestart->rndOffset = ThreadSpecificNumber(gcId);
+        pRestart->rndOffset = ThreadSpecificNumber(walkId);
     }
 
     m_heap->ForEachPageUntil(
@@ -3715,9 +4027,35 @@ bool SatoriRecycler::MarkThroughCardsConcurrent(int64_t deadline)
     return revisit;
 }
 
-template <bool recording>
+// Returns true if timed out, with possibly more to clean.
+// Claiming cleaners advance the tickets of the groups and pages that they visit. Cleaning is complete once all are advanced.
+// Cleaning without claiming is a help in short runs, for app threads that should not overshoot their quantum by much.
+// It cleans what it finds in groups that are not claimed yet, but leaves the groups for the claimers to advance.
+// Not claiming, it cannot tell from the tickets what it has visited, thus it makes one pass and continues where it stopped.
+template <bool recording, bool claiming>
 bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
 {
+    // Use Gen1 count to identify the current GC. Not Gen0 as that could be changing concurrently.
+    // Multiply by 3 and add 1 or 2 to not intersect with concurrent marking or with the other kind of cleaning,
+    // which use the same restart state.
+    int64_t walkId = m_gcCount[1] * 3 + (claiming ? 1 : 2);
+    ConcurrentCardsRestart* pRestart = &t_concurrentCardState;
+    if (pRestart->walkId != walkId)
+    {
+        pRestart->walkId = walkId;
+        pRestart->page = nullptr;
+        pRestart->mapIndex = SIZE_MAX;
+        pRestart->ii = 0;
+        pRestart->rndOffset = ThreadSpecificNumber(walkId);
+        pRestart->j = 0;
+        pRestart->passDone = false;
+    }
+
+    if (!claiming && pRestart->passDone)
+    {
+        return false;
+    }
+
     SatoriWorkChunk* dstChunk = nullptr;
     bool revisit = false;
 
@@ -3727,20 +4065,13 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
     // does not change during a GC. a local copy is not reloaded from the recycler for every reference.
     const int condemnedGeneration = m_condemnedGeneration;
 
-    // Use Gen1 count to identify the current GC. Not Gen0 as that could be changing concurrently.
-    // Multiply by 2 and add 1 to not intersect with concurrent marking, which uses the same restart state.
-    int64_t gcId = m_gcCount[1] * 2 + 1;
-    ConcurrentCardsRestart* pRestart = &t_concurrentCardState;
-    if (pRestart->gcId != gcId)
-    {
-        pRestart->gcId = gcId;
-        pRestart->page = nullptr;
-        pRestart->ii = 0;
-        pRestart->rndOffset = ThreadSpecificNumber(gcId);
-    }
+    // when not claiming, resume directly from the map index where the previous assist stopped.
+    size_t startMapIndex = claiming ? SIZE_MAX : pRestart->mapIndex;
+    size_t skipped = 0;
 
     m_heap->ForEachPageUntil(
-        [&](SatoriPage* page)
+        startMapIndex,
+        [&](SatoriPage* page, size_t mapIndex)
         {
             int8_t pageState = page->CardState();
             // visit and advance all non-blank pages/groups, not just dirty as that would leave remembered for nonconcurrent visit.
@@ -3752,6 +4083,22 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                 uint8_t currentScanTicket = GetCardScanTicket();
                 if (page->ScanTicket() == currentScanTicket)
                 {
+                    if (!claiming && (skipped += 8) >= 128)
+                    {
+                        skipped = 0;
+                        _ASSERTE(deadline != 0);
+                        if (SatoriUtil::GetTimeStamp() - deadline > 0)
+                        {
+                            if (mapIndex > 1)
+                            {
+                                pRestart->mapIndex = mapIndex - 1;
+                                revisit = true;
+                            }
+
+                            return true;
+                        }
+                    }
+
                     // this is not a timeout, continue to next page
                     return false;
                 }
@@ -3764,17 +4111,38 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                 // if restarting with the same page, continue with the last ii and offset
                 size_t offset = pRestart->rndOffset % groupCount;
                 size_t ii = pRestart->ii;
+                // and, when not claiming, with the card where the group was left
+                size_t restartCard = claiming ? 0 : pRestart->j;
                 if (pRestart->page != page)
                 {
                     // it is a new page
                     pRestart->page = page;
+                    pRestart->mapIndex = mapIndex;
                     ii = 0;
+                    restartCard = 0;
                 }
 
                 while (ii < groupCount)
                 {
+                    if (!claiming && ++skipped >= 128)
+                    {
+                        skipped = 0;
+                        _ASSERTE(deadline != 0);
+                        if (SatoriUtil::GetTimeStamp() - deadline > 0)
+                        {
+                            pRestart->ii = ii;
+                            pRestart->j = restartCard;
+                            revisit = true;
+                            return true;
+                        }
+                    }
+
                     size_t i = SatoriUtil::WrapIndex(ii + offset, groupCount);
                     ii++;
+
+                    // only the first group continues from a card
+                    size_t firstCard = restartCard;
+                    restartCard = 0;
 
                     int8_t groupState = page->CardGroupState(i);
                     // visit and advance all non-blank GROUPS, not just dirty as we must advance remembered as well.
@@ -3786,13 +4154,16 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                             continue;
                         }
 
-                        // claim the group as complete, now it is ours
-                        page->CardGroupScanTicket(i) = currentScanTicket;
+                        if (claiming)
+                        {
+                            // claim the group as complete, now it is ours
+                            page->CardGroupScanTicket(i) = currentScanTicket;
+                        }
 
                         // Unlike marking we do not have to actually clean cards or commit to finish anything.
                         // The blocking cleaner does not use tickets for completion and will deal with what we might miss here.
                         // For our completion tracking we need to ensure that all non-blank gen2 groups advance
-                        // and we have just done that for this group.
+                        // and claiming has just done that for this group.
                         // Other than that we would like to make a good effort at cleaning cards if the group is dirty.
                         // The race with dirtying is obviously unavoidable, but unimportant here.
                         if (groupState != Satori::CardState::DIRTY)
@@ -3804,6 +4175,7 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                         //     that is correct, but redundant. We could claim using interlocked operation
                         //     and avoid that, but such collisions appear to be too rare to worry about.
                         //     It may be worth watching this in the future though.
+                        //     Cleaning without claiming may overlap with others in the same way.
 
                         // NB: It is safe to get a region even if region map may be changing because
                         //    a region with remembered/dirty marks must be there and cannot be destroyed.
@@ -3852,7 +4224,7 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
 
                         _ASSERTE(Satori::CardState::DIRTY == (int8_t)0x04);
                         const size_t dirtyBits = 0x0404040404040404;
-                        for (size_t j = 0; j < Satori::CARD_BYTES_IN_CARD_GROUP; j++)
+                        for (size_t j = firstCard; j < Satori::CARD_BYTES_IN_CARD_GROUP; j++)
                         {
                             // cards are often sparsely set, if j is aligned, check if any card in entire size_t is dirty
                             if (((j & (sizeof(size_t) - 1)) == 0) && (*((size_t*)&cards[j]) & dirtyBits) == 0)
@@ -3867,12 +4239,16 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                                 continue;
                             }
 
+                            size_t runEnd = claiming ?
+                                Satori::CARD_BYTES_IN_CARD_GROUP :
+                                min(j + Satori::NONCLAIMING_CARD_RUN, (size_t)Satori::CARD_BYTES_IN_CARD_GROUP);
+
                             size_t start = page->LocationForCard(&cards[j]);
                             do
                             {
                                 // clean the card since it is going to be visited and marked through.
                                 cards[j++] = resetValue;
-                            } while (j < Satori::CARD_BYTES_IN_CARD_GROUP && cards[j] == Satori::CardState::DIRTY);
+                            } while (j < runEnd && cards[j] == Satori::CardState::DIRTY);
 
                             size_t end = page->LocationForCard(&cards[j]);
                             size_t objLimit = min(end, region->Start() + Satori::REGION_SIZE_GRANULARITY);
@@ -3955,6 +4331,22 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                                 o = (SatoriObject*)(o->Start() + size);
                                 hint = o;
                             }
+
+                            if (!claiming)
+                            {
+                                _ASSERTE(deadline != 0);
+                                if (SatoriUtil::GetTimeStamp() - deadline > 0)
+                                {
+                                    // timed out, the rest of this group could have more to clean.
+                                    pRestart->ii = ii - 1;
+                                    pRestart->j = j;
+                                    revisit = true;
+                                    return true;
+                                }
+
+                                // the run could be cut short before a dirty card, do not skip that card.
+                                j--;
+                            }
                         }
 
                         _ASSERTE(deadline != 0);
@@ -3962,19 +4354,70 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
                         {
                             // timed out, there could be more work
                             // save where we would restart if we see this page again
-                            pRestart->ii = ii;
-                            revisit = true;
+                            if (!claiming && ii >= groupCount)
+                            {
+                                if (mapIndex > 1)
+                                {
+                                    pRestart->mapIndex = mapIndex - 1;
+                                    revisit = true;
+                                }
+                            }
+                            else
+                            {
+                                pRestart->ii = ii;
+                                pRestart->j = 0;
+                                revisit = true;
+                            }
+
                             return true;
                         }
                     }
                 }
 
-                // All groups/cards are accounted in this page - either visited or claimed.
-                // No marking work is left here, set the ticket to indicate that.
-                page->ScanTicket() = currentScanTicket;
+                if (claiming)
+                {
+                    // All groups/cards are accounted in this page - either visited or claimed.
+                    // No marking work is left here, set the ticket to indicate that.
+                    page->ScanTicket() = currentScanTicket;
+                }
+            }
+            else if (!claiming && (skipped += 8) >= 128)
+            {
+                skipped = 0;
+                _ASSERTE(deadline != 0);
+                if (SatoriUtil::GetTimeStamp() - deadline > 0)
+                {
+                    if (mapIndex > 1)
+                    {
+                        pRestart->mapIndex = mapIndex - 1;
+                        revisit = true;
+                    }
+
+                    return true;
+                }
             }
 
             // not a timeout, continue iterating
+            return false;
+        },
+        [&](size_t nextMapIndex)
+        {
+            if (!claiming && ++skipped >= 128)
+            {
+                skipped = 0;
+                _ASSERTE(deadline != 0);
+                if (SatoriUtil::GetTimeStamp() - deadline > 0)
+                {
+                    if (nextMapIndex > 0)
+                    {
+                        pRestart->mapIndex = nextMapIndex;
+                        revisit = true;
+                    }
+
+                    return true;
+                }
+            }
+
             return false;
         }
     );
@@ -3984,14 +4427,27 @@ bool SatoriRecycler::CleanCardsConcurrentCore(int64_t deadline)
         m_workList->Push(dstChunk);
     }
 
+    if (!claiming && !revisit)
+    {
+        // went through all the pages, done for this GC.
+        pRestart->passDone = true;
+    }
+
     return revisit;
 }
 
-bool SatoriRecycler::CleanCardsConcurrent(int64_t deadline)
+bool SatoriRecycler::CleanCardsConcurrent(int64_t deadline, bool claiming)
 {
+    if (claiming)
+    {
+        return m_incrRecording ?
+            CleanCardsConcurrentCore<true, true>(deadline) :
+            CleanCardsConcurrentCore<false, true>(deadline);
+    }
+
     return m_incrRecording ?
-        CleanCardsConcurrentCore<true>(deadline) :
-        CleanCardsConcurrentCore<false>(deadline);
+        CleanCardsConcurrentCore<true, false>(deadline) :
+        CleanCardsConcurrentCore<false, false>(deadline);
 }
 
 void SatoriRecycler::MarkThroughCards()
@@ -4510,10 +4966,11 @@ bool SatoriRecycler::MarkHandles(int64_t deadline)
 // A secondary can make more primaries reachable, so the handles are scanned in rounds while a round finds something to mark,
 // up to CC_DH_ROUNDS. A round starts once what is marked so far is drained, and ends when all its partitions are scanned.
 // The blocking phase scans dependent handles as before. This only leaves less for it to mark.
-// The rounds do not invite helpers. Partitions are often tiny, and a helper that joins keeps spinning until the concurrent
-// phase ends (see ConcurrentWorkerFn). A round that marks a lot still invites when it publishes full work chunks.
+// The rounds do not invite helpers on start because partitions are often tiny; a round that marks
+// a lot invites when it publishes full work chunks. Surplus workers stand down once all partitions
+// of the round are claimed and the mark queue is empty.
 // Returns true if there is more work.
-bool SatoriRecycler::MarkDependentHandlesConcurrent(int64_t deadline)
+bool SatoriRecycler::MarkDependentHandlesConcurrent(int64_t deadline, bool* pWaitingForDh)
 {
     int state = VolatileLoad(&m_ccDhState);
     if (state == CC_DH_STATE_DONE)
@@ -4521,6 +4978,7 @@ bool SatoriRecycler::MarkDependentHandlesConcurrent(int64_t deadline)
         return false;
     }
 
+    int count = SatoriHandlePartitioner::PartitionCount();
     if (state == CC_DH_STATE_IDLE)
     {
         // what is marked so far makes the primaries reachable, so that is drained first
@@ -4529,70 +4987,101 @@ bool SatoriRecycler::MarkDependentHandlesConcurrent(int64_t deadline)
             return true;
         }
 
-        if (Interlocked::CompareExchange(&m_ccDhState, CC_DH_STATE_SCANNING, CC_DH_STATE_IDLE) != CC_DH_STATE_IDLE)
+        if (Interlocked::CompareExchange(&m_ccDhState, CC_DH_STATE_SCANNING, CC_DH_STATE_IDLE) == CC_DH_STATE_IDLE)
         {
-            return true;
+            _ASSERTE(m_ccDhNext == count + 1);
+            m_ccDhRound++;
+            m_ccDhFinished = 0;
+            m_ccDhMarked = 0;
+            // publishes the round fields above before another thread can claim a partition of the round
+            VolatileStore((int*)&m_ccDhNext, 0);
+            state = CC_DH_STATE_SCANNING;
         }
-
-        m_ccDhRound++;
-        m_ccDhFinished = 0;
-        m_ccDhMarked = 0;
-        // publishes the above to the threads that claim partitions
-        VolatileStore((int*)&m_ccDhNext, 0);
+        else
+        {
+            state = VolatileLoad(&m_ccDhState);
+            if (state == CC_DH_STATE_DONE)
+            {
+                return false;
+            }
+        }
     }
 
-    int count = SatoriHandlePartitioner::PartitionCount();
-    ScanContext sc;
-    sc.promotion = TRUE;
-    sc.concurrent = true;
-    MarkContext c = MarkContext(this);
-    sc._unused1 = &c;
-
-    while (true)
+    if (state == CC_DH_STATE_SCANNING)
     {
-        // a stale thread may claim a partition of a later round here, which is fine, the claim is all that is needed to scan it
-        int p = VolatileLoad(&m_ccDhNext);
-        if (p >= count)
-        {
-            break;
-        }
+        ScanContext sc;
+        sc.promotion = TRUE;
+        sc.concurrent = true;
+        MarkContext c = MarkContext(this);
+        sc._unused1 = &c;
 
-        if (Interlocked::CompareExchange(&m_ccDhNext, p + 1, p) != p)
+        while (true)
         {
-            continue;
-        }
+            // a stale thread may claim a partition of a later round here, which is fine, the claim is all that is needed to scan it
+            int p = VolatileLoad(&m_ccDhNext);
+            if (p >= count)
+            {
+                break;
+            }
 
-        size_t marked = c.m_marked;
-        sc.thread_number = p;
-        GCScan::GcDhConcurrentScan(MarkDhSecondaryConcurrent, m_condemnedGeneration, 2, &sc);
+            if (Interlocked::CompareExchange(&m_ccDhNext, p + 1, p) != p)
+            {
+                continue;
+            }
 
-        // what the partition marked is published before the round can end, so that the next round waits for it to be drained
-        if (c.m_WorkChunk != nullptr)
-        {
-            m_workList->Push(c.m_WorkChunk);
-            c.m_WorkChunk = nullptr;
-        }
+            size_t marked = c.m_marked;
+            sc.thread_number = p;
+            GCScan::GcDhConcurrentScan(MarkDhSecondaryConcurrent, m_condemnedGeneration, 2, &sc);
 
-        if (c.m_marked != marked)
-        {
-            Interlocked::ExchangeAdd64(&m_ccDhMarked, (int64_t)(c.m_marked - marked));
-        }
+            // what the partition marked is published before the round can end, so that the next round waits for it to be drained
+            if (c.m_WorkChunk != nullptr)
+            {
+                m_workList->Push(c.m_WorkChunk);
+                c.m_WorkChunk = nullptr;
+            }
 
-        if (Interlocked::Increment(&m_ccDhFinished) == count)
-        {
-            // the last partition of the round. Another round, if this one marked something.
-            bool another = m_ccDhMarked != 0 && m_ccDhRound < CC_DH_ROUNDS;
-            VolatileStore((int*)&m_ccDhState, (int)(another ? CC_DH_STATE_IDLE : CC_DH_STATE_DONE));
-        }
+            if (c.m_marked != marked)
+            {
+                Interlocked::ExchangeAdd64(&m_ccDhMarked, (int64_t)(c.m_marked - marked));
+            }
 
-        if (deadline && (SatoriUtil::GetTimeStamp() - deadline > 0))
-        {
-            break;
+            if (Interlocked::Increment(&m_ccDhFinished) == count)
+            {
+                // the last partition of the round. Another round, if this one marked something.
+                bool another = m_ccDhMarked != 0 && m_ccDhRound < CC_DH_ROUNDS;
+                if (another)
+                {
+                    // keep the next round unclaimable and distinct from an active fully-claimed round
+                    VolatileStore((int*)&m_ccDhNext, count + 1);
+                }
+
+                Interlocked::Exchange(&m_ccDhState, another ? CC_DH_STATE_IDLE : CC_DH_STATE_DONE);
+                if (!IsWorkerThread() && m_activeWorkerFn)
+                {
+                    // Surplus workers stand down while the last partition is scanned. If an app
+                    // thread finishes the round, invite a worker to run the next round or finish cleaning.
+                    AskForHelp();
+                }
+            }
+
+            if (deadline && (SatoriUtil::GetTimeStamp() - deadline > 0))
+            {
+                break;
+            }
         }
     }
 
     // help with what the round has marked, while it is still going on elsewhere
     DrainMarkQueuesConcurrent(nullptr, deadline);
+
+    if (pWaitingForDh != nullptr &&
+        VolatileLoad(&m_ccDhState) == CC_DH_STATE_SCANNING &&
+        VolatileLoad(&m_ccDhNext) == count &&
+        m_workList->IsEmpty())
+    {
+        *pWaitingForDh = true;
+    }
+
     return true;
 }
 
@@ -6720,7 +7209,7 @@ bool SatoriRecycler::DrainDeferredSweepQueueConcurrent(int64_t deadline)
 
     // Sweeping and returning could be contentious.
     // If there are workers and we are in a low latency mode, do not participate.
-    if (isWorkerGCThread || m_activeWorkers <= 0 || !m_isLowLatencyMode)
+    if (isWorkerGCThread || ActiveWorkers() <= 0 || !m_isLowLatencyMode)
     {
         // ignore deadline on worker threads, we can't do anything else anyways.
         bool hasDeadline = !isWorkerGCThread && deadline;
