@@ -226,7 +226,7 @@ public:
                 std::memory_order_release);
             m_mature_updated.store(true, std::memory_order_release);
         }
-        // Wastage (the LXR paper's term): the space that only a trace can reclaim. The occupied pages hold the live
+        // Wastage (LXR paper, section 3.2.2): the space that only a trace can reclaim. The occupied pages hold the live
         // objects and the dead cycles, so the pages above the predicted live size estimate the dead cycles. The
         // evacuable free lines are the fragmentation. A trace starts when the wastage reaches the threshold.
         size_t predictedLivePages = static_cast<size_t>(MatureLivePages());
