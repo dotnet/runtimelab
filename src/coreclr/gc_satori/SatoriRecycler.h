@@ -48,6 +48,15 @@ struct LastRecordedGcInfo
     bool m_concurrent;
     size_t m_genSizeBefore[3];
     size_t m_genFragmentationBefore[3];
+
+    // captured when the GC's generation stats are published
+    size_t m_genSizeAfter[3];
+    size_t m_genFragmentationAfter[3];
+    size_t m_heapSize;
+    size_t m_fragmentation;
+    size_t m_totalCommitted;
+    size_t m_finalizationPendingCount;
+    uint32_t m_memoryLoad;
 };
 
 class SatoriRecycler
@@ -152,22 +161,7 @@ public:
         return m_percentTimeInGcSinceLastGc;
     }
 
-    LastRecordedGcInfo* GetLastGcInfo(gc_kind kind)
-    {
-        if (kind == gc_kind_ephemeral)
-            return &m_lastEphemeralGcInfo;
-
-        if (kind == gc_kind_full_blocking)
-            return &m_lastTenuredGcInfo; // no concept of background GC, every GC has blocking part.
-
-        if (kind == gc_kind_background)
-            return GetLastGcInfo(gc_kind_any); // no concept of background GC, cant have 2 GCs at a time.
-
-        // if (kind == gc_kind_any)
-        return m_lastTenuredGcInfo.m_index > m_lastEphemeralGcInfo.m_index ?
-            &m_lastTenuredGcInfo :
-            &m_lastEphemeralGcInfo;
-    };
+    void GetLastGcInfo(gc_kind kind, LastRecordedGcInfo* result);
 
     // Two scenarios when worker threads should rather suspend thancontinue helping/pacing
     bool AppThreadsShouldSuspend()
@@ -276,7 +270,8 @@ private:
     int64_t m_gcStartMillis[3];
     int64_t m_gcDurationUsecs[3];
     int64_t m_gcAccmulatingDurationUsecs[3];
-    // when the current blocking GC finished its work. The reported pause ends there (see BlockingCollectImpl).
+    // when the current blocking GC started and finished its work. The reported pause ends there (see BlockingCollectImpl).
+    int64_t m_blockingStartTicks;
     int64_t m_blockingWorkEndTicks;
 
     int64_t m_totalTimeAtLastGcEnd;
@@ -318,6 +313,16 @@ private:
 
     // set when a GC completes, cleared when its generation sizes are published and GCHeapStats fired.
     int32_t m_heapStatsPending;
+    // the completed GC's info, waiting for its sizes before it is published.
+    LastRecordedGcInfo m_pendingStatsGcInfo;
+
+    // object bytes and total allocated bytes at the last publication; GetTotalBytesInUse adds allocations since then.
+    size_t m_publishedBytesInUse;
+    size_t m_allocatedBytesAtPublish;
+
+    // odd while TryPublishGenerationStats updates the published GC info and the values above.
+    // readers retry until they see the same even value before and after reading.
+    size_t m_publishSeq;
 
     size_t m_estimatedEphemeralReclaim;
     size_t m_estimatedTenuredReclaim;
@@ -343,8 +348,11 @@ private:
 
     int64_t m_noWorkSince;
 
+    // published GC info, updated only under m_publishSeq.
     LastRecordedGcInfo m_lastEphemeralGcInfo;
     LastRecordedGcInfo m_lastTenuredGcInfo;
+    // the info of the GC in progress, not visible to readers until published.
+    LastRecordedGcInfo m_workingGcInfo;
     LastRecordedGcInfo* m_CurrentGcInfo;
 
     size_t m_startMillis;

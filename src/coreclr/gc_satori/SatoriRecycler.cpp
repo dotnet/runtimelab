@@ -166,6 +166,10 @@ void SatoriRecycler::Initialize(SatoriHeap* heap)
     m_hugeLive = 0;
     m_hugeLiveToRetire = 0;
     m_heapStatsPending = 0;
+    m_pendingStatsGcInfo = { 0 };
+    m_publishedBytesInUse = 0;
+    m_allocatedBytesAtPublish = 0;
+    m_publishSeq = 0;
 
     m_gen1CountAtLastGen2 = 0;
     m_gen1Budget = MIN_GEN1_BUDGET;
@@ -196,10 +200,12 @@ void SatoriRecycler::Initialize(SatoriHeap* heap)
         m_gcStartMillis[i] = m_gcDurationUsecs[i] = m_gcAccmulatingDurationUsecs[i] = 0;
     }
 
+    m_blockingStartTicks = 0;
     m_blockingWorkEndTicks = 0;
 
     m_lastEphemeralGcInfo = { 0 };
     m_lastTenuredGcInfo   = { 0 };
+    m_workingGcInfo = { 0 };
     m_CurrentGcInfo = nullptr;
     m_startMillis = GetNowMillis();
 }
@@ -604,10 +610,11 @@ void SatoriRecycler::TryStartGC(int generation, gc_reason reason)
         m_forceCompact = reason == gc_reason::reason_induced_compacting ||
                          compactGen1 || compactGen2 || m_forceTrim;
 
-        m_CurrentGcInfo = generation == 2 ? &m_lastTenuredGcInfo :&m_lastEphemeralGcInfo;
+        // readers see this GC's info only once TryPublishGenerationStats copies it to the published record.
+        m_workingGcInfo = { 0 };
+        m_CurrentGcInfo = &m_workingGcInfo;
         m_CurrentGcInfo->m_condemnedGeneration = (uint8_t)generation;
         m_CurrentGcInfo->m_concurrent = m_gcState == GC_STATE_CONCURRENT;
-        m_CurrentGcInfo->m_pauseDurations[1] = 0;
 
         if (m_forceTrim)
         {
@@ -1506,24 +1513,15 @@ void SatoriRecycler::BlockingCollect()
 NOINLINE
 void SatoriRecycler::BlockingCollect1()
 {
-    size_t blockingStart = minipal_hires_ticks();
+    m_blockingStartTicks = minipal_hires_ticks();
 
     // stop other threads.
     GCToEEInterface::SuspendEE(SUSPEND_FOR_GC);
 
     BlockingCollectImpl();
 
-    size_t blockingDuration = ((size_t)m_blockingWorkEndTicks - blockingStart);
-    m_CurrentGcInfo->m_pauseDurations[0] = blockingDuration / m_osTicksPerMicro;
-    m_gcDurationUsecs[1] = blockingDuration / m_osTicksPerMicro;
-    m_gcAccmulatingDurationUsecs[1] += blockingDuration / m_osTicksPerMicro;
-
-    size_t fromStartMillis = GetNowMillis() - m_startMillis;
-    int64_t totalPauseUsecs = m_gcAccmulatingDurationUsecs[1] + m_gcAccmulatingDurationUsecs[2];
-    m_CurrentGcInfo->m_pausePercentage = fromStartMillis != 0 ? (uint32_t)(totalPauseUsecs * 10 / fromStartMillis) : 0;
-
     m_CurrentGcInfo = nullptr;
-    UpdateGcCounters(blockingStart);
+    UpdateGcCounters(m_blockingStartTicks);
 
     // restart VM
     GCToEEInterface::RestartEE(true);
@@ -1532,24 +1530,15 @@ void SatoriRecycler::BlockingCollect1()
 NOINLINE
 void SatoriRecycler::BlockingCollect2()
 {
-    size_t blockingStart = minipal_hires_ticks();
+    m_blockingStartTicks = minipal_hires_ticks();
 
     // stop other threads.
     GCToEEInterface::SuspendEE(SUSPEND_FOR_GC);
 
     BlockingCollectImpl();
 
-    size_t blockingDuration = ((size_t)m_blockingWorkEndTicks - blockingStart);
-    m_CurrentGcInfo->m_pauseDurations[0] = blockingDuration / m_osTicksPerMicro;
-    m_gcDurationUsecs[2] = blockingDuration / m_osTicksPerMicro;
-    m_gcAccmulatingDurationUsecs[2] += blockingDuration / m_osTicksPerMicro;
-
-    size_t fromStartMillis = GetNowMillis() - m_startMillis;
-    int64_t totalPauseUsecs = m_gcAccmulatingDurationUsecs[1] + m_gcAccmulatingDurationUsecs[2];
-    m_CurrentGcInfo->m_pausePercentage = fromStartMillis != 0 ? (uint32_t)(totalPauseUsecs * 10 / fromStartMillis) : 0;
-
     m_CurrentGcInfo = nullptr;
-    UpdateGcCounters(blockingStart);
+    UpdateGcCounters(m_blockingStartTicks);
 
     // restart VM
     GCToEEInterface::RestartEE(true);
@@ -1732,6 +1721,19 @@ void SatoriRecycler::BlockingCollectImpl()
     // The reported pause ends here, before telling EE and firing GCEnd/GCHeapStats - same as in the stock GC.
     m_blockingWorkEndTicks = minipal_hires_ticks();
 
+    // recorded before this GC's info is handed over for publishing below.
+    {
+        int durationGen = m_condemnedGeneration == 2 ? 2 : 1;
+        size_t blockingDurationUsecs = (size_t)(m_blockingWorkEndTicks - m_blockingStartTicks) / m_osTicksPerMicro;
+        m_CurrentGcInfo->m_pauseDurations[0] = blockingDurationUsecs;
+        m_gcDurationUsecs[durationGen] = blockingDurationUsecs;
+        m_gcAccmulatingDurationUsecs[durationGen] += blockingDurationUsecs;
+
+        size_t fromStartMillis = GetNowMillis() - m_startMillis;
+        int64_t totalPauseUsecs = m_gcAccmulatingDurationUsecs[1] + m_gcAccmulatingDurationUsecs[2];
+        m_CurrentGcInfo->m_pausePercentage = fromStartMillis != 0 ? (uint32_t)(totalPauseUsecs * 10 / fromStartMillis) : 0;
+    }
+
     // we may still have some deferred sweeping to do, but
     // that is unobservable to EE, so tell EE that we are done
     GCToEEInterface::GcDone(m_condemnedGeneration);
@@ -1770,6 +1772,7 @@ void SatoriRecycler::BlockingCollectImpl()
     m_gcState = GC_STATE_NONE;
 
     // GCHeapStats for this GC fires once its sizes are published, which is after the deferred sweep, if any.
+    m_pendingStatsGcInfo = *m_CurrentGcInfo;
     m_heapStatsPending = 1;
     if (SatoriUtil::IsConcurrentEnabled() && !m_deferredSweepRegions->IsEmpty())
     {
@@ -5312,7 +5315,82 @@ void SatoriRecycler::TryPublishGenerationStats()
             UpdateGenerationOccupancies();
         }
 
+        // GC.GetGCMemoryInfo reports these values, captured here as the standard GC captures them at the end of a GC.
+        LastRecordedGcInfo* info = &m_pendingStatsGcInfo;
+        for (int i = 0; i < 3; i++)
+        {
+            info->m_genSizeAfter[i] = GetGenerationSize(i);
+            info->m_genFragmentationAfter[i] = GetGenerationFragmentation(i);
+        }
+
+        info->m_heapSize = GetTotalHeapSize();
+        info->m_fragmentation = GetTotalFragmentation();
+        info->m_totalCommitted = m_heap->GetBytesCommitted();
+        info->m_finalizationPendingCount = m_heap->FinalizationQueue()->Count();
+
+        bool isRestricted;
+        uint64_t totalLimit = GCToOSInterface::GetPhysicalMemoryLimit(&isRestricted);
+        uint32_t memoryLoad = 0;
+        GCToOSInterface::GetMemoryStatus(isRestricted ? totalLimit : 0, &memoryLoad, nullptr, nullptr);
+        info->m_memoryLoad = memoryLoad;
+
+        // the baseline for GC.GetTotalMemory, which adds the bytes allocated since this point.
+        size_t bytesInUse = GetTotalOccupancy() + VolatileLoad(&m_hugeLive);
+        size_t allocatedBytes = m_heap->Allocator()->GetTotalAllocatedBytes();
+
+        // publish everything at once, so that readers never mix values from different GCs.
+        // publishers are serialized by the m_heapStatsPending claim above.
+        size_t seq = m_publishSeq;
+        VolatileStore(&m_publishSeq, seq + 1);
+        MemoryBarrier();
+
+        *(info->m_condemnedGeneration == 2 ? &m_lastTenuredGcInfo : &m_lastEphemeralGcInfo) = *info;
+        m_publishedBytesInUse = bytesInUse;
+        m_allocatedBytesAtPublish = allocatedBytes;
+
+        MemoryBarrier();
+        VolatileStore(&m_publishSeq, seq + 2);
+
         FireHeapStats();
+    }
+}
+
+void SatoriRecycler::GetLastGcInfo(gc_kind kind, LastRecordedGcInfo* result)
+{
+    while (true)
+    {
+        size_t seq = VolatileLoad(&m_publishSeq);
+        if (seq & 1)
+        {
+            YieldProcessor();
+            continue;
+        }
+
+        MemoryBarrier();
+
+        LastRecordedGcInfo* src;
+        switch (kind)
+        {
+        case gc_kind_ephemeral:
+            src = &m_lastEphemeralGcInfo;
+            break;
+        case gc_kind_full_blocking:
+            src = &m_lastTenuredGcInfo;
+            break;
+        default:
+            src = m_lastEphemeralGcInfo.m_index > m_lastTenuredGcInfo.m_index ?
+                &m_lastEphemeralGcInfo :
+                &m_lastTenuredGcInfo;
+            break;
+        }
+
+        *result = *src;
+
+        MemoryBarrier();
+        if (VolatileLoad(&m_publishSeq) == seq)
+        {
+            return;
+        }
     }
 }
 
@@ -5382,15 +5460,40 @@ size_t SatoriRecycler::GetTotalOccupancy()
            m_occupancy[2];
 }
 
-// Live objects as of the last published GC, plus huge objects allocated since the last Gen2 rebuild.
+// Object bytes as of the last published GC, plus all bytes allocated since then.
+// The allocated total can lag by up to an allocation budget per thread, so this is approximate.
 size_t SatoriRecycler::GetTotalBytesInUse()
 {
-    return GetTotalOccupancy() + VolatileLoad(&m_hugeLive);
+    size_t published;
+    size_t base;
+    while (true)
+    {
+        size_t seq = VolatileLoad(&m_publishSeq);
+        if (seq & 1)
+        {
+            YieldProcessor();
+            continue;
+        }
+
+        MemoryBarrier();
+        published = m_publishedBytesInUse;
+        base = m_allocatedBytesAtPublish;
+        MemoryBarrier();
+
+        if (VolatileLoad(&m_publishSeq) == seq)
+        {
+            break;
+        }
+    }
+
+    size_t now = m_heap->Allocator()->GetTotalAllocatedBytes();
+    return published + (now > base ? now - base : 0);
 }
 
 // Generation size is the span from the first object to the end of the last object in each region.
 // The unused tail of a region is not included; free space inside the span is fragmentation.
-// Huge objects (LOH/POH) are reported in Gen2 as soon as they are allocated.
+// Huge objects (in regions larger than the normal region size, whether LOH or POH) are reported in Gen2 as soon as
+// allocated.
 size_t SatoriRecycler::GetGenerationSize(int i)
 {
     switch (i)

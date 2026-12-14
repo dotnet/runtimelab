@@ -56,21 +56,30 @@ public static class HeapSizeTelemetry
             return 4;
         }
 
-        // Huge objects are counted in Gen2 as soon as they are allocated, without waiting for a GC.
-        long gen2Before = GC.GetGCMemoryInfo().GenerationInfo[2].SizeAfterBytes;
+        // GetGCMemoryInfo reports the last GC, while GetTotalMemory also counts allocations made since then.
+        GCMemoryInfo beforeHuge = GC.GetGCMemoryInfo();
+        long totalBefore = GC.GetTotalMemory(forceFullCollection: false);
         byte[] huge = new byte[HugeArraySize];
+        long totalGrowth = GC.GetTotalMemory(forceFullCollection: false) - totalBefore;
         GCMemoryInfo afterHuge = GC.GetGCMemoryInfo();
-        long gen2Growth = afterHuge.GenerationInfo[2].SizeAfterBytes - gen2Before;
         GC.KeepAlive(huge);
-        if (gen2Growth < HugeArraySize)
+        if (totalGrowth < HugeArraySize)
         {
-            Console.WriteLine($"Gen2 grew by {gen2Growth} bytes after allocating a {HugeArraySize} byte array.");
+            Console.WriteLine($"GetTotalMemory grew by {totalGrowth} bytes after allocating a {HugeArraySize} byte array.");
             return 5;
+        }
+
+        if (afterHuge.Index == beforeHuge.Index &&
+            (afterHuge.HeapSizeBytes != beforeHuge.HeapSizeBytes ||
+             afterHuge.GenerationInfo[2].SizeAfterBytes != beforeHuge.GenerationInfo[2].SizeAfterBytes))
+        {
+            Console.WriteLine($"GetGCMemoryInfo changed without a GC: heap {beforeHuge.HeapSizeBytes} -> {afterHuge.HeapSizeBytes}.");
+            return 6;
         }
 
         if (!VerifyShape(afterHuge, "after huge allocation"))
         {
-            return 6;
+            return 7;
         }
 
         GC.KeepAlive(s_retained);
