@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using Xunit;
 
@@ -20,6 +21,10 @@ public static class HeapSizeTelemetry
         {
             return 100;
         }
+
+        // This is the same internal getter polled by the gen-2-size EventCounter.
+        Func<int, ulong> getGenerationSize = typeof(GC).GetMethod("GetGenerationSize", BindingFlags.Static | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<int, ulong>>();
 
         s_retained = AllocateRetained();
         GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
@@ -58,22 +63,22 @@ public static class HeapSizeTelemetry
 
         // GetGCMemoryInfo reports the last GC, while GetTotalMemory also counts allocations made since then.
         GCMemoryInfo beforeHuge = GC.GetGCMemoryInfo();
+        ulong gen2Before = getGenerationSize(2);
         long totalBefore = GC.GetTotalMemory(forceFullCollection: false);
         byte[] huge = new byte[HugeArraySize];
         long totalGrowth = GC.GetTotalMemory(forceFullCollection: false) - totalBefore;
         GCMemoryInfo afterHuge = GC.GetGCMemoryInfo();
-        GC.KeepAlive(huge);
         if (totalGrowth < HugeArraySize)
         {
             Console.WriteLine($"GetTotalMemory grew by {totalGrowth} bytes after allocating a {HugeArraySize} byte array.");
             return 5;
         }
 
-        if (afterHuge.Index == beforeHuge.Index &&
-            (afterHuge.HeapSizeBytes != beforeHuge.HeapSizeBytes ||
-             afterHuge.GenerationInfo[2].SizeAfterBytes != beforeHuge.GenerationInfo[2].SizeAfterBytes))
+        if (afterHuge.Index != beforeHuge.Index ||
+            afterHuge.HeapSizeBytes != beforeHuge.HeapSizeBytes ||
+            afterHuge.GenerationInfo[2].SizeAfterBytes != beforeHuge.GenerationInfo[2].SizeAfterBytes)
         {
-            Console.WriteLine($"GetGCMemoryInfo changed without a GC: heap {beforeHuge.HeapSizeBytes} -> {afterHuge.HeapSizeBytes}.");
+            Console.WriteLine($"Expected the same snapshot after allocating a huge array: GC {beforeHuge.Index} -> {afterHuge.Index}, heap {beforeHuge.HeapSizeBytes} -> {afterHuge.HeapSizeBytes}.");
             return 6;
         }
 
@@ -82,6 +87,38 @@ public static class HeapSizeTelemetry
             return 7;
         }
 
+        ulong gen2AfterAllocation = getGenerationSize(2);
+        if (gen2AfterAllocation != gen2Before)
+        {
+            Console.WriteLine($"Gen2 size changed before publication: {gen2Before} -> {gen2AfterAllocation}.");
+            return 8;
+        }
+
+        long lastIndex = beforeHuge.Index;
+        for (int i = 0; i < 3; i++)
+        {
+            int generation = i < 2 ? 1 : 2;
+            GC.Collect(generation, GCCollectionMode.Forced, blocking: true, compacting: false);
+            GCMemoryInfo afterCollection = GC.GetGCMemoryInfo();
+            GCGenerationInfo gen2 = afterCollection.GenerationInfo[2];
+            if (afterCollection.Index <= lastIndex || afterCollection.Generation != generation ||
+                (i == 0 && gen2.SizeBeforeBytes - (long)gen2Before < HugeArraySize) ||
+                gen2.SizeAfterBytes < HugeArraySize || gen2.SizeAfterBytes >= 2L * HugeArraySize ||
+                GC.GetTotalMemory(forceFullCollection: false) < HugeArraySize ||
+                getGenerationSize(2) != (ulong)gen2.SizeAfterBytes)
+            {
+                Console.WriteLine($"Expected Gen{generation} GC {i + 1} to publish one huge array, got GC {afterCollection.Index} (Gen{afterCollection.Generation}) with Gen2 size {gen2.SizeAfterBytes} bytes.");
+                return 9;
+            }
+            lastIndex = afterCollection.Index;
+
+            if (!VerifyShape(afterCollection, $"after gen{generation} publication"))
+            {
+                return 10;
+            }
+        }
+
+        GC.KeepAlive(huge);
         GC.KeepAlive(s_retained);
         return 100;
     }

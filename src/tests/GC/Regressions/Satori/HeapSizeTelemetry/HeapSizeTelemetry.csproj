@@ -8,5 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(MSBuildProjectName).cs" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcGen1" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcRate" Value="0xEA60" />
   </ItemGroup>
 </Project>

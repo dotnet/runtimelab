@@ -116,7 +116,7 @@ public:
     void RecordDemotedOccupancy(ptrdiff_t demotedOccupancy);
     void UpdateGenerationOccupancies();
     size_t GetTotalOccupancy();
-    size_t GetOccupancy(int i);
+    size_t GetReportedOccupancy(int i);
     size_t GetTotalBytesInUse();
     size_t GetGenerationSize(int i);
     size_t GetGenerationFragmentation(int i);
@@ -306,19 +306,21 @@ private:
     size_t m_size[3];
     size_t m_sizeAcc[3];
 
-    // huge regions are tenured directly and enter m_occupancyAcc[2] only when gen2 is rebuilt.
-    // they are counted here from allocation until a gen2 rebuild publishes them.
-    size_t m_hugeLive;
-    size_t m_hugeLiveToRetire;
+    // Huge regions are tenured directly and enter the occupancy accumulator only when Gen2 is rebuilt.
+    size_t m_hugeBytesSinceGen2Rebuild;
+
+    // Sampled while the EE is stopped, so deferred publication uses the same allocation cutoff as the sweep.
+    size_t m_hugeBytesAtGc;
+    size_t m_allocatedBytesAtGc;
 
     // set when a GC completes, cleared when its generation sizes are published and GCHeapStats fired.
     int32_t m_heapStatsPending;
     // the completed GC's info, waiting for its sizes before it is published.
     LastRecordedGcInfo m_pendingStatsGcInfo;
 
-    // object bytes and total allocated bytes at the last publication; GetTotalBytesInUse adds allocations since then.
+    // Object bytes and the allocation cutoff of the last published GC.
     size_t m_publishedBytesInUse;
-    size_t m_allocatedBytesAtPublish;
+    size_t m_publishedAllocatedBytes;
 
     // odd while TryPublishGenerationStats updates the published GC info and the values above.
     // readers retry until they see the same even value before and after reading.

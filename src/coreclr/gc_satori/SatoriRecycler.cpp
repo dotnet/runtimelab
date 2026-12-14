@@ -163,12 +163,13 @@ void SatoriRecycler::Initialize(SatoriHeap* heap)
     m_size[0] = m_sizeAcc[0] = 0;
     m_size[1] = m_sizeAcc[1] = 0;
     m_size[2] = m_sizeAcc[2] = 0;
-    m_hugeLive = 0;
-    m_hugeLiveToRetire = 0;
+    m_hugeBytesSinceGen2Rebuild = 0;
+    m_hugeBytesAtGc = 0;
+    m_allocatedBytesAtGc = 0;
     m_heapStatsPending = 0;
     m_pendingStatsGcInfo = { 0 };
     m_publishedBytesInUse = 0;
-    m_allocatedBytesAtPublish = 0;
+    m_publishedAllocatedBytes = 0;
     m_publishSeq = 0;
 
     m_gen1CountAtLastGen2 = 0;
@@ -501,8 +502,7 @@ void SatoriRecycler::AddTenuredRegion(SatoriRegion* region)
     _ASSERTE(region->Generation() == 2);
     // only huge regions come here. Nothing else can use the space after the object, so charge the whole region.
     Interlocked::ExchangeAdd64(&m_gen2AddedSinceLastCollection, region->Size());
-    // Reported as Gen2 size right away, until the next Gen2 rebuild accounts for the region.
-    Interlocked::ExchangeAdd64(&m_hugeLive, region->Occupancy());
+    Interlocked::ExchangeAdd64(&m_hugeBytesSinceGen2Rebuild, region->Occupancy());
     region->RearmCardsForTenured();
 }
 
@@ -1568,14 +1568,7 @@ void SatoriRecycler::UpdateGenerationOccupancies()
     m_size[0] = m_sizeAcc[0];
     m_sizeAcc[0] = 0;
     m_size[1] = m_sizeAcc[1] - m_demotedOccupancyAcc;
-    m_size[2] = m_sizeAcc[2] + m_demotedOccupancyAcc;
-
-    // Huge objects allocated before Gen2 was rebuilt are now part of the published Gen2 values.
-    if (m_hugeLiveToRetire != 0)
-    {
-        Interlocked::ExchangeAdd64(&m_hugeLive, (size_t)(-(ptrdiff_t)m_hugeLiveToRetire));
-        m_hugeLiveToRetire = 0;
-    }
+    VolatileStore(&m_size[2], m_sizeAcc[2] + m_demotedOccupancyAcc + m_hugeBytesAtGc);
 
     // No more reporting or accumulating untill enabled again
     m_occupancyReportingEnabled = false;
@@ -1641,6 +1634,8 @@ void SatoriRecycler::BlockingCollectImpl()
         m_CurrentGcInfo->m_genSizeBefore[i] = GetGenerationSize(i);
         m_CurrentGcInfo->m_genFragmentationBefore[i] = GetGenerationFragmentation(i);
     }
+    // Before-GC telemetry includes huge allocations since the previous cutoff, unlike the last published size.
+    m_CurrentGcInfo->m_genSizeBefore[2] += m_hugeBytesSinceGen2Rebuild - m_hugeBytesAtGc;
 
     // a GC that leaves sweeping to run concurrently is reported as background, the same as in the stock GC,
     // where the matching GCHeapStats fires only after that concurrent part completes.
@@ -1717,6 +1712,10 @@ void SatoriRecycler::BlockingCollectImpl()
     }
 
     m_CurrentGcInfo->m_index = GlobalGcIndex();
+
+    // Allocations after the EE restarts belong to the next heap snapshot, not this deferred sweep.
+    m_hugeBytesAtGc = m_hugeBytesSinceGen2Rebuild;
+    m_allocatedBytesAtGc = m_heap->Allocator()->GetTotalAllocatedBytes();
 
     // The reported pause ends here, before telling EE and firing GCEnd/GCHeapStats - same as in the stock GC.
     m_blockingWorkEndTicks = minipal_hires_ticks();
@@ -4275,8 +4274,8 @@ void SatoriRecycler::Plan()
         m_gen2AddedSinceLastCollection = 0;
         m_occupancyAcc[2] = 0;
         m_sizeAcc[2] = 0;
-        // EE is stopped, no huge allocations until the rebuild is published.
-        m_hugeLiveToRetire = m_hugeLive;
+        // All existing huge regions will be accounted for by the rebuild. The EE is stopped.
+        m_hugeBytesSinceGen2Rebuild = 0;
         m_estimatedTenuredReclaim = 0;
         m_demotedOccupancyAcc = 0;
     }
@@ -5334,9 +5333,8 @@ void SatoriRecycler::TryPublishGenerationStats()
         GCToOSInterface::GetMemoryStatus(isRestricted ? totalLimit : 0, &memoryLoad, nullptr, nullptr);
         info->m_memoryLoad = memoryLoad;
 
-        // the baseline for GC.GetTotalMemory, which adds the bytes allocated since this point.
-        size_t bytesInUse = GetTotalOccupancy() + VolatileLoad(&m_hugeLive);
-        size_t allocatedBytes = m_heap->Allocator()->GetTotalAllocatedBytes();
+        // The baseline and allocation count refer to the end of the pause, even after deferred sweep.
+        size_t bytesInUse = GetReportedOccupancy(0) + GetReportedOccupancy(1) + GetReportedOccupancy(2);
 
         // publish everything at once, so that readers never mix values from different GCs.
         // publishers are serialized by the m_heapStatsPending claim above.
@@ -5346,7 +5344,7 @@ void SatoriRecycler::TryPublishGenerationStats()
 
         *(info->m_condemnedGeneration == 2 ? &m_lastTenuredGcInfo : &m_lastEphemeralGcInfo) = *info;
         m_publishedBytesInUse = bytesInUse;
-        m_allocatedBytesAtPublish = allocatedBytes;
+        m_publishedAllocatedBytes = m_allocatedBytesAtGc;
 
         MemoryBarrier();
         VolatileStore(&m_publishSeq, seq + 2);
@@ -5445,12 +5443,13 @@ void SatoriRecycler::RecordDemotedOccupancy(ptrdiff_t demotedOccupancy)
     }
 }
 
-size_t SatoriRecycler::GetOccupancy(int i)
+size_t SatoriRecycler::GetReportedOccupancy(int i)
 {
     if (i < 0 || i > 2)
         return 0;
 
-    return m_occupancy[i];
+    // Include direct Gen2 allocations in telemetry without changing the collector's budget inputs.
+    return m_occupancy[i] + (i == 2 ? m_hugeBytesAtGc : 0);
 }
 
 size_t SatoriRecycler::GetTotalOccupancy()
@@ -5477,7 +5476,7 @@ size_t SatoriRecycler::GetTotalBytesInUse()
 
         MemoryBarrier();
         published = m_publishedBytesInUse;
-        base = m_allocatedBytesAtPublish;
+        base = m_publishedAllocatedBytes;
         MemoryBarrier();
 
         if (VolatileLoad(&m_publishSeq) == seq)
@@ -5492,8 +5491,7 @@ size_t SatoriRecycler::GetTotalBytesInUse()
 
 // Generation size is the span from the first object to the end of the last object in each region.
 // The unused tail of a region is not included; free space inside the span is fragmentation.
-// Huge objects (in regions larger than the normal region size, whether LOH or POH) are reported in Gen2 as soon as
-// allocated.
+// Huge objects (whether LOH or POH) are included in Gen2 when a global collection publishes.
 size_t SatoriRecycler::GetGenerationSize(int i)
 {
     switch (i)
@@ -5502,7 +5500,7 @@ size_t SatoriRecycler::GetGenerationSize(int i)
     case 1:
         return m_size[i];
     case 2:
-        return m_size[2] + VolatileLoad(&m_hugeLive);
+        return VolatileLoad(&m_size[2]);
     default:
         return 0;
     }
@@ -5513,9 +5511,8 @@ size_t SatoriRecycler::GetGenerationFragmentation(int i)
     if (i < 0 || i > 2)
         return 0;
 
-    // huge objects are counted in neither published value, they have no fragmentation.
-    size_t size = m_size[i];
-    size_t occupancy = m_occupancy[i];
+    size_t size = GetGenerationSize(i);
+    size_t occupancy = GetReportedOccupancy(i);
     return size > occupancy ? size - occupancy : 0;
 }
 
