@@ -313,8 +313,10 @@ private:
     size_t m_hugeBytesAtGc;
     size_t m_allocatedBytesAtGc;
 
-    // set when a GC completes, cleared when its generation sizes are published and GCHeapStats fired.
+    // 1 when a GC completes, 2 while a thread publishes its sizes and fires GCEnd and GCHeapStats, 0 when done.
     int32_t m_heapStatsPending;
+    // set when the concurrent prep pause has reported GCStart for the current GC.
+    bool m_gcStartFired;
     // the completed GC's info, waiting for its sizes before it is published.
     LastRecordedGcInfo m_pendingStatsGcInfo;
 
@@ -484,6 +486,7 @@ private:
     void SweepAndReturnRegion(SatoriRegion* curRegion);
     void OnDeferredSweepRegionDone();
     void TryPublishGenerationStats();
+    void CompletePendingGenerationStats();
     void FireHeapStats();
 
     void UpdateGcCounters(int64_t blockingStart);

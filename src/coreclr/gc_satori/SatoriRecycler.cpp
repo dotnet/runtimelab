@@ -167,6 +167,7 @@ void SatoriRecycler::Initialize(SatoriHeap* heap)
     m_hugeBytesAtGc = 0;
     m_allocatedBytesAtGc = 0;
     m_heapStatsPending = 0;
+    m_gcStartFired = false;
     m_pendingStatsGcInfo = { 0 };
     m_publishedBytesInUse = 0;
     m_publishedAllocatedBytes = 0;
@@ -1113,6 +1114,12 @@ void SatoriRecycler::BlockingMarkForConcurrent()
         size_t blockingStart = minipal_hires_ticks();
         GCToEEInterface::SuspendEE(SUSPEND_FOR_GC_PREP);
 
+        // Same as the stock BGC, the GC is reported as started at its first suspension.
+        // The previous GC's GCEnd/GCHeapStats must precede this GCStart.
+        CompletePendingGenerationStats();
+        FIRE_EVENT(GCStart_V2, (uint32_t)GlobalGcIndex() + 1, (uint32_t)m_condemnedGeneration, (uint32_t)reason_empty, (uint32_t)gc_etw_type_bgc);
+        m_gcStartFired = true;
+
         // the concurrent pass has already filtered what is in the alternate, make it usable again.
         // whatever is left in m_reusableRegions it did not reach - the loop below will filter that.
         SatoriShardedRegionQueue* leftovers = m_reusableRegions;
@@ -1620,8 +1627,8 @@ void SatoriRecycler::BlockingCollectImpl()
     m_reusableRegions->ResetAfterUnsafeDrain();
 
     // all sweeping should be done by now. If the previous GC's deferred sweep was still pending,
-    // this publishes its sizes and fires its GCHeapStats before this GC's GCStart.
-    TryPublishGenerationStats();
+    // this publishes its sizes and fires its GCEnd/GCHeapStats before this GC's GCStart.
+    CompletePendingGenerationStats();
     if (m_occupancyReportingEnabled)
     {
         UpdateGenerationOccupancies();
@@ -1639,10 +1646,14 @@ void SatoriRecycler::BlockingCollectImpl()
 
     // a GC that leaves sweeping to run concurrently is reported as background, the same as in the stock GC,
     // where the matching GCHeapStats fires only after that concurrent part completes.
-    uint32_t gcType = (SatoriUtil::IsConcurrentEnabled() && !m_forceCompact && !m_forceBlocking) ?
-        (uint32_t)gc_etw_type_bgc :
-        (uint32_t)gc_etw_type_ngc;
-    FIRE_EVENT(GCStart_V2, (uint32_t)GlobalGcIndex() + 1, (uint32_t)m_condemnedGeneration, (uint32_t)reason_empty, gcType);
+    // A GC that went through the concurrent prep pause has already fired its GCStart there.
+    if (!m_gcStartFired)
+    {
+        uint32_t gcType = (SatoriUtil::IsConcurrentEnabled() && !m_forceCompact && !m_forceBlocking) ?
+            (uint32_t)gc_etw_type_bgc :
+            (uint32_t)gc_etw_type_ngc;
+        FIRE_EVENT(GCStart_V2, (uint32_t)GlobalGcIndex() + 1, (uint32_t)m_condemnedGeneration, (uint32_t)reason_empty, gcType);
+    }
 
     // now we know survivorship after the last GC
     // and we can figure what we want to do in this GC and when we will do the next one
@@ -1743,8 +1754,6 @@ void SatoriRecycler::BlockingCollectImpl()
         GCToEEInterface::DiagGCEnd(GlobalGcIndex(), m_condemnedGeneration, reason_empty, /* fConcurrent */ false);
     }
 
-    FIRE_EVENT(GCEnd_V1, (uint32_t)GlobalGcIndex(), (uint32_t)m_condemnedGeneration);
-
     if (m_forceCompact)
     {
         VolatileStore(&m_compactionRequests[0].m_completed, m_compactionRequests[0].m_started);
@@ -1768,6 +1777,7 @@ void SatoriRecycler::BlockingCollectImpl()
 
     m_prevCondemnedGeneration = m_condemnedGeneration;
     m_condemnedGeneration = 0;
+    m_gcStartFired = false;
     m_gcState = GC_STATE_NONE;
 
     // GCHeapStats for this GC fires once its sizes are published, which is after the deferred sweep, if any.
@@ -5307,7 +5317,7 @@ void SatoriRecycler::OnDeferredSweepRegionDone()
 void SatoriRecycler::TryPublishGenerationStats()
 {
     // claims the pending publish, so it happens once per GC regardless of which thread finishes sweeping.
-    if (Interlocked::CompareExchange(&m_heapStatsPending, 0, 1) == 1)
+    if (Interlocked::CompareExchange(&m_heapStatsPending, 2, 1) == 1)
     {
         if (m_occupancyReportingEnabled)
         {
@@ -5337,7 +5347,7 @@ void SatoriRecycler::TryPublishGenerationStats()
         size_t bytesInUse = GetReportedOccupancy(0) + GetReportedOccupancy(1) + GetReportedOccupancy(2);
 
         // publish everything at once, so that readers never mix values from different GCs.
-        // publishers are serialized by the m_heapStatsPending claim above.
+        // publishers are serialized by the m_heapStatsPending claim above and the next GC waits for it to clear.
         size_t seq = m_publishSeq;
         VolatileStore(&m_publishSeq, seq + 1);
         MemoryBarrier();
@@ -5349,7 +5359,27 @@ void SatoriRecycler::TryPublishGenerationStats()
         MemoryBarrier();
         VolatileStore(&m_publishSeq, seq + 2);
 
+        // like the stock GC, GCEnd of a background GC fires after its concurrent part, right before GCHeapStats.
+        FIRE_EVENT(GCEnd_V1, (uint32_t)info->m_index, (uint32_t)info->m_condemnedGeneration);
         FireHeapStats();
+
+        VolatileStore(&m_heapStatsPending, 0);
+    }
+}
+
+void SatoriRecycler::CompletePendingGenerationStats()
+{
+    // the previous GC's events must precede the next GCStart, and its info must not be overwritten
+    // while another thread that finished the deferred sweep is still publishing it.
+    TryPublishGenerationStats();
+    int cycles = 0;
+    while (VolatileLoad(&m_heapStatsPending) == 2)
+    {
+        YieldProcessor();
+        if ((++cycles & 127) == 0)
+        {
+            GCToOSInterface::YieldThread(0);
+        }
     }
 }
 
