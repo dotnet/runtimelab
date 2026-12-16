@@ -1114,7 +1114,8 @@ void SatoriRecycler::BlockingMarkForConcurrent()
         size_t blockingStart = minipal_hires_ticks();
         GCToEEInterface::SuspendEE(SUSPEND_FOR_GC_PREP);
 
-        // Same as the stock BGC, the GC is reported as started at its first suspension.
+        // PerfView expects GCStart during a suspension, so report it at this prep pause for compatibility.
+        // Concurrent marking may already have run before this point and is therefore outside the reported GC interval.
         // The previous GC's GCEnd/GCHeapStats must precede this GCStart.
         CompletePendingGenerationStats();
         FIRE_EVENT(GCStart_V2, (uint32_t)GlobalGcIndex() + 1, (uint32_t)m_condemnedGeneration, (uint32_t)reason_empty, (uint32_t)gc_etw_type_bgc);
