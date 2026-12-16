@@ -243,6 +243,7 @@ public:
     void SetOccupancy(size_t occupancy, int32_t objCount);
     void SetOccupancy(size_t occupancy);
     size_t Occupancy();
+    size_t UsedSpan();
     int32_t ObjCount();
     size_t DemotedOccupancy();
 
@@ -386,6 +387,9 @@ private:
             size_t m_tlgcAllocEnd;
             // Upper bound on the end of all non-free objects in the region, bounds thread-local bitmap and index scans.
             size_t m_maxParseableEnd;
+            // End of the last non-free object as of the last sweep or compaction, extended by allocations since.
+            // Bounds the span of the region that is reported as the generation size. (see UsedSpan)
+            size_t m_usedEnd;
             // Bytes in [FirstObject(), m_maxParseableEnd) not in >= MinZeroInitSize() free spans after the last collect.
             size_t m_unusableInPrefix;
             // Usable capacity at the start of the current accounting period for the gen1 budget - when the region

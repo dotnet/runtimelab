@@ -46,6 +46,17 @@ struct LastRecordedGcInfo
     uint8_t m_condemnedGeneration;
     bool m_compaction;
     bool m_concurrent;
+    size_t m_genSizeBefore[3];
+    size_t m_genFragmentationBefore[3];
+
+    // captured when the GC's generation stats are published
+    size_t m_genSizeAfter[3];
+    size_t m_genFragmentationAfter[3];
+    size_t m_heapSize;
+    size_t m_fragmentation;
+    size_t m_totalCommitted;
+    size_t m_finalizationPendingCount;
+    uint32_t m_memoryLoad;
 };
 
 class SatoriRecycler
@@ -101,11 +112,16 @@ public:
     SatoriRegion* TryGetReusable(size_t minFree);
     SatoriRegion* TryGetReusableForLarge();
 
-    void RecordOccupancy(int generation, size_t size);
+    void RecordOccupancy(int generation, size_t occupancy, size_t usedSpan);
     void RecordDemotedOccupancy(ptrdiff_t demotedOccupancy);
     void UpdateGenerationOccupancies();
     size_t GetTotalOccupancy();
-    size_t GetOccupancy(int i);
+    size_t GetReportedOccupancy(int i);
+    size_t GetTotalBytesInUse();
+    size_t GetGenerationSize(int i);
+    size_t GetGenerationFragmentation(int i);
+    size_t GetTotalHeapSize();
+    size_t GetTotalFragmentation();
     size_t GetGcStartMillis(int generation);
     size_t GetGcDurationMillis(int generation);
     size_t GetGcAccumulatingDurationMillis(int generation);
@@ -145,22 +161,7 @@ public:
         return m_percentTimeInGcSinceLastGc;
     }
 
-    LastRecordedGcInfo* GetLastGcInfo(gc_kind kind)
-    {
-        if (kind == gc_kind_ephemeral)
-            return &m_lastEphemeralGcInfo;
-
-        if (kind == gc_kind_full_blocking)
-            return &m_lastTenuredGcInfo; // no concept of background GC, every GC has blocking part.
-
-        if (kind == gc_kind_background)
-            return GetLastGcInfo(gc_kind_any); // no concept of background GC, cant have 2 GCs at a time.
-
-        // if (kind == gc_kind_any)
-        return m_lastTenuredGcInfo.m_index > m_lastEphemeralGcInfo.m_index ?
-            &m_lastTenuredGcInfo :
-            &m_lastEphemeralGcInfo;
-    };
+    void GetLastGcInfo(gc_kind kind, LastRecordedGcInfo* result);
 
     // Two scenarios when worker threads should rather suspend thancontinue helping/pacing
     bool AppThreadsShouldSuspend()
@@ -269,7 +270,8 @@ private:
     int64_t m_gcStartMillis[3];
     int64_t m_gcDurationUsecs[3];
     int64_t m_gcAccmulatingDurationUsecs[3];
-    // when the current blocking GC finished its work. The reported pause ends there (see BlockingCollectImpl).
+    // when the current blocking GC started and finished its work. The reported pause ends there (see BlockingCollectImpl).
+    int64_t m_blockingStartTicks;
     int64_t m_blockingWorkEndTicks;
 
     int64_t m_totalTimeAtLastGcEnd;
@@ -299,6 +301,33 @@ private:
     size_t m_demotedOccupancyAcc;
     bool m_occupancyReportingEnabled;
 
+    // generation sizes: from the first object to the end of the last live object in each region,
+    // so they include free space between objects (fragmentation), but not the unused tail.
+    size_t m_size[3];
+    size_t m_sizeAcc[3];
+
+    // Huge regions are tenured directly and enter the occupancy accumulator only when Gen2 is rebuilt.
+    size_t m_hugeBytesSinceGen2Rebuild;
+
+    // Sampled while the EE is stopped, so deferred publication uses the same allocation cutoff as the sweep.
+    size_t m_hugeBytesAtGc;
+    size_t m_allocatedBytesAtGc;
+
+    // 1 when a GC completes, 2 while a thread publishes its sizes and fires GCEnd and GCHeapStats, 0 when done.
+    int32_t m_heapStatsPending;
+    // set when the concurrent prep pause has reported GCStart for the current GC.
+    bool m_gcStartFired;
+    // the completed GC's info, waiting for its sizes before it is published.
+    LastRecordedGcInfo m_pendingStatsGcInfo;
+
+    // Object bytes and the allocation cutoff of the last published GC.
+    size_t m_publishedBytesInUse;
+    size_t m_publishedAllocatedBytes;
+
+    // odd while TryPublishGenerationStats updates the published GC info and the values above.
+    // readers retry until they see the same even value before and after reading.
+    size_t m_publishSeq;
+
     size_t m_estimatedEphemeralReclaim;
     size_t m_estimatedTenuredReclaim;
     size_t m_promotionEstimate;
@@ -323,8 +352,11 @@ private:
 
     int64_t m_noWorkSince;
 
+    // published GC info, updated only under m_publishSeq.
     LastRecordedGcInfo m_lastEphemeralGcInfo;
     LastRecordedGcInfo m_lastTenuredGcInfo;
+    // the info of the GC in progress, not visible to readers until published.
+    LastRecordedGcInfo m_workingGcInfo;
     LastRecordedGcInfo* m_CurrentGcInfo;
 
     size_t m_startMillis;
@@ -452,6 +484,10 @@ private:
     bool DrainDeferredSweepQueueConcurrent(int64_t deadline = 0);
     void DrainDeferredSweepQueueWorkerFn();
     void SweepAndReturnRegion(SatoriRegion* curRegion);
+    void OnDeferredSweepRegionDone();
+    void TryPublishGenerationStats();
+    void CompletePendingGenerationStats();
+    void FireHeapStats();
 
     void UpdateGcCounters(int64_t blockingStart);
 

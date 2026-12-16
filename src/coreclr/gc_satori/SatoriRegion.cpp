@@ -209,6 +209,7 @@ SatoriRegion* SatoriRegion::InitializeAt(SatoriPage* containingPage, size_t addr
     result->m_allocEnd = result->End();
     result->m_tlgcAllocEnd = result->m_allocEnd;
     result->m_maxParseableEnd = result->m_allocStart;
+    result->m_usedEnd = result->m_allocStart;
     result->m_unusableInPrefix = 0;
     result->m_escapedSizeAtCollect = 0;
     result->m_movableCountAtCollect = 0;
@@ -320,6 +321,7 @@ void SatoriRegion::MakeBlank()
     m_allocEnd = End();
     m_tlgcAllocEnd = m_allocEnd;
     m_maxParseableEnd = m_allocStart;
+    m_usedEnd = m_allocStart;
     m_unusableInPrefix = 0;
     m_escapedSizeAtCollect = 0;
     m_movableCountAtCollect = 0;
@@ -553,6 +555,7 @@ void SatoriRegion::StopAllocating(size_t allocPtr, size_t zeroedEnd)
     _ASSERTE(zeroedEnd <= m_allocStart);
 
     m_maxParseableEnd = max(m_maxParseableEnd, allocPtr);
+    m_usedEnd = max(m_usedEnd, allocPtr);
 
     // Make unused allocation span parseable
     // Unbuffered allocs like Huge, will consume whole allocation.
@@ -1070,6 +1073,7 @@ size_t SatoriRegion::AllocateHuge(size_t size, bool zeroInitialize)
 
     m_used = max(m_used, chunkEnd);
     m_maxParseableEnd = max(m_maxParseableEnd, chunkEnd);
+    m_usedEnd = max(m_usedEnd, chunkEnd);
 
     // if did not allocate from start, there could be MIN_FREE_SIZE fillable space before the obj.
     m_allocEnd = chunkStart;
@@ -1574,6 +1578,7 @@ void SatoriRegion::EscapeAll()
     }
 
     m_maxParseableEnd = lastEscapedEnd;
+    m_usedEnd = lastEscapedEnd;
     m_unusableInPrefix = (lastEscapedEnd - FirstObject()->Start()) - largeFree;
 
     size_t firstIndex = LocationToIndex(lastEscapedEnd) + 1;
@@ -2772,6 +2777,7 @@ void SatoriRegion::ThreadLocalCompact(size_t denseEnd, SatoriLocalStayRuns* stay
     }
 
     m_maxParseableEnd = lastSurvivorEnd;
+    m_usedEnd = lastSurvivorEnd;
     m_unusableInPrefix = (lastSurvivorEnd - FirstObject()->Start()) - largeFreeInPrefix;
     m_escapedSizeAtCollect = (uint32_t)m_escapedSize;
 
@@ -3785,6 +3791,7 @@ void SatoriRegion::PreSweep()
     int32_t objCount = 0;
     bool hasFinalizables = false;
     SatoriObject* o = FirstObject();
+    size_t usedEnd = o->Start();
     SweepPrefetcher prefetcher;
     SweepPrefetchStart(prefetcher, o);
     do
@@ -3818,12 +3825,14 @@ void SatoriRegion::PreSweep()
         objCount++; 
         occupancy += size;
         o = (SatoriObject*)(o->Start() + size);
+        usedEnd = o->Start();
     } while (o->Start() < objLimit);
 
     _ASSERTE(o->Start() == objLimit || End() > objLimit);
 
     this->m_hasFinalizables = hasFinalizables;
     this->m_maxParseableEnd = objLimit;
+    this->m_usedEnd = usedEnd;
     SetOccupancy(occupancy, objCount);
     this->IsPreSwept() = true;
 }

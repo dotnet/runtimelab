@@ -229,10 +229,9 @@ int SatoriGC::EndNoGCRegion()
 
 size_t SatoriGC::GetTotalBytesInUse()
 {
-    // Returns the total number of bytes currently in use by live objects in
-    // the GC heap.  This does not return the total size of the GC heap, but
-    // only the live objects in the GC heap.
-    return m_heap->Recycler()->GetTotalOccupancy();
+    // Returns object bytes recorded at the last GC stats publication, plus all bytes allocated since then.
+    // This excludes fragmentation and unused region tails, and is not the total heap size.
+    return m_heap->Recycler()->GetTotalBytesInUse();
 }
 
 size_t SatoriGC::GetCurrentObjSize()
@@ -327,7 +326,7 @@ int SatoriGC::GetLastGCPercentTimeInGC()
 
 size_t SatoriGC::GetLastGCGenerationSize(int gen)
 {
-    return m_heap->Recycler()->GetOccupancy(gen);
+    return m_heap->Recycler()->GetGenerationSize(gen);
 }
 
 // FastGCFunctions::is_in_gc_heap. The VM calls this with words that need not be object references:
@@ -938,33 +937,44 @@ size_t SatoriGC::GetPromotedBytes(int heap_index)
 
 void SatoriGC::GetMemoryInfo(uint64_t* highMemLoadThresholdBytes, uint64_t* totalAvailableMemoryBytes, uint64_t* lastRecordedMemLoadBytes, uint64_t* lastRecordedHeapSizeBytes, uint64_t* lastRecordedFragmentationBytes, uint64_t* totalCommittedBytes, uint64_t* promotedBytes, uint64_t* pinnedObjectCount, uint64_t* finalizationPendingCount, uint64_t* index, uint32_t* generation, uint32_t* pauseTimePct, bool* isCompaction, bool* isConcurrent, uint64_t* genInfoRaw, uint64_t* pauseInfoRaw, int kind)
 {
-    LastRecordedGcInfo* lastGcInfo = m_heap->Recycler()->GetLastGcInfo((gc_kind)kind);
+    LastRecordedGcInfo lastGcInfo;
+    m_heap->Recycler()->GetLastGcInfo((gc_kind)kind, &lastGcInfo);
 
     uint64_t totalLimit = g_totalPhysicalMem;
     *highMemLoadThresholdBytes = totalLimit * SatoriUtil::HighMemoryPercent() / 100;
     *totalAvailableMemoryBytes = totalLimit;
 
-    uint32_t memLoad = GetMemoryLoad();
-    *lastRecordedMemLoadBytes = memLoad * totalLimit / 100;
+    // like the standard GC, the remaining values are captured when the GC's stats are published, not read live.
+    *lastRecordedMemLoadBytes = lastGcInfo.m_memoryLoad * totalLimit / 100;
+    *lastRecordedHeapSizeBytes = lastGcInfo.m_heapSize;
+    *finalizationPendingCount = lastGcInfo.m_finalizationPendingCount;
 
-    *lastRecordedHeapSizeBytes = GetTotalBytesInUse();
-    *finalizationPendingCount = GetNumberOfFinalizable();
-
-    *lastRecordedFragmentationBytes = 0;
-    *totalCommittedBytes = m_heap->GetBytesCommitted();
+    *lastRecordedFragmentationBytes = lastGcInfo.m_fragmentation;
+    *totalCommittedBytes = lastGcInfo.m_totalCommitted;
     *promotedBytes = 0;
     *pinnedObjectCount = 0;
-    *index = lastGcInfo->m_index;
-    *generation = lastGcInfo->m_condemnedGeneration;
+    *index = lastGcInfo.m_index;
+    *generation = lastGcInfo.m_condemnedGeneration;
     // this is %% spent in STW from the moment of GC initialization, in wall-clock terms.
-    *pauseTimePct = lastGcInfo->m_pausePercentage;
-    *isCompaction = lastGcInfo->m_compaction;
-    *isConcurrent = lastGcInfo->m_concurrent;
-    *genInfoRaw = 0;
+    *pauseTimePct = lastGcInfo.m_pausePercentage;
+    *isCompaction = lastGcInfo.m_compaction;
+    *isConcurrent = lastGcInfo.m_concurrent;
+    // {size_before, fragmentation_before, size_after, fragmentation_after} for each of total_generation_count generations.
+    // Satori reports LOH and POH objects in Gen1 or Gen2, so Gen3 and Gen4 are always 0.
+    int genInfoIndex = 0;
+    for (int i = 0; i < total_generation_count; i++)
+    {
+        bool reported = i <= 2;
+        genInfoRaw[genInfoIndex++] = reported ? lastGcInfo.m_genSizeBefore[i] : 0;
+        genInfoRaw[genInfoIndex++] = reported ? lastGcInfo.m_genFragmentationBefore[i] : 0;
+        genInfoRaw[genInfoIndex++] = reported ? lastGcInfo.m_genSizeAfter[i] : 0;
+        genInfoRaw[genInfoIndex++] = reported ? lastGcInfo.m_genFragmentationAfter[i] : 0;
+    }
+
     for (int i = 0; i < 2; i++)
     {
         // convert it to 100-ns units that TimeSpan needs.
-        pauseInfoRaw[i] = (uint64_t)(lastGcInfo->m_pauseDurations[i]) * 10;
+        pauseInfoRaw[i] = (uint64_t)(lastGcInfo.m_pauseDurations[i]) * 10;
     }
 }
 

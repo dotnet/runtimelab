@@ -710,6 +710,7 @@ bool SatoriRegion::Sweep()
     int32_t objCount = 0;
     bool hasFinalizables = false;
     SatoriObject* o = FirstObject();
+    size_t usedEnd = o->Start();
     SweepPrefetcher prefetcher;
     SweepPrefetchStart(prefetcher, o);
     SatoriRelocatedRefQueue<8> updateQueue;
@@ -758,6 +759,7 @@ bool SatoriRegion::Sweep()
         objCount++; 
         occupancy += size;
         o = (SatoriObject*)(o->Start() + size);
+        usedEnd = o->Start();
     } while (o->Start() < objLimit);
 
     if (updatePointers)
@@ -777,6 +779,7 @@ bool SatoriRegion::Sweep()
     this->HasPinnedObjects() = false;
     this->m_individuallyPromoted = false;
     this->m_maxParseableEnd = objLimit;
+    this->m_usedEnd = usedEnd;
 
     SetOccupancy(occupancy, objCount);
     if (objCount !=0)
@@ -813,6 +816,15 @@ inline bool& SatoriRegion::HasPendingFinalizables()
 inline size_t SatoriRegion::Occupancy()
 {
     return m_occupancy;
+}
+
+// Bytes from the first object to the end of the last non-free object.
+// Free space within that span is fragmentation, the unused tail of the region is not counted.
+inline size_t SatoriRegion::UsedSpan()
+{
+    size_t first = FirstObject()->Start();
+    size_t span = m_usedEnd > first ? m_usedEnd - first : 0;
+    return max(span, m_occupancy);
 }
 
 inline size_t SatoriRegion::DemotedOccupancy()
