@@ -215,12 +215,15 @@ namespace Satori
     static const int LARGE_OBJECT_THRESHOLD = 32 * 1024;
 
     // freelist bucket contais items that fit at least 1 << (i + min_bits)
-    // min freelist capacity is 512.
+    // min freelist capacity is 256, but the spans below 512 go on the free lists only when memory is low.
+    // (see SatoriRegion::AddFreeSpace)
     // NB: allocation contexts refill from such small spans too. A refill sets up a frame for the helper call,
     //     but using the small spans keeps the working set lower.
-    static const int MIN_FREELIST_CAPACITY_BITS = 9;
+    static const int MIN_FREELIST_CAPACITY_BITS = 8;
     static const size_t MIN_FREELIST_CAPACITY = 1 << MIN_FREELIST_CAPACITY_BITS;
     static const int FREELIST_COUNT = Satori::REGION_BITS - MIN_FREELIST_CAPACITY_BITS;
+    // the smallest capacity that goes on the free lists when memory is not low.
+    static const size_t REGULAR_MIN_FREELIST_CAPACITY = 2 * MIN_FREELIST_CAPACITY;
 
     // large bucket size is 32K+ - so that any small obj would fit
     static const int LARGE_BUCKETS = 6;
@@ -869,11 +872,42 @@ public:
         return target;
     }
 
-    // DOTNET_GCHighMemPercent
+    // The physical memory that the GC works with: DOTNET_GCTotalPhysicalMemory, which counts as restricted, as a container would,
+    // or what the OS reports. Same as in the stock GC. (see GCHeap::Initialize)
+    static uint64_t PhysicalMemoryLimit(bool* isRestricted = nullptr)
+    {
+        uint64_t configured = (uint64_t)GCConfig::GetGCTotalPhysicalMemory();
+        if (configured != 0)
+        {
+            if (isRestricted)
+            {
+                *isRestricted = true;
+            }
+
+            return configured;
+        }
+
+        return GCToOSInterface::GetPhysicalMemoryLimit(isRestricted);
+    }
+
+    // DOTNET_GCHighMemPercent, at most 99. The physical memory above the threshold is kept free. (see GetAvailableMemory in SatoriRecycler.cpp)
+    // The default is the same as in the stock GC (see gc_heap::compute_memory_settings): 90, or with 80 GB or more,
+    // 100 - min(10, 3 + 47 / processor count). SatoriGC::Initialize stores what this returns as the setting.
     static uint32_t HighMemoryPercent()
     {
         uint32_t percent = (uint32_t)GCConfig::GetGCHighMemPercent();
-        return percent == 0 ? 99 : min(99u, percent);
+        if (percent != 0)
+        {
+            return min(99u, percent);
+        }
+
+        uint32_t availablePercent = 10;
+        if (PhysicalMemoryLimit() >= (uint64_t)80 * 1024 * 1024 * 1024)
+        {
+            availablePercent = min(availablePercent, 3 + 47 / GCToOSInterface::GetTotalProcessorCount());
+        }
+
+        return 100 - availablePercent;
     }
 
     // DOTNET_gcGen2Target
@@ -965,7 +999,7 @@ public:
     }
 
     // How many granules have their card slices in one OS page: 1 with 4 KB pages, 4 with 16 KB, 16 with 64 KB.
-    // Such slices are committed and decommitted together, see SatoriPage::DecommitCardSlices.
+    // Such slices are committed and decommitted together, and their page is counted once, see SatoriPage::TryCommitCardSlices.
     static size_t CardSliceGroupGranules()
     {
         return max((size_t)1, GCToOSInterface::GetPageSize() / Satori::CARD_SLICE_SIZE);
@@ -979,6 +1013,7 @@ public:
     // (a commit call costs more when many threads make it at once)
     // Regions are aligned to 2 MB, so the target is never past the end of the region.
     // Every step is a multiple of the commit granularity, so the commit of a region stays a whole number of watermark units.
+    // Near the hard limit, an allocation that the step does not fit commits only what it needs. (see SatoriRegion::AllocateDirty)
     static size_t CommitTarget(size_t regionStart, size_t committed, size_t ensureCommitted)
     {
         _ASSERTE(committed >= regionStart);

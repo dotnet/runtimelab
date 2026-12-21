@@ -122,14 +122,37 @@ public:
     // A forced collection ends a no-GC region first, unless endsNoGcRegion is false. Then it does not collect while a region blocks
     // collections or while one starts or ends, and no region starts until it has collected. (see StartNoGcRegion)
     void Collect(int generation, bool force, bool blocking, bool compact = false, bool aggressive = false, bool endsNoGcRegion = true);
+    void CollectBeforeOutOfMemory(size_t trimCount);
     int GetCondemnedGeneration();
     int GetRootScanTicket();
     size_t IncrementGen0Count();
     int64_t GetCollectionCount(int gen);
 
-    void TryStartGC(int generation, gc_reason reason);
+    // Returns true if it started a concurrent GC. A blocking GC that it starts is done when it returns.
+    // gen1Trigger is the allocation at which the budget starts a GC, as the caller compared it, or SIZE_MAX to read it here.
+    bool TryStartGC(int generation, gc_reason reason, size_t gen1Trigger = SIZE_MAX);
     bool HelpOnce(bool waitForGC = false);
-    void MaybeTriggerGC(gc_reason reason);
+    void MaybeTriggerGC(gc_reason reason, bool checkMemory = true);
+    void CheckMemoryBeforeAlloc(size_t allocSize);
+    bool IsMemoryCheckDue(size_t allocSize);
+
+    // A new limit moves the reserve, so the next allocation reads the memory status again. (see CheckMemoryBeforeAlloc)
+    // The count tells a read of the status that started before the change not to put the check off. (see CheckAvailableMemory)
+    // The caller has set the new limit, and the count goes up after it and before the check is due: the increment is interlocked,
+    // and the store that makes the check due is a release. The read of the status fences between its store and the count.
+    void InvalidateMemoryCheck()
+    {
+        Interlocked::Increment(&m_memoryLimitChanges);
+        VolatileStore(&m_memoryCheckAt, (size_t)0);
+    }
+
+    // how many GCs have released all free memory (see BlockingCollectImpl)
+    // NB: what reads the count only compares it, and a GC counts while the world is stopped. The count publishes nothing.
+    size_t GetTrimCount()
+    {
+        return VolatileLoadWithoutBarrier(&m_trimCount);
+    }
+
     bool IsBlockingPhase();
     bool IsIncrementalRelocationPause();
     void WaitForTrimmerToStop();
@@ -552,9 +575,35 @@ private:
     int m_percentTimeInGcSinceLastGc;
 
     size_t m_gen1Budget;
+    // the allocation at which the budget would start a GC, as of when the current GC started (see TryStartGC and Plan)
     size_t m_prevGen1Budget;
     size_t m_gen1OverrunPerCycle;
+    // When memory is low, the budget grows with the free space that the sweeping parks, and a GC starts this much
+    // before the budget runs out. (see AdjustHeuristics and Gen1BudgetAtTrigger)
+    size_t m_lowMemoryOverrun;
+    // what the allocations took between the last two GCs, which the last GC collected (see Plan)
+    size_t m_lastAllocatedInCycle;
+    // When memory is low and the full GCs find little garbage that a gen1 GC would not, the GCs are not forced to be full GCs.
+    // The full GCs that found little are counted, and so many of them in a row switch to gen1 GCs. (see AdjustHeuristics)
+    bool m_lowMemoryGen1;
+    int m_lowMemoryUnproductiveFullGcs;
+    int m_lowMemoryUnproductiveFullGcsToSwitch;
+    // the commit at which the heap gets to the reserve, as of the switch to gen1 GCs, or of the last full GC since
+    size_t m_lowMemoryGen1Committed;
+    // what was available above the reserve at the last GC, not counting the free committed memory (see AdjustHeuristics)
     size_t m_availableMemory;
+    // less than the margin was left above the reserve at the last GC, counting the free committed memory (see AdjustHeuristics)
+    bool m_isMemoryLow;
+    // what the heap had committed after the last GC that released all free memory, and the count of such GCs
+    size_t m_committedAfterTrim;
+    size_t m_trimCount;
+    // the commit count at which CheckMemoryBeforeAlloc reads the memory status again, and the claim of the thread that does
+    size_t m_memoryCheckAt;
+    int m_memoryCheckBusy;
+    // how many times the limit has changed (see InvalidateMemoryCheck)
+    size_t m_memoryLimitChanges;
+    // the committed free space in the reusable regions that the current GC drained, counted only when memory is low
+    size_t m_reusableCommittedBytes;
     size_t m_totalLimit;
 
     // Full GC notifications. (see SatoriFullGCNotification.cpp)
@@ -959,6 +1008,7 @@ private:
     void PushToTenuredQueues(SatoriRegion* region);
 
     void AdjustHeuristics();
+    size_t CheckAvailableMemory(size_t* total, size_t* toLimit);
     void DeactivateAllocatingRegions();
     void RequestCollection(CollectionRequest* request, size_t requestNumber);
     void CollectForced(int generation, bool blocking, bool compact, bool aggressive, gc_reason reason);
@@ -1075,6 +1125,7 @@ private:
     bool DrainDeferredSweepQueueConcurrent(int64_t deadline = 0);
     void DrainDeferredSweepQueueWorkerFn();
     void SweepAndReturnRegion(SatoriRegion* curRegion);
+    SatoriRegion* TryPopReusable(size_t minFree);
 
     void UpdateGcCounters(int64_t blockingStart);
 
@@ -1123,6 +1174,17 @@ private:
     FORCEINLINE size_t Gen2DirectAllocPressure()
     {
         return m_gen2AddedSinceLastCollection * SatoriUtil::Gen2Target() / 100;
+    }
+
+    // The allocation that triggers a GC: the budget, less what the allocations take while the GC marks, when memory is low.
+    // The budget is not complete until the sweeping has parked the regions, and only then does a GC start that much earlier.
+    // (see MaybeTriggerGC and AdjustHeuristics)
+    // The full GC approach check uses it too, so that it agrees with the trigger.
+    FORCEINLINE size_t Gen1BudgetAtTrigger()
+    {
+        size_t budget = m_gen1Budget;
+        size_t overrun = VolatileLoadWithoutBarrier(&m_deferredSweepCount) == 0 ? m_lowMemoryOverrun : 0;
+        return budget > overrun ? budget - overrun : 0;
     }
 
     void ASSERT_NO_WORK();

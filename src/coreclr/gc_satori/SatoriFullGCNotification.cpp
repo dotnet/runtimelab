@@ -183,7 +183,7 @@ bool SatoriRecycler::IsFullGCApproaching(uint32_t percent)
     // The next GC is a Gen2, and it starts when the Gen1 budget is spent.
     if (m_nextGcIsFullGc)
     {
-        size_t budget = m_gen1Budget;
+        size_t budget = Gen1BudgetAtTrigger();
         if (VolatileLoadWithoutBarrier(&m_gen1AddedSinceLastCollection) >= budget - budget / 100 * percent)
         {
             return true;

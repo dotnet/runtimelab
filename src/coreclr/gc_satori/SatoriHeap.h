@@ -40,31 +40,34 @@ class SatoriPage;
 class SatoriRegion;
 class SatoriObject;
 
-// Where a timed precommit looks at its deadline: while it searches for a cold granule, and right before each of its OS commits.
-enum class SatoriPrecommitPoint
+namespace Satori
 {
-    Search = 1,
-    CardSliceCommit = 2,
-    PayloadCommit = 3,
-};
-
-#if _DEBUG
-bool SatoriIsNoGcPrecommitExpired(int64_t deadline, SatoriPrecommitPoint point);
-bool SatoriWantsNoGcCardlessGranules();
-#endif
-
-inline bool SatoriHasPrecommitDeadlineExpired(int64_t deadline, SatoriPrecommitPoint point = SatoriPrecommitPoint::Search)
-{
-    if (deadline == 0)
+    // Where a timed precommit looks at its deadline: while it searches for a cold granule, and right before each of its OS commits.
+    enum class PrecommitPoint
     {
-        return false;
-    }
+        Search = 1,
+        CardSliceCommit = 2,
+        PayloadCommit = 3,
+    };
+
 #if _DEBUG
-    return SatoriIsNoGcPrecommitExpired(deadline, point);
-#else
-    (void)point;
-    return SatoriUtil::GetTimeStamp() - deadline >= 0;
+    bool IsNoGcPrecommitExpired(int64_t deadline, PrecommitPoint point);
+    bool WantsNoGcCardlessGranules();
 #endif
+
+    inline bool HasPrecommitDeadlineExpired(int64_t deadline, PrecommitPoint point = PrecommitPoint::Search)
+    {
+        if (deadline == 0)
+        {
+            return false;
+        }
+#if _DEBUG
+        return IsNoGcPrecommitExpired(deadline, point);
+#else
+        (void)point;
+        return SatoriUtil::GetTimeStamp() - deadline >= 0;
+#endif
+    }
 }
 
 class SatoriHeap
@@ -73,7 +76,7 @@ public:
     SatoriHeap() = delete;
     ~SatoriHeap() = delete;
 
-    static SatoriHeap* Create();
+    static SatoriHeap* Create(size_t hardLimit);
 
     bool TryAddRegularPage(SatoriPage*& newPage);
     // Adds a page for a region of the given size, and claims the region in it before the page is published.
@@ -197,7 +200,7 @@ public:
         size_t start = startHint % span;
         for (size_t i = 0; i < span; i++)
         {
-            if (deadline != 0 && (i & 63) == 63 && SatoriHasPrecommitDeadlineExpired(deadline))
+            if (deadline != 0 && (i & 63) == 63 && Satori::HasPrecommitDeadlineExpired(deadline))
             {
                 return false;
             }
@@ -217,13 +220,31 @@ public:
         return false;
     }
 
-    void IncBytesCommitted(size_t bytes)
-    {
-        Interlocked::ExchangeAdd64(&m_committedBytes, bytes);
-        _ASSERTE((ptrdiff_t)m_committedBytes > 0);
+    // Commits the memory and counts `charge` bytes of it as committed. The charge comes before the commit, so that the heap
+    // does not go over its hard limit, and is undone if the commit fails. Returns false if either happens.
+    // (the card slices of granules can share an OS page, and a commit of slices may cover pages that are committed and counted
+    // already, see SatoriPage::TryCommitCardSlices)
+    bool Commit(void* address, size_t size, size_t charge);
 
-        // Only the trimmer reads this, as a hint.
-        m_lastCommitTs = SatoriUtil::GetTimeStamp();
+    bool Commit(void* address, size_t size)
+    {
+        return Commit(address, size, size);
+    }
+
+    // The most that the heap may commit, or 0 if there is no limit. (see SatoriGC::Initialize)
+    size_t HardLimit()
+    {
+        return VolatileLoadWithoutBarrier(&m_hardLimit);
+    }
+
+    // Sets a new hard limit, unless the heap has committed more than that already. (see SatoriGC::RefreshMemoryLimit)
+    bool TrySetHardLimit(size_t hardLimit);
+
+    // Where the card slices of granules share an OS page, their claimers commit and count the page under this lock,
+    // so that it is counted once. (see SatoriPage::TryCommitCardSlices)
+    SatoriLock* CardCommitLock()
+    {
+        return &m_cardCommitLock;
     }
 
     // When memory was committed last, in GetTimeStamp() ticks. The trimmer leaves a growing heap alone.
@@ -286,6 +307,13 @@ private:
     // of the allocator then, and nothing may take that lock while holding this one.
     SatoriLock m_mapLock;
 
+    // Commits are counted and checked against the hard limit under this lock, and the limit changes under it, so that the heap
+    // never commits more than the limit. Decommits only subtract, they do not need it. Nothing else is taken while it is held.
+    SatoriLock m_commitLock;
+    // Taken before the commit lock. (see CardCommitLock)
+    SatoriLock m_cardCommitLock;
+    size_t m_hardLimit;
+    // includes the commits in progress
     size_t m_committedBytes;
     size_t m_trimmingBytes;
     int64_t m_lastCommitTs;

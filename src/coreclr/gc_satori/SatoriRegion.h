@@ -102,6 +102,12 @@ public:
     void AddFreeSpace(SatoriObject* freeObj, size_t size);
     void ReturnFreeSpace(SatoriObject * freeObj, size_t size);
 
+    // The smallest capacity of a free span that goes on the free lists. When memory is low, the spans of
+    // Satori::MIN_FREELIST_CAPACITY to Satori::REGULAR_MIN_FREELIST_CAPACITY go on them too: allocating there keeps more
+    // of the free space of the heap in use, at the cost of more refills of allocation contexts.
+    // The recycler sets it in the blocking phase, before the sweeping of the GC. (see SatoriRecycler::AdjustHeuristics)
+    static void SetMinFreeListCapacity(size_t capacity);
+
     int GetMaxFreeBucket();
     bool HasFreeSpaceInTopBucket();
     size_t FreeSpaceInTopNBuckets(int n);
@@ -235,6 +241,23 @@ public:
     void PreSweep();
     void FinishSweepForPreSwept();
 
+    // When memory is low, the sweeping and relocation of a GC count the bytes that died in the regions since their last sweep,
+    // and the next GC takes the count. A gen1 GC counts all of them, and a full GC counts, in each region, at most as many as were
+    // in the objects that the last sweep found alive. (see SatoriRecycler::AdjustHeuristics)
+    enum class DeadBytes : uint8_t
+    {
+        None,
+        All,
+        InSweptObjects,
+    };
+
+    // occupancyBefore is the occupancy as of the last sweep, with what was allocated since, and sweptOccupancy is the part
+    // that the last sweep found alive.
+    static void CountDeadBytes(DeadBytes what);
+    static size_t TakeDeadBytes();
+    static void NoteDeadBytes(size_t occupancyBefore, size_t occupancyAfter, size_t sweptOccupancy);
+    size_t SweptOccupancy();
+
     bool IsExposed(SatoriObject** location);
     bool AnyExposed(size_t from, size_t length);
     bool CheckEscapeRange(size_t dst, size_t src, size_t len);
@@ -325,6 +348,12 @@ private:
     static const int BITMAP_LENGTH = Satori::REGION_SIZE_GRANULARITY / sizeof(size_t) / sizeof(size_t) / 8;
 
     static const int SWEEP_PREFETCH_LINES = 8;
+
+    // see SetMinFreeListCapacity
+    static size_t s_minFreeListCapacity;
+    // see CountDeadBytes
+    static DeadBytes s_deadBytesToCount;
+    static size_t s_deadBytes;
 
     // unreachable finalizables wait this many to a FIFO while their memory is prefetched (see PendFinalizables)
     static const int FINALIZABLE_PREFETCH_QUEUE = 16;
@@ -440,6 +469,9 @@ private:
 
             size_t m_occupancy;
             size_t m_demotedOccupancy;
+            // The occupancy as of the last count of the live objects: a sweep, a thread-local GC, or relocation into the region.
+            // (see NoteDeadBytes)
+            size_t m_sweptOccupancy;
             // End of the current allocation window (<= m_allocEnd) when escape-tracking.
             size_t m_tlgcAllocEnd;
             // Upper bound on the end of all non-free objects in the region, bounds thread-local bitmap and index scans.

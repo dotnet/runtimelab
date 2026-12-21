@@ -85,11 +85,14 @@ public:
     // Claims a run of free granules, the lowest (or the highest) one that fits. Returns its first granule or SIZE_MAX.
     // The threads that claim runs must not run this on the same page at the same time, but other threads
     // may claim single granules meanwhile. If one takes a granule from the run, the claim is rolled back and tried again.
-    // When asked, only among the runs of warm granules.
-    size_t TryClaimRun(size_t count, bool fromTop, bool warmOnly = false);
-    // The granules are claimed and all of them are committed in full. The commit of a claimed granule does not change.
-    // A granule that was warm when it was looked at may not be after it is claimed: the trimmer can claim it, decommit it
-    // and publish it as free between the look and the claim.
+    // When `lastUnits != 0`, only among the runs that are committed in full, except the last granule,
+    // which needs only `lastUnits` committed from its start. (see FindRun)
+    size_t TryClaimRun(size_t count, bool fromTop, size_t lastUnits = 0);
+    // The granules are claimed, all of them but the last one are committed in full, and the last one has at least `lastUnits`
+    // committed from its start. The commit of a claimed granule does not change. A granule that had its commit when it was looked at
+    // may not after it is claimed: the trimmer can claim it, decommit it and publish it as free between the look and the claim.
+    bool IsCommittedFor(size_t first, size_t count, size_t lastUnits);
+    // Same, and the last granule is committed in full too.
     bool IsCommittedInFull(size_t first, size_t count);
     // Formats claimed granules as a region, with at least commitSize bytes from its start committed, (a whole number of watermark units)
     // for the memory that its first use needs. If that is not possible, gives the granules back and returns nullptr.
@@ -141,8 +144,9 @@ public:
     void AssertHeaderIsReadable(size_t granule);
 #endif
 
-    // What of the card table is committed: the slices of the card table's own granules (the header and the metadata), and the slices
-    // of the granules that have their cards. (With OS pages larger than a slice the OS may have a little more, see DecommitCardSlices.)
+    // What of the card table is committed: the slices of the card table's own granules (the header and the metadata), and the OS pages
+    // that hold the slices of the granules that have their cards. With OS pages larger than a slice, the slices of a group of granules
+    // share one. (see SatoriUtil::CardSliceGroupGranules)
     // All of it where the slices are not decommitted (see SatoriUtil::CanDecommitCardSlices).
     size_t CardTableCommittedBytes();
 
@@ -289,13 +293,14 @@ private:
 #if _DEBUG
     size_t CardlessGranules(size_t word);
 #endif
-    size_t FindRun(size_t count, bool fromTop, bool warmOnly);
-    size_t FreeWord(size_t word, bool warmOnly);
+    size_t FindRun(size_t count, bool fromTop, size_t lastUnits);
     bool TryClearRun(size_t first, size_t count);
     void ForgetSeenFree(size_t first, size_t count);
     bool IsTrimCandidate(size_t granule, bool onlyIfSeenFree);
     size_t PinnedCardSliceGranules();
+    bool SliceGroupHasCards(size_t granule);
     bool TryCommitCardSlices(size_t first, size_t count, int64_t deadline = 0, bool* budgetExpired = nullptr);
+    void ClearNoCards(size_t first, size_t end);
     void DecommitCardSlices(size_t first, size_t count);
     volatile int32_t* UnownedHeaderReaders();
 
@@ -350,8 +355,9 @@ private:
             size_t* m_warmBitmap;
             // 1 byte per granule, meaningful only while the granule is free.
             // How much of the granule from its start is committed, in WATERMARK_UNITs (0 - 64), and the bit WATERMARK_NO_CARDS, which
-            // says that the granule's slice of the card table is decommitted too (only with 0 units). A granule that is in use has its cards,
-            // whatever its byte says: the claim commits them (FormatClaimed), and the trimmer decommits them with the free granule's memory,
+            // says that the granule does not have its slice of the card table (only with 0 units): the slice is decommitted, unless it shares
+            // an OS page with the slice of a granule that has its cards (see SliceGroupHasCards). A granule that is in use has its cards,
+            // and the bit is clear: the claim commits them (FormatClaimed), and the trimmer decommits them with the free granule's memory,
             // where the slices are decommitted at all (see SatoriUtil::CanDecommitCardSlices).
             uint8_t* m_commitWatermarks;
             // 1 byte per granule, meaningful only while the granule is free.

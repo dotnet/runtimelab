@@ -212,7 +212,15 @@ int SatoriGC::CollectionCount(int generation, int get_bgc_fgc_coutn)
 
 int SatoriGC::StartNoGCRegion(uint64_t totalSize, bool lohSizeKnown, uint64_t lohSize, bool disallowFullBlockingGC)
 {
-    return m_heap->Recycler()->StartNoGcRegion(totalSize, lohSizeKnown, lohSize, disallowFullBlockingGC, g_totalPhysicalMem);
+    // the region cannot have more than the heap may commit
+    uint64_t limit = g_totalPhysicalMem;
+    size_t hardLimit = m_heap->HardLimit();
+    if (hardLimit != 0)
+    {
+        limit = min(limit, (uint64_t)hardLimit);
+    }
+
+    return m_heap->Recycler()->StartNoGcRegion(totalSize, lohSizeKnown, lohSize, disallowFullBlockingGC, limit);
 }
 
 int SatoriGC::EndNoGCRegion()
@@ -683,11 +691,98 @@ GCHeapType SatoriGC::GetGCHeapType()
     return GC_HEAP_CUSTOM;
 }
 
+// The most that the heap may commit, from the settings, computed the same way as in the stock GC, or 0 for no limit.
+// (see gc_heap::compute_hard_limit and gc_heap::compute_memory_settings)
+// Satori has one heap for the objects of all kinds, so the limits for the SOH, LOH and POH limit their sum.
+// Returns false for the settings that the stock GC rejects.
+static bool ComputeHardLimit(uint64_t totalPhysicalMem, bool isRestricted, size_t* hardLimit)
+{
+    uint64_t limit = (uint64_t)GCConfig::GetGCHeapHardLimit();
+    uint64_t limitSoh = (uint64_t)GCConfig::GetGCHeapHardLimitSOH();
+    uint64_t limitLoh = (uint64_t)GCConfig::GetGCHeapHardLimitLOH();
+    uint64_t limitPoh = (uint64_t)GCConfig::GetGCHeapHardLimitPOH();
+
+    if (limitSoh || limitLoh || limitPoh)
+    {
+        if (!limitSoh || !limitLoh)
+        {
+            return false;
+        }
+    }
+    else
+    {
+        uint32_t percentSoh = (uint32_t)GCConfig::GetGCHeapHardLimitSOHPercent();
+        uint32_t percentLoh = (uint32_t)GCConfig::GetGCHeapHardLimitLOHPercent();
+        uint32_t percentPoh = (uint32_t)GCConfig::GetGCHeapHardLimitPOHPercent();
+        if (percentSoh || percentLoh || percentPoh)
+        {
+            if (percentSoh == 0 || percentSoh >= 100 ||
+                percentLoh == 0 || percentLoh >= 100 ||
+                percentPoh >= 100 ||
+                percentSoh + percentLoh + percentPoh >= 100)
+            {
+                return false;
+            }
+
+            limitSoh = totalPhysicalMem * percentSoh / 100;
+            limitLoh = totalPhysicalMem * percentLoh / 100;
+            limitPoh = totalPhysicalMem * percentPoh / 100;
+        }
+    }
+
+    if (limitSoh)
+    {
+        // The stock GC allows no POH limit only with large pages, which Satori does not use.
+        if (!limitPoh)
+        {
+            return false;
+        }
+
+        limit = limitSoh + limitLoh + limitPoh;
+    }
+
+    if (!limit)
+    {
+        uint32_t percent = (uint32_t)GCConfig::GetGCHeapHardLimitPercent();
+        if (percent > 0 && percent < 100)
+        {
+            limit = totalPhysicalMem * percent / 100;
+        }
+    }
+
+#ifdef HOST_64BIT
+    // In a container, with no limit configured, the heap may commit 75% of the container's memory.
+    if (!limit && isRestricted)
+    {
+        limit = max((uint64_t)20 * 1024 * 1024, totalPhysicalMem * 75 / 100);
+    }
+#else
+    (void)isRestricted;
+    if (limit > SIZE_MAX)
+    {
+        return false;
+    }
+#endif // HOST_64BIT
+
+    *hardLimit = (size_t)limit;
+    return true;
+}
+
 HRESULT SatoriGC::Initialize()
 {
-    g_totalPhysicalMem = GCToOSInterface::GetPhysicalMemoryLimit(&g_isRestrictedPhysicalMem);
+    g_totalPhysicalMem = SatoriUtil::PhysicalMemoryLimit(&g_isRestrictedPhysicalMem);
     GCConfig::SetGCHighMemPercent(SatoriUtil::HighMemoryPercent());
     GCConfig::SetLOHThreshold(GetLOHThreshold());
+
+    size_t hardLimit;
+    if (!ComputeHardLimit(g_totalPhysicalMem, g_isRestrictedPhysicalMem, &hardLimit))
+    {
+        GCToEEInterface::LogErrorToHost("The GC heap hard limit settings are not valid, check the GCHeapHardLimit settings.");
+        return CLR_E_GC_BAD_HARD_LIMIT;
+    }
+
+    // what GC.GetConfigurationVariables reports, same as in the stock GC
+    GCConfig::SetGCHeapHardLimit((int64_t)hardLimit);
 
 #if defined(TARGET_AMD64) || defined(TARGET_ARM64)
     // ahead of the heap, the recycler asks for a variant of RhpAssignRef when it initializes
@@ -696,7 +791,7 @@ HRESULT SatoriGC::Initialize()
 
     SatoriUtil::Initialize();
     SatoriObject::Initialize();
-    m_heap = SatoriHeap::Create();
+    m_heap = SatoriHeap::Create(hardLimit);
     if (m_heap == nullptr || !SatoriHandlePartitioner::Initialize(m_heap->Allocator()))
     {
         return E_OUTOFMEMORY;
@@ -853,7 +948,24 @@ size_t SatoriGC::GetNow()
 
 Object* SatoriGC::Alloc(gc_alloc_context* acontext, size_t size, uint32_t flags)
 {
-    return m_heap->Allocator()->Alloc((SatoriAllocationContext*)acontext, size, flags);
+    SatoriRecycler* recycler = m_heap->Recycler();
+    size_t trimCount = recycler->GetTrimCount();
+    Object* result = m_heap->Allocator()->Alloc((SatoriAllocationContext*)acontext, size, flags);
+    if (result == nullptr && !(flags & GC_ALLOC_IMMORTAL))
+    {
+        // Out of memory. Same as in the stock GC, compact and release all free memory, and try once more before giving up.
+        // The allocation may have done that already, (see CheckMemoryBeforeAlloc) and inside a no-GC region nothing is collected.
+        // (see CollectBeforeOutOfMemory)
+        // Not for an object larger than the limit, nothing that a GC frees can make room for that.
+        size_t hardLimit = m_heap->HardLimit();
+        if (size < (hardLimit != 0 ? hardLimit : g_totalPhysicalMem))
+        {
+            recycler->CollectBeforeOutOfMemory(trimCount);
+            result = m_heap->Allocator()->Alloc((SatoriAllocationContext*)acontext, size, flags);
+        }
+    }
+
+    return result;
 }
 
 void SatoriGC::PublishObject(uint8_t* obj)
@@ -1149,7 +1261,8 @@ void SatoriGC::GetMemoryInfo(uint64_t* highMemLoadThresholdBytes, uint64_t* tota
 
     uint64_t totalLimit = g_totalPhysicalMem;
     *highMemLoadThresholdBytes = totalLimit * SatoriUtil::HighMemoryPercent() / 100;
-    *totalAvailableMemoryBytes = totalLimit;
+    size_t hardLimit = m_heap->HardLimit();
+    *totalAvailableMemoryBytes = hardLimit != 0 ? hardLimit : totalLimit;
 
     uint32_t memLoad = GetMemoryLoad();
     *lastRecordedMemLoadBytes = memLoad * totalLimit / 100;
@@ -1301,7 +1414,37 @@ void SatoriGC::BulkMoveWithWriteBarrier(void* dst, const void* src, size_t byteC
 
 int SatoriGC::RefreshMemoryLimit()
 {
-    return 0;
+    // The physical memory that DOTNET_GCTotalPhysicalMemory sets does not change, and as in the stock GC, neither does the limit.
+    if (GCConfig::GetGCTotalPhysicalMemory() != 0)
+    {
+        return refresh_success;
+    }
+
+    bool isRestricted;
+    uint64_t totalPhysicalMem = SatoriUtil::PhysicalMemoryLimit(&isRestricted);
+
+    GCConfig::RefreshHeapHardLimitSettings();
+    refresh_memory_limit_status status = refresh_success;
+    size_t hardLimit;
+    if (!ComputeHardLimit(totalPhysicalMem, isRestricted, &hardLimit))
+    {
+        status = refresh_hard_limit_invalid;
+    }
+    else if (!m_heap->TrySetHardLimit(hardLimit))
+    {
+        status = refresh_hard_limit_too_low;
+    }
+    else
+    {
+        g_totalPhysicalMem = totalPhysicalMem;
+        g_isRestrictedPhysicalMem = isRestricted;
+        // after the new limit is set (see InvalidateMemoryCheck)
+        m_heap->Recycler()->InvalidateMemoryCheck();
+    }
+
+    // what GC.GetConfigurationVariables reports: the limit in force, also when the new settings are rejected. (see Initialize)
+    GCConfig::SetGCHeapHardLimit((int64_t)m_heap->HardLimit());
+    return (int)status;
 }
 
 enable_no_gc_region_callback_status SatoriGC::EnableNoGCRegionCallback(NoGCRegionCallbackFinalizerWorkItem* callback, uint64_t callback_threshold)

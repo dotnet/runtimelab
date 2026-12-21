@@ -84,6 +84,12 @@ public:
     void CloseNoGcSmallContextOnThreadExit(SatoriAllocationContext* context);
 
     SatoriWorkChunk* TryGetWorkChunk();
+    // TryGetWorkChunk does not try to get more chunks after a failure, until this is called when a GC starts or ends.
+    void ResetWorkChunkFailure()
+    {
+        m_workChunkRefillFailed = false;
+    }
+
     SatoriWorkChunk* GetWorkChunk();
     void ReturnWorkChunk(SatoriWorkChunk* chunk);
     void ReturnWorkChunks(SatoriWorkChunk* first, SatoriWorkChunk* last);
@@ -150,6 +156,8 @@ private:
 
     // the shard to publish the next chain of fresh work chunks to. Protected by m_workChunkRefillLock.
     size_t m_workChunkRefillShard;
+    // a refill found no memory, see TryGetWorkChunk
+    bool m_workChunkRefillFailed;
 
     // Small objects are allocated most often, thus their counter is sharded,
     // one counter per ALLOCATED_BYTES_COUNTER_PROCESSORS processors.
@@ -205,7 +213,7 @@ private:
     static void CatchUpAllocationTick(AllocatedBytesCounter* counter);
     static void MaybeFireAllocationTick(AllocatedBytesCounter* counter, size_t total, AllocationTickKind kind, SatoriObject* obj, size_t size);
 
-    void UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext * context);
+    void UpdateAllocStatsAndHelpIfNeeded(SatoriAllocationContext * context, bool checkMemory = true);
     bool GatedThreadLocalCollectAndRetry(SatoriRegion* region, size_t allocBytes, size_t size, ThreadLocalCollectionTrigger trigger);
     NOINLINE void RefundUnusedSmallContextForNoGc(SatoriAllocationContext* context);
     void CheckNoGcAllowanceBySize(SatoriAllocationContext* context, size_t size);
@@ -223,6 +231,7 @@ private:
     SatoriRegion* TryClaimRegion(size_t granules, bool longLived, size_t commitSize, bool& outOfMemory);
     size_t TryClaimInPage(SatoriPage* page, size_t granules, bool longLived);
     SatoriRegion* TryClaimWarmRegion(size_t granules, bool longLived, size_t commitSize);
+    SatoriPage* TryClaimWarmRun(size_t granules, bool longLived, size_t commitSize, size_t* first);
     SatoriRegion* TryGetCachedRegion();
     bool TryCacheRegion(SatoriRegion* region);
     void FreeToBitmap(SatoriRegion* region);

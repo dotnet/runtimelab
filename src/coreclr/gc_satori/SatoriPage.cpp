@@ -90,14 +90,13 @@ SatoriPage* SatoriPage::InitializeAt(size_t address, size_t pageSize, SatoriHeap
     // Where the slices are not decommitted, every granule has its cards from the start: no granule gets the WATERMARK_NO_CARDS bit below.
     _ASSERTE(SatoriUtil::CanDecommitCardSlices() ? commitSize < cardTableSize : commitSize >= cardTableSize);
 
-    if (!GCToOSInterface::VirtualCommit((void*)address, commitSize))
+    if (!heap->Commit((void*)address, commitSize))
     {
         GCToOSInterface::VirtualRelease(result, pageSize);
         status = InitStatus::CommitFailed;
         return nullptr;
     }
 
-    heap->IncBytesCommitted(commitSize);
     result->m_end = address + pageSize;
     result->m_firstRegion = address + cardTableSize;
     result->m_initialCommit = address + commitSize;
@@ -459,7 +458,7 @@ size_t SatoriPage::TryClaimColdGranule(bool& budgetExpired, int64_t deadline)
     size_t wordCount = GranuleCount() / 64;
     for (size_t word = FirstGranule() / 64; word < wordCount; word++)
     {
-        if (SatoriHasPrecommitDeadlineExpired(deadline))
+        if (Satori::HasPrecommitDeadlineExpired(deadline))
         {
             budgetExpired = true;
             return SIZE_MAX;
@@ -467,7 +466,7 @@ size_t SatoriPage::TryClaimColdGranule(bool& budgetExpired, int64_t deadline)
 
         size_t eligible = ~(size_t)0;
 #if _DEBUG
-        if (deadline != 0 && SatoriWantsNoGcCardlessGranules())
+        if (deadline != 0 && Satori::WantsNoGcCardlessGranules())
         {
             // Test only: the granules that have no card slice, so that a test can stop a precommit between its two OS commits.
             eligible = CardlessGranules(word);
@@ -540,7 +539,7 @@ bool SatoriPage::TryPrecommitColdGranule(bool& outOfMemory, bool& budgetExpired,
 
         size_t committedEnd = granuleStart + (committedUnits << Satori::WATERMARK_UNIT_BITS);
         size_t toCommit = Satori::REGION_SIZE_GRANULARITY - (committedUnits << Satori::WATERMARK_UNIT_BITS);
-        if (SatoriHasPrecommitDeadlineExpired(deadline, SatoriPrecommitPoint::PayloadCommit))
+        if (Satori::HasPrecommitDeadlineExpired(deadline, Satori::PrecommitPoint::PayloadCommit))
         {
             // Keep any card slice committed above, return the granule still cold, and stop without reporting OOM.
             PublishFreeGranules(granule, 1);
@@ -548,15 +547,14 @@ bool SatoriPage::TryPrecommitColdGranule(bool& outOfMemory, bool& budgetExpired,
             return false;
         }
 
-        if (!GCToOSInterface::VirtualCommit((void*)committedEnd, toCommit))
+        if (!m_heap->Commit((void*)committedEnd, toCommit))
         {
-            // Any card slice committed above is already accounted for in IncBytesCommitted and m_commitWatermarks[granule].
+            // Any card slice committed above is already accounted for in the heap's commit count and m_commitWatermarks[granule].
             PublishFreeGranules(granule, 1);
             outOfMemory = true;
             return false;
         }
 
-        m_heap->IncBytesCommitted(toCommit);
 #if _DEBUG
         m_freeStamps[granule] = Interlocked::Increment(&s_freeClock);
 #endif
@@ -586,51 +584,68 @@ size_t SatoriPage::CardlessGranules(size_t word)
 }
 #endif
 
-// The free bits of a word, and when asked, only the free granules that are committed in full.
-// The warm bit of a granule is written before its free bit is set, so a free granule has its warm bit.
-size_t SatoriPage::FreeWord(size_t word, bool warmOnly)
-{
-    size_t bits = m_freeBitmap[word];
-    return warmOnly ? bits & m_warmBitmap[word] : bits;
-}
-
 // Finds the first granule of a run of free granules that is the lowest (or the highest) among the runs that fit.
-// When asked, only among the runs of free granules that are committed in full.
-// The free bits are read as they are, claimers of single granules could change them meanwhile.
-size_t SatoriPage::FindRun(size_t count, bool fromTop, bool warmOnly)
+// When `lastUnits != 0`, only among the runs that a claim can format with nothing to commit: the granules of the run are committed in full,
+// except the last one, which needs only `lastUnits` committed. (see FormatClaimed) A free granule is committed in full when it is warm.
+// The bits and the watermarks are read as they are, claimers of single granules could change them meanwhile.
+// Only a claim makes the watermarks stable, see IsCommittedFor.
+size_t SatoriPage::FindRun(size_t count, bool fromTop, size_t lastUnits)
 {
     _ASSERTE(count > 1);
+    _ASSERTE(lastUnits <= Satori::WATERMARK_UNITS_PER_GRANULE);
 
     size_t first = FirstGranule();
     size_t end = GranuleCount();
-    size_t runLength = 0;
 
+    // The granules of a run before the last one are free, and warm if the run must be committed. They are counted from the bits.
+    // The last granule is looked up once there are enough granules before it, so a word with none of the others is skipped.
+    size_t coldToo = lastUnits ? 0 : SIZE_MAX;
+    auto bodyBits = [&](size_t word)
+    {
+        return m_freeBitmap[word] & (m_warmBitmap[word] | coldToo);
+    };
+
+    // A free granule that is not warm has some of its memory committed, and that may be enough for the last granule of a run.
+    auto canEndRun = [&](size_t granule)
+    {
+        if (granule >= end || !((m_freeBitmap[granule / 64] >> (granule % 64)) & 1))
+        {
+            return false;
+        }
+
+        return lastUnits == 0 ||
+            ((m_warmBitmap[granule / 64] >> (granule % 64)) & 1) ||
+            (m_commitWatermarks[granule] & Satori::WATERMARK_UNITS_MASK) >= lastUnits;
+    };
+
+    // the count of the granules in a row that can come before the last one of a run, up to this one (or from this one up)
+    size_t bodyLength = 0;
     if (!fromTop)
     {
         size_t granule = first;
         while (granule < end)
         {
-            size_t word = FreeWord(granule / 64, warmOnly);
+            size_t bits = bodyBits(granule / 64);
             size_t bit = granule % 64;
-            if (bit == 0 && word == 0)
+            if (bit == 0 && bits == 0)
             {
-                // nothing is free in the word
-                runLength = 0;
+                // no run goes on through the word. Whether its lowest granule can end a run was seen at the granule before.
+                bodyLength = 0;
                 granule += 64;
                 continue;
             }
 
-            if ((word >> bit) & 1)
+            if ((bits >> bit) & 1)
             {
-                // this is the end of the run if it is long enough.
-                if (++runLength == count)
+                // the run ends with the next granule if it is long enough and that granule can end it.
+                if (++bodyLength >= count - 1 && canEndRun(granule + 1))
                 {
-                    return granule + 1 - count;
+                    return granule + 2 - count;
                 }
             }
             else
             {
-                runLength = 0;
+                bodyLength = 0;
             }
 
             granule++;
@@ -643,26 +658,26 @@ size_t SatoriPage::FindRun(size_t count, bool fromTop, bool warmOnly)
         while (granule > first)
         {
             size_t current = granule - 1;
-            size_t word = FreeWord(current / 64, warmOnly);
+            size_t bits = bodyBits(current / 64);
             size_t bit = current % 64;
-            if (bit == 63 && word == 0)
+            if (bit == 63 && bits == 0)
             {
-                runLength = 0;
+                bodyLength = 0;
                 granule -= 64;
                 continue;
             }
 
-            if ((word >> bit) & 1)
+            if ((bits >> bit) & 1)
             {
-                // this is the start of the run if it is long enough.
-                if (++runLength == count)
+                // this is the start of the run if it is long enough and the granule after the first count - 1 can end it.
+                if (++bodyLength >= count - 1 && canEndRun(current + count - 1))
                 {
                     return current;
                 }
             }
             else
             {
-                runLength = 0;
+                bodyLength = 0;
             }
 
             granule--;
@@ -717,13 +732,13 @@ bool SatoriPage::TryClearRun(size_t first, size_t count)
     return true;
 }
 
-size_t SatoriPage::TryClaimRun(size_t count, bool fromTop, bool warmOnly)
+size_t SatoriPage::TryClaimRun(size_t count, bool fromTop, size_t lastUnits)
 {
     // Every failed attempt means that somebody claimed a granule of the run that we found. That is rare,
     // and it is not worth looking for long on this page if it keeps happening.
     for (int attempt = 0; attempt < 4; attempt++)
     {
-        size_t first = FindRun(count, fromTop, warmOnly);
+        size_t first = FindRun(count, fromTop, lastUnits);
         if (first == SIZE_MAX || TryClearRun(first, count))
         {
             return first;
@@ -733,9 +748,11 @@ size_t SatoriPage::TryClaimRun(size_t count, bool fromTop, bool warmOnly)
     return SIZE_MAX;
 }
 
-bool SatoriPage::IsCommittedInFull(size_t first, size_t count)
+bool SatoriPage::IsCommittedFor(size_t first, size_t count, size_t lastUnits)
 {
-    for (size_t granule = first; granule < first + count; granule++)
+    _ASSERTE(count > 0 && lastUnits <= Satori::WATERMARK_UNITS_PER_GRANULE);
+    size_t last = first + count - 1;
+    for (size_t granule = first; granule < last; granule++)
     {
         if (m_commitWatermarks[granule] != Satori::WATERMARK_UNITS_PER_GRANULE)
         {
@@ -743,7 +760,12 @@ bool SatoriPage::IsCommittedInFull(size_t first, size_t count)
         }
     }
 
-    return true;
+    return (m_commitWatermarks[last] & Satori::WATERMARK_UNITS_MASK) >= lastUnits;
+}
+
+bool SatoriPage::IsCommittedInFull(size_t first, size_t count)
+{
+    return IsCommittedFor(first, count, Satori::WATERMARK_UNITS_PER_GRANULE);
 }
 
 // Gives back a page that was not published. The only thing committed in it is the card table: its header, and the slices that a claim
@@ -782,28 +804,50 @@ size_t SatoriPage::CardTableCommittedBytes()
         return min(m_initialCommit, m_firstRegion) - Start();
     }
 
+    // whole OS pages, see TryCommitCardSlices
+    size_t group = SatoriUtil::CardSliceGroupGranules();
+    _ASSERTE(GranuleCount() % group == 0);
     size_t slices = PinnedCardSliceGranules();
-    for (size_t granule = slices; granule < GranuleCount(); granule++)
+    for (size_t granule = slices; granule < GranuleCount(); granule += group)
     {
-        if ((m_commitWatermarks[granule] & Satori::WATERMARK_NO_CARDS) == 0)
+        if (SliceGroupHasCards(granule))
         {
-            slices++;
+            slices += group;
         }
     }
 
     return slices * Satori::CARD_SLICE_SIZE;
 }
 
+// Whether any granule of the group from `granule`, whose card slices share an OS page (see SatoriUtil::CardSliceGroupGranules), has its cards.
+// The page is committed, and counted once, while any of them has. A granule in use has its cards, and its WATERMARK_NO_CARDS bit is clear.
+bool SatoriPage::SliceGroupHasCards(size_t granule)
+{
+    size_t group = SatoriUtil::CardSliceGroupGranules();
+    _ASSERTE(granule % group == 0 && granule + group <= GranuleCount());
+    for (size_t g = granule; g < granule + group; g++)
+    {
+        if ((m_commitWatermarks[g] & Satori::WATERMARK_NO_CARDS) == 0)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // The claimer: commits the card slices of the claimed granules that do not have them, before the granules' memory is committed and
 // before the region is published, and clears their WATERMARK_NO_CARDS bits. The granules are ours.
 // A recommitted slice is zero, which is a valid state of cards (BLANK); it is set to EPHEMERAL, as the cards of a new page are, so that
 // the write barrier does not mark the cards of an ephemeral region (it marks a card only when it is BLANK).
-// With OS pages larger than a slice, the OS pages that cover the slices are committed (they may be committed already, for the
-// neighbors that share them), and only the slices of our granules are written.
+// With OS pages larger than a slice, the OS pages that cover the slices are committed, and only the slices of our granules are written.
+// A page that a neighbor's slice has committed already is not counted again: the claimers of the granules of a group check whether
+// any of them has its cards, commit, and clear their bits under the card commit lock of the heap, and only the first one counts the page.
+// The trimmer decommits only the groups whose granules are all its own, so the pages that we find committed stay so. (see DecommitCardSlices)
 // Returns false if a commit failed. The slices that were committed stay so, and their bits say it.
 bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadline, bool* budgetExpired)
 {
-    size_t osPage = GCToOSInterface::GetPageSize();
+    size_t group = SatoriUtil::CardSliceGroupGranules();
     size_t granule = first;
     while (granule < first + count)
     {
@@ -819,23 +863,47 @@ bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadlin
             runEnd++;
         }
 
-        size_t sliceStart = Start() + granule * Satori::CARD_SLICE_SIZE;
-        size_t sliceEnd = Start() + runEnd * Satori::CARD_SLICE_SIZE;
-        size_t commitStart = ALIGN_DOWN(sliceStart, osPage);
-        size_t commitEnd = ALIGN_UP(sliceEnd, osPage);
-        if (SatoriHasPrecommitDeadlineExpired(deadline, SatoriPrecommitPoint::CardSliceCommit))
+        if (Satori::HasPrecommitDeadlineExpired(deadline, Satori::PrecommitPoint::CardSliceCommit))
         {
             _ASSERTE(budgetExpired != nullptr);
             *budgetExpired = true;
             return false;
         }
 
-        if (!GCToOSInterface::VirtualCommit((void*)commitStart, commitEnd - commitStart))
+        // the OS pages that cover the slices, those of whole groups
+        size_t groupsStart = ALIGN_DOWN(granule, group);
+        size_t groupsEnd = ALIGN_UP(runEnd, group);
+        void* commitStart = (void*)(Start() + groupsStart * Satori::CARD_SLICE_SIZE);
+        size_t commitSize = (groupsEnd - groupsStart) * Satori::CARD_SLICE_SIZE;
+        if (group == 1)
         {
-            return false;
-        }
+            // a slice per OS page, nobody else's
+            if (!m_heap->Commit(commitStart, commitSize))
+            {
+                return false;
+            }
 
-        m_heap->IncBytesCommitted(sliceEnd - sliceStart);
+            ClearNoCards(granule, runEnd);
+        }
+        else
+        {
+            SatoriLockHolder holder(m_heap->CardCommitLock());
+            size_t charge = 0;
+            for (size_t g = groupsStart; g < groupsEnd; g += group)
+            {
+                if (!SliceGroupHasCards(g))
+                {
+                    charge += group * Satori::CARD_SLICE_SIZE;
+                }
+            }
+
+            if (charge != 0 && !m_heap->Commit(commitStart, commitSize, charge))
+            {
+                return false;
+            }
+
+            ClearNoCards(granule, runEnd);
+        }
 
         for (size_t g = granule; g < runEnd; g++)
         {
@@ -846,9 +914,6 @@ bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadlin
             {
                 memset((void*)(Start() + g * Satori::CARD_SLICE_SIZE), Satori::CardState::EPHEMERAL, Satori::CARD_SLICE_SIZE);
             }
-
-            _ASSERTE(m_commitWatermarks[g] == Satori::WATERMARK_NO_CARDS);
-            m_commitWatermarks[g] = 0;
         }
 
         granule = runEnd;
@@ -857,12 +922,21 @@ bool SatoriPage::TryCommitCardSlices(size_t first, size_t count, int64_t deadlin
     return true;
 }
 
+void SatoriPage::ClearNoCards(size_t first, size_t end)
+{
+    for (size_t g = first; g < end; g++)
+    {
+        _ASSERTE(m_commitWatermarks[g] == Satori::WATERMARK_NO_CARDS);
+        m_commitWatermarks[g] = 0;
+    }
+}
+
 // The trimmer: decommits the card slices of the granules of a run that it has claimed and whose memory it has just decommitted, and sets
 // their WATERMARK_NO_CARDS bits. Nobody reads or writes the cards of a free granule: its card groups are blank (every scan of the cards
 // asserts that a group that is not blank belongs to a region in use), and the write barrier marks cards only of objects.
 // With OS pages larger than a slice, an OS page is decommitted only when it covers the slices of granules of this run alone: the
 // granules that share it are all free and claimed by us. Granules at the edges of the run keep their slices, and so do the granules
-// that share an OS page with the header.
+// that share an OS page with the header. The page of a group with cards was counted once, and is uncounted once. (see TryCommitCardSlices)
 void SatoriPage::DecommitCardSlices(size_t first, size_t count)
 {
     size_t group = SatoriUtil::CardSliceGroupGranules();
@@ -873,37 +947,26 @@ void SatoriPage::DecommitCardSlices(size_t first, size_t count)
         return;
     }
 
+#if _DEBUG
+    for (size_t g = low; g < high; g++)
+    {
+        _ASSERTE((m_commitWatermarks[g] & Satori::WATERMARK_UNITS_MASK) == 0);
+    }
+#endif
+
     size_t granule = low;
     while (granule < high)
     {
-        // runs of groups that have any slice to decommit
-        bool any = false;
-        for (size_t g = granule; g < granule + group; g++)
-        {
-            _ASSERTE((m_commitWatermarks[g] & Satori::WATERMARK_UNITS_MASK) == 0);
-            any |= (m_commitWatermarks[g] & Satori::WATERMARK_NO_CARDS) == 0;
-        }
-
-        if (!any)
+        // runs of groups that have their OS pages committed
+        if (!SliceGroupHasCards(granule))
         {
             granule += group;
             continue;
         }
 
         size_t runEnd = granule + group;
-        while (runEnd < high)
+        while (runEnd < high && SliceGroupHasCards(runEnd))
         {
-            bool next = false;
-            for (size_t g = runEnd; g < runEnd + group; g++)
-            {
-                next |= (m_commitWatermarks[g] & Satori::WATERMARK_NO_CARDS) == 0;
-            }
-
-            if (!next)
-            {
-                break;
-            }
-
             runEnd += group;
         }
 
@@ -911,18 +974,12 @@ void SatoriPage::DecommitCardSlices(size_t first, size_t count)
         size_t end = Start() + runEnd * Satori::CARD_SLICE_SIZE;
         if (GCToOSInterface::VirtualDecommit((void*)start, end - start))
         {
-            size_t had = 0;
             for (size_t g = granule; g < runEnd; g++)
             {
-                if ((m_commitWatermarks[g] & Satori::WATERMARK_NO_CARDS) == 0)
-                {
-                    had++;
-                }
-
                 m_commitWatermarks[g] = Satori::WATERMARK_NO_CARDS;
             }
 
-            m_heap->DecBytesCommitted(had * Satori::CARD_SLICE_SIZE);
+            m_heap->DecBytesCommitted(end - start);
         }
 
         granule = runEnd;
@@ -1389,13 +1446,12 @@ SatoriRegion* SatoriPage::FormatClaimed(size_t first, size_t count, size_t commi
     bool committedGaps = ForEachCommitGap(this, first, count, committed, m_commitWatermarks,
         [&](size_t gapStart, size_t gapEnd)
         {
-            if (!GCToOSInterface::VirtualCommit((void*)gapStart, gapEnd - gapStart))
+            if (!m_heap->Commit((void*)gapStart, gapEnd - gapStart))
             {
                 failedAt = gapStart;
                 return false;
             }
 
-            m_heap->IncBytesCommitted(gapEnd - gapStart);
             return true;
         }
     );

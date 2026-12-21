@@ -52,6 +52,9 @@
 #include "SatoriWorkChunk.h"
 
 const int SatoriRegion::MAX_LARGE_OBJ_SIZE = Satori::REGION_SIZE_GRANULARITY - Satori::MIN_FREE_SIZE - offsetof(SatoriRegion, m_firstObject);
+size_t SatoriRegion::s_minFreeListCapacity = Satori::REGULAR_MIN_FREELIST_CAPACITY;
+SatoriRegion::DeadBytes SatoriRegion::s_deadBytesToCount = SatoriRegion::DeadBytes::None;
+size_t SatoriRegion::s_deadBytes = 0;
 
 // Prefetch queue for traversals of thread-local object graphs (marking and escaping).
 // On Roslyn, lengths 4 and 8 performed the same, 16 and 32 were worse.
@@ -346,6 +349,7 @@ void SatoriRegion::MakeBlank()
     // assume all space reserved to allocations will be used
     // (we will revert what will be unused)
     m_occupancy = m_allocEnd - m_allocStart;
+    m_sweptOccupancy = 0;
     // this may be not 0 if we demoted without creating trackers before Gen2 gc
     // and then all objects died in Gen2, so we clear this here.
     m_demotedOccupancy = 0;
@@ -603,6 +607,49 @@ void SatoriRegion::StopAllocating()
     StopAllocating(m_allocStart);
 }
 
+void SatoriRegion::SetMinFreeListCapacity(size_t capacity)
+{
+    _ASSERTE(capacity == Satori::MIN_FREELIST_CAPACITY || capacity == Satori::REGULAR_MIN_FREELIST_CAPACITY);
+    s_minFreeListCapacity = capacity;
+}
+
+// The recycler takes the count and sets what to count next in the blocking phase, when nothing sweeps or relocates.
+// The sweeping that the GC before left is done by then, so all of it is counted as that GC set.
+void SatoriRegion::CountDeadBytes(DeadBytes what)
+{
+    s_deadBytesToCount = what;
+}
+
+size_t SatoriRegion::TakeDeadBytes()
+{
+    size_t dead = s_deadBytes;
+    s_deadBytes = 0;
+    return dead;
+}
+
+void SatoriRegion::NoteDeadBytes(size_t occupancyBefore, size_t occupancyAfter, size_t sweptOccupancy)
+{
+    DeadBytes what = s_deadBytesToCount;
+    if (what != DeadBytes::None && occupancyBefore > occupancyAfter)
+    {
+        size_t dead = occupancyBefore - occupancyAfter;
+        if (what == DeadBytes::InSweptObjects)
+        {
+            dead = min(dead, sweptOccupancy);
+        }
+
+        if (dead != 0)
+        {
+            Interlocked::ExchangeAdd64(&s_deadBytes, dead);
+        }
+    }
+}
+
+size_t SatoriRegion::SweptOccupancy()
+{
+    return m_sweptOccupancy;
+}
+
 void SatoriRegion::AddFreeSpace(SatoriObject* freeObj, size_t size)
 {
     _ASSERTE(freeObj->Size() == size);
@@ -610,7 +657,7 @@ void SatoriRegion::AddFreeSpace(SatoriObject* freeObj, size_t size)
     // capacity is smaller than size to make sure the span can always be made parseable
     // after allocating objects in it.
     size_t capacity = size - Satori::MIN_FREE_SIZE;
-    if (capacity < Satori::MIN_FREELIST_CAPACITY)
+    if (capacity < s_minFreeListCapacity)
     {
         return;
     }
@@ -650,7 +697,7 @@ void SatoriRegion::ReturnFreeSpace(SatoriObject* freeObj, size_t size)
     // capacity is smaller than size to make sure the span can always be made parseable
     // after allocating objects in it.
     size_t capacity = size - Satori::MIN_FREE_SIZE;
-    if (capacity < Satori::MIN_FREELIST_CAPACITY)
+    if (capacity < s_minFreeListCapacity)
     {
         return;
     }
@@ -832,12 +879,11 @@ bool SatoriRegion::TryCommitTightTo(size_t address)
     }
 
     size_t toCommit = commitEnd - m_committed;
-    if (!GCToOSInterface::VirtualCommit((void*)m_committed, toCommit))
+    if (!m_containingPage->Heap()->Commit((void*)m_committed, toCommit))
     {
         return false;
     }
 
-    m_containingPage->Heap()->IncBytesCommitted(toCommit);
     m_committed = commitEnd;
     return true;
 }
@@ -863,9 +909,8 @@ void SatoriRegion::TryCommit()
     if (m_committed < m_end)
     {
         size_t toCommit =  m_end - m_committed;
-        if (GCToOSInterface::VirtualCommit((void*)m_committed, toCommit))
+        if (m_containingPage->Heap()->Commit((void*)m_committed, toCommit))
         {
-            m_containingPage->Heap()->IncBytesCommitted(toCommit);
             m_committed = m_end;
         }
     }
@@ -913,13 +958,20 @@ size_t SatoriRegion::AllocateDirty(size_t size, size_t* dirtyStart, size_t* dirt
         if (ensureCommitted > m_committed)
         {
             size_t newComitted = SatoriUtil::CommitTarget((size_t)this, m_committed, ensureCommitted);
-            size_t toCommit = newComitted - m_committed;
-            if (!GCToOSInterface::VirtualCommit((void*)m_committed, toCommit))
+            if (!m_containingPage->Heap()->Commit((void*)m_committed, newComitted - m_committed))
             {
-                return 0;
+                // Near the hard limit, the step may not fit when what the chunk needs does. Then commit only that.
+                // The step is a multiple of the commit granularity, so this is never more than the step.
+                size_t minCommitted = ALIGN_UP(ensureCommitted, SatoriUtil::CommitGranularity());
+                if (minCommitted == newComitted ||
+                    !m_containingPage->Heap()->Commit((void*)m_committed, minCommitted - m_committed))
+                {
+                    return 0;
+                }
+
+                newComitted = minCommitted;
             }
 
-            m_containingPage->Heap()->IncBytesCommitted(toCommit);
             m_committed = newComitted;
         }
 
@@ -1545,6 +1597,7 @@ void SatoriRegion::SetOccupancy(size_t occupancy, int32_t objCount)
     _ASSERTE(objCount == 0 || occupancy != 0);
     _ASSERTE(occupancy <= (Size() - offsetof(SatoriRegion, m_firstObject)));
     m_occupancy = occupancy;
+    m_sweptOccupancy = occupancy;
     m_objCount = objCount;
 }
 
@@ -3889,6 +3942,10 @@ void SatoriRegion::PreSweep()
     // we will be building new free lists
     ClearFreeLists();
 
+    // see NoteDeadBytes
+    size_t occupancyBefore = m_occupancy;
+    size_t sweptOccupancy = m_sweptOccupancy;
+
     size_t occupancy = 0;
     int32_t objCount = 0;
     // relocation that spreads the region over several targets needs this, see RelocateRegionSplit.
@@ -3947,6 +4004,7 @@ void SatoriRegion::PreSweep()
     this->m_hasPinnedObjects = hasUnmovable;
     this->m_maxParseableEnd = objLimit;
     SetOccupancy(occupancy, objCount);
+    NoteDeadBytes(occupancyBefore, occupancy, sweptOccupancy);
     this->IsPreSwept() = true;
 }
 

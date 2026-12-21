@@ -46,6 +46,12 @@ public class NoGCRegionScenarios
             return 100;
         }
 
+        if (Environment.GetEnvironmentVariable("NoGCRegionScenarios_OomWithinAllowanceChild") == "1")
+        {
+            RunOomWithinAllowanceChild();
+            return 100;
+        }
+
         if (Environment.GetEnvironmentVariable("NoGCRegionScenarios_PrecommitLimitChild") == "1")
         {
             RunPrecommitLimitChild();
@@ -100,6 +106,7 @@ public class NoGCRegionScenarios
                 scenarios.Add((nameof(ErrorPathsHonorSingleRetryAndRecover), ErrorPathsHonorSingleRetryAndRecover));
             }
             scenarios.Add((nameof(OomAfterClearingSmallContextKeepsAllocatorConsistent), OomAfterClearingSmallContextKeepsAllocatorConsistent));
+            scenarios.Add((nameof(OomWithinAllowanceKeepsRegion), OomWithinAllowanceKeepsRegion));
         }
         else
         {
@@ -1188,6 +1195,90 @@ public class NoGCRegionScenarios
             $"OOM child exited with {output.ExitStatus.ExitCode}.\nstdout:\n{output.StandardOutput}\nstderr:\n{output.StandardError}");
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static object AllocateBytes(int length) => new byte[length];
+
+    private static void RunOomWithinAllowanceChild()
+    {
+        // Granules that hold a live object alternate with free ones, which stay committed with the trimmer off.
+        var held = new byte[97][];
+        for (int i = 0; i < held.Length; i++)
+        {
+            held[i] = new byte[1900 * 1024];
+        }
+
+        for (int i = 1; i < held.Length; i += 2)
+        {
+            held[i] = null;
+        }
+
+        GC.Collect();
+        Console.WriteLine($"  committed {GC.GetGCMemoryInfo().TotalCommittedBytes / MB} MB");
+
+        // The free granules have room for the reserve of the region, but not for a huge object within its allowance,
+        // which needs more memory than the hard limit leaves.
+        StartRegion(85L * MB, 84L * MB);
+        int[] before = Counts();
+        bool failed = false;
+        try
+        {
+            t_sink = AllocateBytes(83 * MB);
+        }
+        catch (OutOfMemoryException)
+        {
+            failed = true;
+        }
+
+        AssertSameCounts(before, Counts(), nameof(OomWithinAllowanceKeepsRegion));
+        Assert.Equal(GCLatencyMode.NoGCRegion, GCSettings.LatencyMode);
+        Assert.True(failed, "The allocation did not run out of memory, so the scenario does not test its retry.");
+        GC.EndNoGCRegion();
+        GC.KeepAlive(held);
+    }
+
+    // An allocation within the allowance that fails for lack of memory throws, and the region stays:
+    // the GC that would precede the retry of the allocation does not run while a region blocks collections.
+    private static void OomWithinAllowanceKeepsRegion()
+    {
+        if (!s_satori ||
+            IntPtr.Size < 8 ||
+            !OutOfProcessTest.OutOfProcessTestsSupported ||
+            OperatingSystem.IsIOS() ||
+            OperatingSystem.IsTvOS() ||
+            OperatingSystem.IsBrowser() ||
+            OperatingSystem.IsWasi())
+        {
+            return;
+        }
+
+        string processPath = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(processPath))
+        {
+            return;
+        }
+
+        var psi = new ProcessStartInfo(processPath)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+
+        string entryArg = Environment.GetCommandLineArgs()[0];
+        if (!Utilities.IsNativeAot && entryArg.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.ArgumentList.Add(entryArg);
+        }
+
+        psi.Environment["NoGCRegionScenarios_OomWithinAllowanceChild"] = "1";
+        psi.Environment["DOTNET_GCHeapHardLimit"] = "0x10000000";
+        psi.Environment["DOTNET_gcTrim"] = "0";
+
+        ProcessTextOutput output = Process.RunAndCaptureText(psi, TimeSpan.FromMinutes(2));
+        Assert.True(output.ExitStatus.ExitCode == 100,
+            $"OOM child exited with {output.ExitStatus.ExitCode}.\nstdout:\n{output.StandardOutput}\nstderr:\n{output.StandardError}");
+    }
+
     // Cold shortfall precommits warm free granules without a GC; a warm near-empty Start/End loop does no GC, no new commit,
     // and no over-cap decommit; subsequent small and large allocations format real regions directly from that warm headroom.
     private static void PrecommittedHeadroomWarmLoopAndAcquisition()
@@ -1586,7 +1677,7 @@ public class NoGCRegionScenarios
         public const int Length = 28;
     }
 
-    // Where the Pause 1 precommit stopped on its deadline (SatoriPrecommitPoint).
+    // Where the Pause 1 precommit stopped on its deadline (Satori::PrecommitPoint).
     private static class PrecommitPoint
     {
         public const long Search = 1;
