@@ -68,6 +68,9 @@ uint32_t        HndGetHandleTableIndex(HHANDLETABLE hTable);
  */
 OBJECTHANDLE    HndCreateHandle(HHANDLETABLE hTable, uint32_t uType, OBJECTREF object, uintptr_t lExtraInfo = 0);
 void            HndDestroyHandle(HHANDLETABLE hTable, uint32_t uType, OBJECTHANDLE handle);
+#ifdef FEATURE_SATORI_GC
+void            HndDestroyHandles(uint32_t uType, OBJECTHANDLE *pHandles, uint32_t uCount);
+#endif
 
 void            HndDestroyHandleOfUnknownType(HHANDLETABLE hTable, OBJECTHANDLE handle);
 
@@ -75,6 +78,7 @@ void            HndDestroyHandleOfUnknownType(HHANDLETABLE hTable, OBJECTHANDLE 
  * owner data associated with handles
  */
 void            HndSetHandleExtraInfo(OBJECTHANDLE handle, uint32_t uType, uintptr_t lExtraInfo);
+void            HndSetHandleExtraInfoRelease(OBJECTHANDLE handle, uint32_t uType, uintptr_t lExtraInfo);
 uintptr_t          HndCompareExchangeHandleExtraInfo(OBJECTHANDLE handle, uint32_t uType, uintptr_t lOldExtraInfo, uintptr_t lNewExtraInfo);
 #endif // !DACCESS_COMPILE
 

@@ -35,6 +35,7 @@
 #include "SatoriQueue.h"
 
 class SatoriRegion;
+class SatoriAllocator;
 
 class SatoriRegionQueue : public SatoriQueue<SatoriRegion>
 {
@@ -42,21 +43,15 @@ public:
     SatoriRegionQueue(QueueKind kind) :
         SatoriQueue<SatoriRegion>(kind) {}
 
-    SatoriRegion* TryPopWithSize(size_t regionSize, SatoriRegion* &putBack);
-    SatoriRegion* TryRemoveWithSize(
-        size_t regionSize,
-        SatoriRegion*& putBack,
-        size_t maxRegions = 64,
-        bool preferCommitted = false,
-        size_t maxRegionSize = SIZE_MAX,
-        bool requireCommitted = false,
-        size_t* outBestCandidateSize = nullptr,
-        bool* outBestCandidateNeedsCommit = nullptr);
-    SatoriRegion* TryDequeueIfHasFreeSpaceInTopBucket();
+    SatoriRegion* TryDequeueIfHasFreeSpaceInTopBucket(bool requireFullyCommitted = false);
     // Takes the first of the first maxScan regions that can serve an allocation of minFree bytes, if any.
-    SatoriRegion* TryPopFitting(size_t minFree, size_t maxScan);
+    SatoriRegion* TryPopFitting(size_t minFree, size_t maxScan, bool requireFullyCommitted = false);
+    // TryPopEndUnsafe that also prefetches the header lines that SatoriRecycler::DrainReusableQueue reads from the region
+    // that becomes the end.
+    SatoriRegion* TryPopEndUnsafePrefetchHeader(bool fromTail);
 
-    static SatoriRegionQueue* AllocAligned(QueueKind kind);
+private:
+    static void PrefetchHeader(SatoriRegion* region);
 };
 
 // A region queue partitioned into N (power of 2) SatoriRegionQueue shards to reduce contention.
@@ -125,7 +120,8 @@ public:
         }
     }
 
-    static SatoriShardedRegionQueue* AllocAligned(QueueKind kind, size_t shardCount);
+    // in memory from AllocOnHeap, never freed. Returns nullptr if out of memory.
+    static SatoriShardedRegionQueue* AllocAligned(SatoriAllocator* allocator, QueueKind kind, size_t shardCount);
 
     static size_t ShardCountForProcessors(int processorsPerShard)
     {
@@ -134,14 +130,20 @@ public:
         return SatoriUtil::RoundUpPwr2((processorCount + processorsPerShard - 1) / processorsPerShard);
     }
 
-    static SatoriShardedRegionQueue* AllocAlignedForProcessors(QueueKind kind, int processorsPerShard)
+    static SatoriShardedRegionQueue* AllocAlignedForProcessors(SatoriAllocator* allocator, QueueKind kind, int processorsPerShard)
     {
-        return AllocAligned(kind, ShardCountForProcessors(processorsPerShard));
+        return AllocAligned(allocator, kind, ShardCountForProcessors(processorsPerShard));
     }
 
     void Push(SatoriRegion* item)
     {
         CurrentShard()->Push(item);
+    }
+
+    // Pushes to the shard with the given index, wrapped around the shard count.
+    void PushToShard(size_t index, SatoriRegion* item)
+    {
+        Shard(index & m_shardMask)->Push(item);
     }
 
     void Enqueue(SatoriRegion* item)
@@ -238,6 +240,50 @@ public:
         return nullptr;
     }
 
+    // Pops every region with no locks or interlocked ops (see TryPopEndUnsafe). Only valid when this thread is
+    // the only one touching the queue.
+    // Walking a list is a chain of cache misses, so this walks every shard from both ends and takes a region from
+    // each walk in turn, which keeps all the walks in flight at once.
+    template <typename F>
+    void DrainUnsafeInterleaved(F fn)
+    {
+        size_t shardCount = ShardCount();
+        bool popped;
+        do
+        {
+            popped = false;
+            for (size_t i = 0; i < shardCount; i++)
+            {
+                SatoriRegionQueue* shard = Shard(i);
+                if (SatoriRegion* head = shard->TryPopEndUnsafePrefetchHeader(/* fromTail */ false))
+                {
+                    popped = true;
+                    fn(head);
+                    if (SatoriRegion* tail = shard->TryPopEndUnsafePrefetchHeader(/* fromTail */ true))
+                    {
+                        fn(tail);
+                    }
+                }
+            }
+        } while (popped);
+    }
+
+    // Pops every region of the shard with the given index, from both ends, like DrainUnsafeInterleaved.
+    // Only valid when this thread is the only one touching that shard, so threads can drain different shards at once.
+    template <typename F>
+    void DrainShardUnsafe(size_t index, F fn)
+    {
+        SatoriRegionQueue* shard = Shard(index);
+        while (SatoriRegion* head = shard->TryPopEndUnsafePrefetchHeader(/* fromTail */ false))
+        {
+            fn(head);
+            if (SatoriRegion* tail = shard->TryPopEndUnsafePrefetchHeader(/* fromTail */ true))
+            {
+                fn(tail);
+            }
+        }
+    }
+
     void ResetAfterUnsafeDrain()
     {
         size_t shardCount = ShardCount();
@@ -247,135 +293,22 @@ public:
         }
     }
 
-    SatoriRegion* TryPopWithSize(size_t regionSize, SatoriRegion*& putBack)
-    {
-        _ASSERTE(putBack == nullptr);
-        return TryOnShards(
-            [&](SatoriRegionQueue* shard)
-            {
-                return shard->TryPopWithSize(regionSize, putBack);
-            }
-        );
-    }
-
-    SatoriRegion* TryRemoveWithSize(
-        size_t regionSize,
-        SatoriRegion*& putBack,
-        size_t maxRegions = 64,
-        bool preferCommitted = false,
-        bool requireCommitted = false)
-    {
-        _ASSERTE(putBack == nullptr);
-        size_t shardCount = ShardCount();
-        if (shardCount == 1)
-        {
-            return Shard(0)->TryRemoveWithSize(
-                regionSize,
-                putBack,
-                maxRegions,
-                preferCommitted,
-                /* maxRegionSize */ SIZE_MAX,
-                requireCommitted);
-        }
-
-        SatoriRegionQueue* bestShard = nullptr;
-        size_t bestSize = SIZE_MAX;
-        bool bestNeedsCommit = true;
-
-        SatoriRegion* result = TryOnShards(
-            [&](SatoriRegionQueue* shard) -> SatoriRegion*
-            {
-                size_t shardBestSize = SIZE_MAX;
-                bool shardBestNeedsCommit = true;
-                SatoriRegion* exact = shard->TryRemoveWithSize(
-                    regionSize,
-                    putBack,
-                    maxRegions,
-                    preferCommitted,
-                    /* maxRegionSize */ regionSize,
-                    requireCommitted,
-                    &shardBestSize,
-                    &shardBestNeedsCommit);
-                if (exact != nullptr)
-                {
-                    return exact;
-                }
-
-                if (shardBestSize < SIZE_MAX)
-                {
-                    if ((bestNeedsCommit && !shardBestNeedsCommit) ||
-                        (bestNeedsCommit == shardBestNeedsCommit && shardBestSize < bestSize))
-                    {
-                        bestShard = shard;
-                        bestSize = shardBestSize;
-                        bestNeedsCommit = shardBestNeedsCommit;
-                    }
-                }
-
-                return nullptr;
-            }
-        );
-        if (result != nullptr || bestShard == nullptr)
-        {
-            return result;
-        }
-
-        result = bestShard->TryRemoveWithSize(
-            regionSize,
-            putBack,
-            maxRegions,
-            preferCommitted,
-            /* maxRegionSize */ bestSize,
-            /* requireCommitted */ requireCommitted || (preferCommitted && !bestNeedsCommit));
-        if (result != nullptr)
-        {
-            return result;
-        }
-
-        if (!requireCommitted)
-        {
-            result = TryRemoveWithSize(
-                regionSize,
-                putBack,
-                maxRegions,
-                /* preferCommitted */ true,
-                /* requireCommitted */ true);
-            if (result != nullptr)
-            {
-                return result;
-            }
-        }
-
-        return TryOnShards(
-            [&](SatoriRegionQueue* shard)
-            {
-                return shard->TryRemoveWithSize(
-                    regionSize,
-                    putBack,
-                    maxRegions,
-                    preferCommitted,
-                    /* maxRegionSize */ SIZE_MAX,
-                    requireCommitted);
-            }
-        );
-    }
-
-    SatoriRegion* TryDequeueIfHasFreeSpaceInTopBucket()
-    {
-        return TryOnShards(
-            [](SatoriRegionQueue* shard)
-            {
-                return shard->TryDequeueIfHasFreeSpaceInTopBucket();
-            }
-        );
-    }
-
-    SatoriRegion* TryPopFitting(size_t minFree, size_t maxScan)
+    SatoriRegion* TryDequeueIfHasFreeSpaceInTopBucket(bool requireFullyCommitted = false)
     {
         return TryOnShards(
             [=](SatoriRegionQueue* shard)
             {
-                return shard->TryPopFitting(minFree, maxScan);
+                return shard->TryDequeueIfHasFreeSpaceInTopBucket(requireFullyCommitted);
+            }
+        );
+    }
+
+    SatoriRegion* TryPopFitting(size_t minFree, size_t maxScan, bool requireFullyCommitted = false)
+    {
+        return TryOnShards(
+            [=](SatoriRegionQueue* shard)
+            {
+                return shard->TryPopFitting(minFree, maxScan, requireFullyCommitted);
             }
         );
     }
@@ -389,6 +322,9 @@ public:
             Shard(i)->ForEachRegion(lambda);
         }
     }
+
+    // Removes the item if it is in one of the shards.
+    bool TryRemove(SatoriRegion* item);
 
     size_t Count()
     {
@@ -426,6 +362,13 @@ public:
         return m_shardMask + 1;
     }
 
+    // Whether `queue` is one of the shards of this queue. Compares addresses only, so it can be given any pointer.
+    bool IsShard(SatoriQueue<SatoriRegion>* queue)
+    {
+        size_t offset = (size_t)queue - (size_t)m_shards;
+        return offset < ShardCount() * sizeof(SatoriRegionQueue) && offset % sizeof(SatoriRegionQueue) == 0;
+    }
+
 private:
     size_t m_shardMask;
 
@@ -449,9 +392,9 @@ private:
         if (GCToOSInterface::CanGetCurrentProcessorNumber())
         {
             value = GCToOSInterface::GetCurrentProcessorNumber();
-            // On SMT systems the OS schedules threads onto primary (even-numbered) logical
-            // processors first. Mixing with (value >> 1) keeps both consecutive logical
-            // processors and consecutive physical cores (2*c) bijective modulo any power of 2.
+            // Where the two logical processors of a core are numbered 2c and 2c+1 (Windows, some Linux systems), threads
+            // that are spread one per core can all have even numbers. Mixing with (value >> 1) keeps both consecutive
+            // logical processors and consecutive physical cores (2*c) bijective modulo any power of 2.
             value ^= value >> 1;
         }
         else

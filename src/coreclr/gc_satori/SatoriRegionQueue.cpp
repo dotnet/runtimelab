@@ -31,244 +31,19 @@
 #include "SatoriRegionQueue.h"
 #include "SatoriLock.h"
 #include "SatoriUtil.h"
+#include "SatoriAllocator.h"
 #include "SatoriRegion.h"
 #include "SatoriRegion.inl"
+#include "SatoriPage.inl"
 
-SatoriRegion* SatoriRegionQueue::TryPopWithSize(size_t regionSize, SatoriRegion*& putBack)
+bool SatoriShardedRegionQueue::TryRemove(SatoriRegion* item)
 {
-    if (IsEmpty())
-    {
-        return nullptr;
-    }
-
-    m_lock.Enter();
-
-    SatoriRegion* result = m_head;
-    if (result == nullptr)
-    {
-        m_lock.Leave();
-        return nullptr;
-    }
-
-    _ASSERTE(result->ValidateBlank());
-    _ASSERTE(result->Size() >= regionSize);
-
-    if (result->Size() - SatoriUtil::RoundDownPwr2(result->Size()) > regionSize &&
-        result->CanSplitWithoutCommit(regionSize))
-    {
-        // inplace case
-        // split "size" and return as a new region
-        size_t nextStart, nextCommitted, nextUsed;
-        result->SplitCore(regionSize, nextStart, nextCommitted, nextUsed);
-        SatoriPage* containgPage = result->ContainingPage();
-        _ASSERTE(result->ValidateBlank());
-        m_lock.Leave();
-
-        result = SatoriRegion::InitializeAt(containgPage, nextStart, regionSize, nextCommitted, nextUsed);
-        _ASSERTE(result);
-        _ASSERTE(result->ValidateBlank());
-        putBack = nullptr;
-    }
-    else 
-    {
-        // take out the result
-        m_count--;
-        result->m_containingQueue = nullptr;
-        m_head = result->m_next;
-        if (m_head == nullptr)
-        {
-            m_tail = nullptr;
-        }
-        else
-        {
-            m_head->m_prev = nullptr;
-        }
-
-        m_lock.Leave();
-
-        _ASSERTE(result->m_prev == nullptr);
-        result->m_next = nullptr;
-
-        if (result->Size() > regionSize)
-        {
-            // if there is a diff, split what is needed and put the rest back to appropriate queue.
-            SatoriRegion* remainder = result;
-            result = remainder->TrySplit(regionSize);
-            if (result != nullptr)
-            {
-                putBack = remainder;
-            }
-            else
-            {
-                result = TryRemoveWithSize(
-                    regionSize,
-                    putBack,
-                    /* maxRegions */ 64,
-                    /* preferCommitted */ true,
-                    /* maxRegionSize */ SIZE_MAX,
-                    /* requireCommitted */ true);
-                Push(remainder);
-            }
-        }
-    }
-
-    return result;
+    // the shard checks under its lock that it still contains the item.
+    SatoriQueue<SatoriRegion>* queue = item->ContainingQueue();
+    return queue && IsShard(queue) && queue->TryRemove(item);
 }
 
-SatoriRegion* SatoriRegionQueue::TryRemoveWithSize(
-    size_t regionSize,
-    SatoriRegion*& putBack,
-    size_t maxRegions,
-    bool preferCommitted,
-    size_t maxRegionSize,
-    bool requireCommitted,
-    size_t* outBestCandidateSize,
-    bool* outBestCandidateNeedsCommit)
-{
-    if (outBestCandidateSize != nullptr)
-    {
-        *outBestCandidateSize = SIZE_MAX;
-    }
-
-    if (outBestCandidateNeedsCommit != nullptr)
-    {
-        *outBestCandidateNeedsCommit = true;
-    }
-
-    if (IsEmpty())
-    {
-        return nullptr;
-    }
-
-    m_lock.Enter();
-
-    // Limit the search unless the allocator could not get memory elsewhere.
-    // Freed regions are pushed to the head, so the recently freed ones are among them.
-    SatoriRegion* result = nullptr;
-    size_t resultSize = SIZE_MAX;
-    bool resultNeedsCommit = true;
-    size_t remaining = maxRegions;
-    for (SatoriRegion* cur = m_head; cur != nullptr && remaining > 0; cur = cur->m_next, remaining--)
-    {
-        size_t curSize = cur->Size();
-        if (curSize < regionSize)
-        {
-            continue;
-        }
-
-        bool needsCommit = (preferCommitted || requireCommitted) && curSize != regionSize && !cur->CanSplitWithoutCommit(regionSize);
-        if (requireCommitted && needsCommit)
-        {
-            continue;
-        }
-
-        if ((resultNeedsCommit && !needsCommit) ||
-            (resultNeedsCommit == needsCommit && curSize < resultSize))
-        {
-            result = cur;
-            resultSize = curSize;
-            resultNeedsCommit = needsCommit;
-            if (curSize == regionSize)
-            {
-                break;
-            }
-        }
-    }
-
-    if (outBestCandidateSize != nullptr)
-    {
-        *outBestCandidateSize = resultSize;
-    }
-
-    if (outBestCandidateNeedsCommit != nullptr)
-    {
-        *outBestCandidateNeedsCommit = resultNeedsCommit;
-    }
-
-    if (result == nullptr || resultSize > maxRegionSize)
-    {
-        m_lock.Leave();
-        return nullptr;
-    }
-
-    _ASSERTE(result->ValidateBlank());
-
-    if (result->Size() - SatoriUtil::RoundDownPwr2(result->Size()) > regionSize &&
-        result->CanSplitWithoutCommit(regionSize))
-    {
-        // inplace case
-        // split "size" and return as a new region
-        size_t nextStart, nextCommitted, nextUsed;
-        result->SplitCore(regionSize, nextStart, nextCommitted, nextUsed);
-        SatoriPage* containgPage = result->ContainingPage();
-        _ASSERTE(result->ValidateBlank());
-        m_lock.Leave();
-
-        result = SatoriRegion::InitializeAt(containgPage, nextStart, regionSize, nextCommitted, nextUsed);
-        _ASSERTE(result);
-        _ASSERTE(result->ValidateBlank());
-        putBack = nullptr;
-    }
-    else
-    {
-        // take out the result
-        m_count--;
-        result->m_containingQueue = nullptr;
-        if (result->m_prev == nullptr)
-        {
-            m_head = result->m_next;
-        }
-        else
-        {
-            result->m_prev->m_next = result->m_next;
-        }
-
-        if (result->m_next == nullptr)
-        {
-            m_tail = result->m_prev;
-        }
-        else
-        {
-            result->m_next->m_prev = result->m_prev;
-        }
-
-        m_lock.Leave();
-
-        result->m_prev = nullptr;
-        result->m_next = nullptr;
-
-        if (result->Size() > regionSize)
-        {
-            // if there is a diff, split what is needed and put the rest back to appropriate queue.
-            SatoriRegion* remainder = result;
-            result = remainder->TrySplit(regionSize);
-            if (result != nullptr)
-            {
-                putBack = remainder;
-            }
-            else
-            {
-                _ASSERTE(!requireCommitted);
-                if (!preferCommitted)
-                {
-                    result = TryRemoveWithSize(
-                        regionSize,
-                        putBack,
-                        maxRegions,
-                        /* preferCommitted */ true,
-                        maxRegionSize,
-                        /* requireCommitted */ true);
-                }
-
-                Push(remainder);
-            }
-        }
-    }
-
-    return result;
-}
-
-SatoriRegion* SatoriRegionQueue::TryDequeueIfHasFreeSpaceInTopBucket()
+SatoriRegion* SatoriRegionQueue::TryDequeueIfHasFreeSpaceInTopBucket(bool requireFullyCommitted)
 {
     if (!m_tail)
     {
@@ -278,7 +53,9 @@ SatoriRegion* SatoriRegionQueue::TryDequeueIfHasFreeSpaceInTopBucket()
     m_lock.Enter();
 
     SatoriRegion* result = m_tail;
-    if (result == nullptr || !result->HasFreeSpaceInTopBucket())
+    if (result == nullptr ||
+        !result->HasFreeSpaceInTopBucket() ||
+        (requireFullyCommitted && !result->IsFullyCommitted()))
     {
         m_lock.Leave();
         return nullptr;
@@ -304,7 +81,29 @@ SatoriRegion* SatoriRegionQueue::TryDequeueIfHasFreeSpaceInTopBucket()
     return result;
 }
 
-SatoriRegion* SatoriRegionQueue::TryPopFitting(size_t minFree, size_t maxScan)
+void SatoriRegionQueue::PrefetchHeader(SatoriRegion* region)
+{
+    // the lines of the header that the routing of a region reads or writes, other than the link.
+    // Region headers are 2 MB aligned, so they alias in caches and are rarely cached.
+    SatoriUtil::Prefetch(&region->m_generation);
+    SatoriUtil::Prefetch(&region->m_hasPinnedObjects);
+    SatoriUtil::Prefetch(&region->m_hasUnmarkedDemotedObjects);
+    SatoriUtil::Prefetch(&region->m_freeListCapacities[Satori::FREELIST_COUNT - 1]);
+}
+
+SatoriRegion* SatoriRegionQueue::TryPopEndUnsafePrefetchHeader(bool fromTail)
+{
+    // TryPopEndUnsafe prefetches the link of the region that becomes the end, this adds the rest of what the drain reads
+    SatoriRegion* result = fromTail ? TryPopEndUnsafe<true>() : TryPopEndUnsafe<false>();
+    if (m_count != 0)
+    {
+        PrefetchHeader(fromTail ? m_tail : m_head);
+    }
+
+    return result;
+}
+
+SatoriRegion* SatoriRegionQueue::TryPopFitting(size_t minFree, size_t maxScan, bool requireFullyCommitted)
 {
     if (IsEmpty())
     {
@@ -322,7 +121,8 @@ SatoriRegion* SatoriRegionQueue::TryPopFitting(size_t minFree, size_t maxScan)
             break;
         }
 
-        if (result->CanFitAllocation(minFree))
+        if (result->CanFitAllocation(minFree) &&
+            (!requireFullyCommitted || result->IsFullyCommitted()))
         {
             break;
         }
@@ -366,31 +166,11 @@ SatoriRegion* SatoriRegionQueue::TryPopFitting(size_t minFree, size_t maxScan)
     return result;
 }
 
-SatoriRegionQueue* SatoriRegionQueue::AllocAligned(QueueKind kind)
-{
-    const size_t align = alignof(SatoriRegionQueue);
-
-#ifdef _MSC_VER
-    void* buffer = _aligned_malloc(sizeof(SatoriRegionQueue), align);
-#else
-    void* buffer = malloc(sizeof(SatoriRegionQueue) + align);
-    buffer = (void*)ALIGN_UP((size_t)buffer, align);
-#endif
-    return new(buffer)SatoriRegionQueue(kind);
-}
-
-SatoriShardedRegionQueue* SatoriShardedRegionQueue::AllocAligned(QueueKind kind, size_t shardCount)
+SatoriShardedRegionQueue* SatoriShardedRegionQueue::AllocAligned(SatoriAllocator* allocator, QueueKind kind, size_t shardCount)
 {
     _ASSERTE(shardCount > 0 && (shardCount & (shardCount - 1)) == 0);
-    const size_t align = alignof(SatoriShardedRegionQueue);
     const size_t size = offsetof(SatoriShardedRegionQueue, m_shards) + shardCount * sizeof(SatoriRegionQueue);
-
-#ifdef _MSC_VER
-    void* buffer = _aligned_malloc(size, align);
-#else
-    void* buffer = malloc(size + align);
-    buffer = (void*)ALIGN_UP((size_t)buffer, align);
-#endif
-    return new(buffer)SatoriShardedRegionQueue(kind, shardCount);
+    void* buffer = allocator->AllocOnHeapAligned(size, alignof(SatoriShardedRegionQueue));
+    return buffer ? new(buffer)SatoriShardedRegionQueue(kind, shardCount) : nullptr;
 }
 

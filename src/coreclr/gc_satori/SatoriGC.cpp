@@ -135,22 +135,24 @@ tryAgain:
 
 int SatoriGC::GetGcLatencyMode()
 {
-    return m_heap->Recycler()->IsLowLatencyMode() ?
-        2 :  //pause_low_latency
-        1;   //pause_interactive
+    if (m_heap->Recycler()->IsNoGcRegionActive())
+    {
+        return 4; //pause_no_gc
+    }
+
+    return m_heap->Recycler()->GetLatencyMode();
 }
 
 int SatoriGC::SetGcLatencyMode(int newLatencyMode)
 {
-    if (newLatencyMode >= 2) //pause_low_latency
+    // Same as the stock GC: the mode cannot change while a no-GC region is active.
+    // Satori does not change the mode for a region, so the previous mode is reported again when the region ends.
+    if (m_heap->Recycler()->IsNoGcRegionActive())
     {
-        m_heap->Recycler()->IsLowLatencyMode() = true;
-    }
-    else
-    {
-        m_heap->Recycler()->IsLowLatencyMode() = false;
+        return 1; //set_pause_mode_no_gc
     }
 
+    m_heap->Recycler()->SetLatencyMode(newLatencyMode);
     return 0;
 }
 
@@ -167,28 +169,22 @@ void SatoriGC::SetLOHCompactionMode(int newLOHCompactionMode)
 
 bool SatoriGC::RegisterForFullGCNotification(uint32_t gen2Percentage, uint32_t lohPercentage)
 {
-    // NYI
-    return false;
+    return m_heap->Recycler()->RegisterForFullGCNotification(gen2Percentage, lohPercentage);
 }
 
 bool SatoriGC::CancelFullGCNotification()
 {
-    // NYI
-    return false;
+    return m_heap->Recycler()->CancelFullGCNotification();
 }
 
 int SatoriGC::WaitForFullGCApproach(int millisecondsTimeout)
 {
-    // NYI
-    // 1 - failed
-    return 1;
+    return m_heap->Recycler()->WaitForFullGCApproach(millisecondsTimeout);
 }
 
 int SatoriGC::WaitForFullGCComplete(int millisecondsTimeout)
 {
-    // NYI
-    // 1 - failed
-    return 1;
+    return m_heap->Recycler()->WaitForFullGCComplete(millisecondsTimeout);
 }
 
 unsigned SatoriGC::WhichGeneration(Object* obj)
@@ -216,15 +212,20 @@ int SatoriGC::CollectionCount(int generation, int get_bgc_fgc_coutn)
 
 int SatoriGC::StartNoGCRegion(uint64_t totalSize, bool lohSizeKnown, uint64_t lohSize, bool disallowFullBlockingGC)
 {
-    // NYI
-    // 1 - NotEnoughMemory
-    return 1;
+    // the region cannot have more than the heap may commit
+    uint64_t limit = g_totalPhysicalMem;
+    size_t hardLimit = m_heap->HardLimit();
+    if (hardLimit != 0)
+    {
+        limit = min(limit, (uint64_t)hardLimit);
+    }
+
+    return m_heap->Recycler()->StartNoGcRegion(totalSize, lohSizeKnown, lohSize, disallowFullBlockingGC, limit);
 }
 
 int SatoriGC::EndNoGCRegion()
 {
-    // NYI
-    return 0;
+    return m_heap->Recycler()->EndNoGcRegion();
 }
 
 size_t SatoriGC::GetTotalBytesInUse()
@@ -270,12 +271,14 @@ HRESULT SatoriGC::GarbageCollect(int generation, bool low_memory_p, int mode)
     generation = max(1, generation);
 
     // collection_aggressive implies compaction, same as in the stock GC.
+    // A low-memory notification from the OS does not end a no-GC region: the region has committed its reserve already.
     m_heap->Recycler()->Collect(
         generation,
         !(mode & collection_mode::collection_optimized),
         mode & collection_mode::collection_blocking,
         mode & collection_mode::collection_compacting,
-        mode & collection_mode::collection_aggressive
+        mode & collection_mode::collection_aggressive,
+        /* endsNoGcRegion */ !low_memory_p
     );
 
     return S_OK;
@@ -398,7 +401,7 @@ void ErectWriteBarrier(void* context, Object **dst, Object* ref)
 
     if (!pRecycler->IsBarrierConcurrent(/* includeSwitching */ true))
     {
-        page->SetCardForAddress((size_t)dst);
+        page->SetCardForAddressConcurrent((size_t)dst);
         // recheck - the barrier could turn concurrent while we were setting the card.
         if (!pRecycler->IsBarrierConcurrent(/* includeSwitching */ true))
             return;
@@ -429,16 +432,58 @@ extern "C" uint8_t RhpCheckedAssignRefAVLocation;
 extern "C" uint8_t RhpAssignRefAVLocation;
 extern "C" uint8_t RhpAssignRefAVLocationNotHeap;
 
+#if defined(TARGET_AMD64) || defined(TARGET_ARM64)
+// The variants of RhpAssignRef, which the EE runs in its place when the GC asks for them (see GCWriteBarrierVariant,
+// GetAssignRefVariant and writebarrier.asm). RhpAssignRef itself is the SATORI_DYNAMIC variant.
+extern "C" uint8_t RhpCheckedEntry;
+extern "C" uint8_t RhpAssignRef_SATORI_DYNAMIC2;
+extern "C" uint8_t RhpAssignRef_SATORI_DYNAMIC2_End;
+extern "C" uint8_t RhpCheckedEntry_SATORI_DYNAMIC2;
+extern "C" uint8_t RhpAssignRefAVLocation_SATORI_DYNAMIC2;
+extern "C" uint8_t RhpAssignRefAVLocationNotHeap_SATORI_DYNAMIC2;
+extern "C" uint8_t RhpAssignRef_SATORI;
+extern "C" uint8_t RhpAssignRef_SATORI_End;
+extern "C" uint8_t RhpCheckedEntry_SATORI;
+extern "C" uint8_t RhpAssignRefAVLocation_SATORI;
+extern "C" uint8_t RhpAssignRefAVLocationNotHeap_SATORI;
+extern "C" uint8_t RhpAssignRef_SATORI2;
+extern "C" uint8_t RhpAssignRef_SATORI2_End;
+extern "C" uint8_t RhpCheckedEntry_SATORI2;
+extern "C" uint8_t RhpAssignRefAVLocationNotHeap_SATORI2;
+extern "C" uint8_t RhpAssignRef_SATORI_CONCURRENT;
+extern "C" uint8_t RhpAssignRef_SATORI_CONCURRENT_End;
+extern "C" uint8_t RhpCheckedEntry_SATORI_CONCURRENT;
+extern "C" uint8_t RhpAssignRefAVLocation_SATORI_CONCURRENT;
+extern "C" uint8_t RhpAssignRefAVLocationNotHeap_SATORI_CONCURRENT;
+extern "C" uint8_t RhpAssignRef_SATORI_CONCURRENT2;
+extern "C" uint8_t RhpAssignRef_SATORI_CONCURRENT2_End;
+extern "C" uint8_t RhpCheckedEntry_SATORI_CONCURRENT2;
+extern "C" uint8_t RhpAssignRefAVLocation_SATORI_CONCURRENT2;
+extern "C" uint8_t RhpAssignRefAVLocationNotHeap_SATORI_CONCURRENT2;
+#endif // defined(TARGET_AMD64) || defined(TARGET_ARM64)
+
 static uintptr_t avLocations[] = 
 { 
     (uintptr_t)&RhpCheckedAssignRefAVLocation,
     (uintptr_t)&RhpAssignRefAVLocation,
     (uintptr_t)&RhpAssignRefAVLocationNotHeap,
+#if defined(TARGET_AMD64) || defined(TARGET_ARM64)
+    // The variants run in place of RhpAssignRef.
+    (uintptr_t)&RhpAssignRefAVLocation_SATORI_DYNAMIC2,
+    (uintptr_t)&RhpAssignRefAVLocationNotHeap_SATORI_DYNAMIC2,
+    (uintptr_t)&RhpAssignRefAVLocation_SATORI,
+    (uintptr_t)&RhpAssignRefAVLocationNotHeap_SATORI,
+    (uintptr_t)&RhpAssignRefAVLocationNotHeap_SATORI2,
+    (uintptr_t)&RhpAssignRefAVLocation_SATORI_CONCURRENT,
+    (uintptr_t)&RhpAssignRefAVLocationNotHeap_SATORI_CONCURRENT,
+    (uintptr_t)&RhpAssignRefAVLocation_SATORI_CONCURRENT2,
+    (uintptr_t)&RhpAssignRefAVLocationNotHeap_SATORI_CONCURRENT2,
+#endif
     0
 };
 
 // The assembly write barriers cache the values of these globals (card table, card bundle table,
-// write barrier state) directly in patchable slots embedded in their own code, instead of
+// address of the write barrier state) directly in patchable slots embedded in their own code, instead of
 // referencing the globals by address -- on amd64 this is the immediate operand of a MOV
 // instruction, on arm64 it is a co-located literal-pool entry -- so the cached values remain
 // correct no matter where the barrier code is copied to (a PC-relative reference to the actual
@@ -450,14 +495,40 @@ static uintptr_t avLocations[] =
 extern "C" uint8_t PatchableValue_CheckedAssignRef_CardBundleTable;
 #if FEATURE_SATORI_EXTERNAL_OBJECTS
 extern "C" uint8_t PatchableValue_AssignRef_CardBundleTable;
+extern "C" uint8_t PatchableValue_AssignRef_SATORI_DYNAMIC2_CardBundleTable;
+extern "C" uint8_t PatchableValue_AssignRef_SATORI_CardBundleTable;
+extern "C" uint8_t PatchableValue_AssignRef_SATORI2_CardBundleTable;
+extern "C" uint8_t PatchableValue_AssignRef_SATORI_CONCURRENT_CardBundleTable;
+extern "C" uint8_t PatchableValue_AssignRef_SATORI_CONCURRENT2_CardBundleTable;
 #endif
-extern "C" uint8_t PatchableValue_AssignAndMarkCards_WriteBarrierState;
-extern "C" uint8_t PatchableValue_MarkCards_CardTable;
-extern "C" uint8_t PatchableValue_CardSet_WriteBarrierState;
+#if defined(TARGET_ARM64)
+extern "C" uint8_t PatchableValue_AssignRef_BarrierState;
+extern "C" uint8_t PatchableValue_AssignRef_SATORI_DYNAMIC2_BarrierState;
+#else
+extern "C" uint8_t PatchableValue_AssignRef_BarrierStateAddress;
+extern "C" uint8_t PatchableValue_AssignRef_SATORI_DYNAMIC2_BarrierStateAddress;
+#endif
+extern "C" uint8_t PatchableValue_AssignRef_CardTable;
+extern "C" uint8_t PatchableValue_AssignRef_SATORI_DYNAMIC2_CardTable;
+extern "C" uint8_t PatchableValue_AssignRef_SATORI_CardTable;
+extern "C" uint8_t PatchableValue_AssignRef_SATORI_CONCURRENT_CardTable;
+extern "C" uint8_t PatchableValue_AssignRef_SATORI_CONCURRENT2_CardTable;
 
 extern "C" uint32_t* g_gc_card_table;
 extern "C" uint32_t* g_gc_card_bundle_table;
 extern "C" uint8_t* g_write_barrier_state;
+
+#if defined(TARGET_ARM64)
+// The barriers that read the barrier state have the state itself in their literal pool. The EE patches it in
+// StompWriteBarrier, before ToggleWriteBarrier makes a change of the state while EE runs visible to all threads,
+// and the barriers read it with a single load.
+#define PATCHABLE_BARRIER_STATE(prefix) { &prefix##BarrierState, &g_write_barrier_state }
+#else
+// The barriers that read the barrier state find it at this address. On AMD64 it is the immediate of an instruction,
+// which is patched only once, since EE may run the barrier when the state changes.
+static uint8_t** s_writeBarrierStateAddress = &g_write_barrier_state;
+#define PATCHABLE_BARRIER_STATE(prefix) { &prefix##BarrierStateAddress, &s_writeBarrierStateAddress }
+#endif
 
 static GCWriteBarrierPatchableValue assignRefPatchableValues[] =
 {
@@ -465,16 +536,145 @@ static GCWriteBarrierPatchableValue assignRefPatchableValues[] =
 #if FEATURE_SATORI_EXTERNAL_OBJECTS
     { &PatchableValue_AssignRef_CardBundleTable, &g_gc_card_bundle_table },
 #endif
-    { &PatchableValue_AssignAndMarkCards_WriteBarrierState, &g_write_barrier_state },
-    { &PatchableValue_MarkCards_CardTable, &g_gc_card_table },
-    { &PatchableValue_CardSet_WriteBarrierState, &g_write_barrier_state },
+    PATCHABLE_BARRIER_STATE(PatchableValue_AssignRef_),
+    { &PatchableValue_AssignRef_CardTable, &g_gc_card_table },
     { nullptr, nullptr }
 };
+
+static GCWriteBarrierPatchableValue assignRefDynamic2PatchableValues[] =
+{
+#if FEATURE_SATORI_EXTERNAL_OBJECTS
+    { &PatchableValue_AssignRef_SATORI_DYNAMIC2_CardBundleTable, &g_gc_card_bundle_table },
+#endif
+    PATCHABLE_BARRIER_STATE(PatchableValue_AssignRef_SATORI_DYNAMIC2_),
+    { &PatchableValue_AssignRef_SATORI_DYNAMIC2_CardTable, &g_gc_card_table },
+    { nullptr, nullptr }
+};
+
+static GCWriteBarrierPatchableValue assignRefSatoriPatchableValues[] =
+{
+#if FEATURE_SATORI_EXTERNAL_OBJECTS
+    { &PatchableValue_AssignRef_SATORI_CardBundleTable, &g_gc_card_bundle_table },
+#endif
+    { &PatchableValue_AssignRef_SATORI_CardTable, &g_gc_card_table },
+    { nullptr, nullptr }
+};
+
+static GCWriteBarrierPatchableValue assignRefSatori2PatchableValues[] =
+{
+#if FEATURE_SATORI_EXTERNAL_OBJECTS
+    { &PatchableValue_AssignRef_SATORI2_CardBundleTable, &g_gc_card_bundle_table },
+#endif
+    { nullptr, nullptr }
+};
+
+static GCWriteBarrierPatchableValue assignRefConcurrentPatchableValues[] =
+{
+#if FEATURE_SATORI_EXTERNAL_OBJECTS
+    { &PatchableValue_AssignRef_SATORI_CONCURRENT_CardBundleTable, &g_gc_card_bundle_table },
+#endif
+    { &PatchableValue_AssignRef_SATORI_CONCURRENT_CardTable, &g_gc_card_table },
+    { nullptr, nullptr }
+};
+
+static GCWriteBarrierPatchableValue assignRefConcurrent2PatchableValues[] =
+{
+#if FEATURE_SATORI_EXTERNAL_OBJECTS
+    { &PatchableValue_AssignRef_SATORI_CONCURRENT2_CardBundleTable, &g_gc_card_bundle_table },
+#endif
+    { &PatchableValue_AssignRef_SATORI_CONCURRENT2_CardTable, &g_gc_card_table },
+    { nullptr, nullptr }
+};
+
+enum AssignRefVariant
+{
+    ASSIGN_REF_SATORI_DYNAMIC2,
+    ASSIGN_REF_SATORI,
+    ASSIGN_REF_SATORI2,
+    ASSIGN_REF_SATORI_CONCURRENT,
+    ASSIGN_REF_SATORI_CONCURRENT2,
+    ASSIGN_REF_VARIANT_COUNT
+};
+
+// The sizes are set by InitializeAssignRefVariants.
+static GCWriteBarrierVariant s_assignRefVariants[ASSIGN_REF_VARIANT_COUNT] =
+{
+    { &RhpAssignRef_SATORI_DYNAMIC2, 0, assignRefDynamic2PatchableValues },
+    { &RhpAssignRef_SATORI, 0, assignRefSatoriPatchableValues },
+    { &RhpAssignRef_SATORI2, 0, assignRefSatori2PatchableValues },
+    { &RhpAssignRef_SATORI_CONCURRENT, 0, assignRefConcurrentPatchableValues },
+    { &RhpAssignRef_SATORI_CONCURRENT2, 0, assignRefConcurrent2PatchableValues },
+};
+
+static void InitializeAssignRefVariants()
+{
+    uint8_t* const ends[ASSIGN_REF_VARIANT_COUNT] =
+    {
+        &RhpAssignRef_SATORI_DYNAMIC2_End,
+        &RhpAssignRef_SATORI_End,
+        &RhpAssignRef_SATORI2_End,
+        &RhpAssignRef_SATORI_CONCURRENT_End,
+        &RhpAssignRef_SATORI_CONCURRENT2_End,
+    };
+
+#ifdef _DEBUG
+    uint8_t* const checkedEntries[ASSIGN_REF_VARIANT_COUNT] =
+    {
+        &RhpCheckedEntry_SATORI_DYNAMIC2,
+        &RhpCheckedEntry_SATORI,
+        &RhpCheckedEntry_SATORI2,
+        &RhpCheckedEntry_SATORI_CONCURRENT,
+        &RhpCheckedEntry_SATORI_CONCURRENT2,
+    };
+
+    // The EE copies the helpers with their alignment within a cache line, the variants rely on that.
+    _ASSERTE((uintptr_t)&RhpCheckedAssignRef % 64 == 0);
+    _ASSERTE((uintptr_t)&RhpAssignRef % 64 == 0);
+#endif
+
+    for (int i = 0; i < ASSIGN_REF_VARIANT_COUNT; i++)
+    {
+        GCWriteBarrierVariant* variant = &s_assignRefVariants[i];
+        variant->AssignRefSize = (uintptr_t)ends[i] - (uintptr_t)variant->AssignRef;
+
+        // A variant replaces RhpAssignRef, and RhpCheckedAssignRef jumps to RhpCheckedEntry in whichever one runs.
+        _ASSERTE(variant->AssignRefSize <= (uintptr_t)&RhpAssignRef_End - (uintptr_t)&RhpAssignRef);
+        _ASSERTE((uintptr_t)checkedEntries[i] - (uintptr_t)variant->AssignRef == (uintptr_t)&RhpCheckedEntry - (uintptr_t)&RhpAssignRef);
+    }
+}
 #endif // defined(TARGET_AMD64) || defined(TARGET_ARM64)
+
+// The variant of RhpAssignRef for the barrier state (see GCWriteBarrierVariant), which the EE runs until the GC
+// changes the state with EE suspended again, or null for RhpAssignRef itself, which reads the state.
+// isFullGc tells whether the GC that marks concurrently is a full GC, for BARRIER_STATE_CONCURRENT.
+const GCWriteBarrierVariant* SatoriGC::GetAssignRefVariant(int barrierState, bool isFullGc)
+{
+#if defined(TARGET_AMD64) || defined(TARGET_ARM64)
+    // Without concurrent GC the barrier state changes only while EE is suspended, when the GC switches the variant
+    // too, thus the variant does not need to check the state. Otherwise the state may become concurrent while EE runs,
+    // and the variant must read it.
+    bool isStateStable = !SatoriUtil::IsConcurrentEnabled();
+    switch (barrierState)
+    {
+    case SatoriRecycler::BARRIER_STATE_CONCURRENT:
+        // A full GC marks through objects of any generation, while a gen1 GC does not need cards for tenured ones.
+        return &s_assignRefVariants[isFullGc ? ASSIGN_REF_SATORI_CONCURRENT2 : ASSIGN_REF_SATORI_CONCURRENT];
+    case SatoriRecycler::BARRIER_STATE_SKIPPING_CARDS:
+        // The next GC is a full GC, thus cards are not needed until the GC marks concurrently.
+        return &s_assignRefVariants[isStateStable ? ASSIGN_REF_SATORI2 : ASSIGN_REF_SATORI_DYNAMIC2];
+    default:
+        _ASSERTE(barrierState == SatoriRecycler::BARRIER_STATE_NOT_CONCURRENT);
+        return isStateStable ? &s_assignRefVariants[ASSIGN_REF_SATORI] : nullptr;
+    }
+#else
+    return nullptr;
+#endif
+}
 
 void SatoriGC::GetAssignRefFunctions(void** assignRef, size_t* assignRefSize, void** assignRefChecked, size_t* assignRefCheckedSize, uintptr_t** avLocationsList, GCWriteBarrierPatchableValue** patchableValues)
 {
     *assignRef = (void*)&RhpAssignRef;
+    // RhpAssignRef has room for its variants.
     *assignRefSize = (uintptr_t)&RhpAssignRef_End - (uintptr_t)&RhpAssignRef;
     *assignRefChecked = (void*)&RhpCheckedAssignRef;
     *assignRefCheckedSize = (uintptr_t)&RhpCheckedAssignRef_End - (uintptr_t)&RhpCheckedAssignRef;
@@ -491,17 +691,108 @@ GCHeapType SatoriGC::GetGCHeapType()
     return GC_HEAP_CUSTOM;
 }
 
+// The most that the heap may commit, from the settings, computed the same way as in the stock GC, or 0 for no limit.
+// (see gc_heap::compute_hard_limit and gc_heap::compute_memory_settings)
+// Satori has one heap for the objects of all kinds, so the limits for the SOH, LOH and POH limit their sum.
+// Returns false for the settings that the stock GC rejects.
+static bool ComputeHardLimit(uint64_t totalPhysicalMem, bool isRestricted, size_t* hardLimit)
+{
+    uint64_t limit = (uint64_t)GCConfig::GetGCHeapHardLimit();
+    uint64_t limitSoh = (uint64_t)GCConfig::GetGCHeapHardLimitSOH();
+    uint64_t limitLoh = (uint64_t)GCConfig::GetGCHeapHardLimitLOH();
+    uint64_t limitPoh = (uint64_t)GCConfig::GetGCHeapHardLimitPOH();
+
+    if (limitSoh || limitLoh || limitPoh)
+    {
+        if (!limitSoh || !limitLoh)
+        {
+            return false;
+        }
+    }
+    else
+    {
+        uint32_t percentSoh = (uint32_t)GCConfig::GetGCHeapHardLimitSOHPercent();
+        uint32_t percentLoh = (uint32_t)GCConfig::GetGCHeapHardLimitLOHPercent();
+        uint32_t percentPoh = (uint32_t)GCConfig::GetGCHeapHardLimitPOHPercent();
+        if (percentSoh || percentLoh || percentPoh)
+        {
+            if (percentSoh == 0 || percentSoh >= 100 ||
+                percentLoh == 0 || percentLoh >= 100 ||
+                percentPoh >= 100 ||
+                percentSoh + percentLoh + percentPoh >= 100)
+            {
+                return false;
+            }
+
+            limitSoh = totalPhysicalMem * percentSoh / 100;
+            limitLoh = totalPhysicalMem * percentLoh / 100;
+            limitPoh = totalPhysicalMem * percentPoh / 100;
+        }
+    }
+
+    if (limitSoh)
+    {
+        // The stock GC allows no POH limit only with large pages, which Satori does not use.
+        if (!limitPoh)
+        {
+            return false;
+        }
+
+        limit = limitSoh + limitLoh + limitPoh;
+    }
+
+    if (!limit)
+    {
+        uint32_t percent = (uint32_t)GCConfig::GetGCHeapHardLimitPercent();
+        if (percent > 0 && percent < 100)
+        {
+            limit = totalPhysicalMem * percent / 100;
+        }
+    }
+
+#ifdef HOST_64BIT
+    // In a container, with no limit configured, the heap may commit 75% of the container's memory.
+    if (!limit && isRestricted)
+    {
+        limit = max((uint64_t)20 * 1024 * 1024, totalPhysicalMem * 75 / 100);
+    }
+#else
+    (void)isRestricted;
+    if (limit > SIZE_MAX)
+    {
+        return false;
+    }
+#endif // HOST_64BIT
+
+    *hardLimit = (size_t)limit;
+    return true;
+}
+
 HRESULT SatoriGC::Initialize()
 {
-    g_totalPhysicalMem = GCToOSInterface::GetPhysicalMemoryLimit(&g_isRestrictedPhysicalMem);
+    g_totalPhysicalMem = SatoriUtil::PhysicalMemoryLimit(&g_isRestrictedPhysicalMem);
     GCConfig::SetGCHighMemPercent(SatoriUtil::HighMemoryPercent());
     GCConfig::SetLOHThreshold(GetLOHThreshold());
 
+    size_t hardLimit;
+    if (!ComputeHardLimit(g_totalPhysicalMem, g_isRestrictedPhysicalMem, &hardLimit))
+    {
+        GCToEEInterface::LogErrorToHost("The GC heap hard limit settings are not valid, check the GCHeapHardLimit settings.");
+        return CLR_E_GC_BAD_HARD_LIMIT;
+    }
+
+    // what GC.GetConfigurationVariables reports, same as in the stock GC
+    GCConfig::SetGCHeapHardLimit((int64_t)hardLimit);
+
+#if defined(TARGET_AMD64) || defined(TARGET_ARM64)
+    // ahead of the heap, the recycler asks for a variant of RhpAssignRef when it initializes
+    InitializeAssignRefVariants();
+#endif
+
     SatoriUtil::Initialize();
     SatoriObject::Initialize();
-    SatoriHandlePartitioner::Initialize();
-    m_heap = SatoriHeap::Create();
-    if (m_heap == nullptr)
+    m_heap = SatoriHeap::Create(hardLimit);
+    if (m_heap == nullptr || !SatoriHandlePartitioner::Initialize(m_heap->Allocator()))
     {
         return E_OUTOFMEMORY;
     }
@@ -517,6 +808,8 @@ HRESULT SatoriGC::Initialize()
         return E_FAIL;
     }
 
+    // After everything that can fail, so that a failed initialization does not leave the thread behind.
+    m_heap->Recycler()->StartTrimmer();
     return S_OK;
 }
 
@@ -602,6 +895,7 @@ void SatoriGC::FixAllocContext(gc_alloc_context* acontext, void* arg, void* heap
     // this is only called when thread is terminating and about to clear its context.
     // NB: it is called on the terminating thread itself.
     SatoriAllocationContext* context = (SatoriAllocationContext*)acontext;
+    m_heap->Allocator()->CloseNoGcSmallContextOnThreadExit(context);
     context->Deactivate(m_heap->Recycler(), /*detach*/ true);
     m_heap->Allocator()->PublishAllocatedBytesOnThreadExit(context);
 }
@@ -654,7 +948,24 @@ size_t SatoriGC::GetNow()
 
 Object* SatoriGC::Alloc(gc_alloc_context* acontext, size_t size, uint32_t flags)
 {
-    return m_heap->Allocator()->Alloc((SatoriAllocationContext*)acontext, size, flags);
+    SatoriRecycler* recycler = m_heap->Recycler();
+    size_t trimCount = recycler->GetTrimCount();
+    Object* result = m_heap->Allocator()->Alloc((SatoriAllocationContext*)acontext, size, flags);
+    if (result == nullptr && !(flags & GC_ALLOC_IMMORTAL))
+    {
+        // Out of memory. Same as in the stock GC, compact and release all free memory, and try once more before giving up.
+        // The allocation may have done that already, (see CheckMemoryBeforeAlloc) and inside a no-GC region nothing is collected.
+        // (see CollectBeforeOutOfMemory)
+        // Not for an object larger than the limit, nothing that a GC frees can make room for that.
+        size_t hardLimit = m_heap->HardLimit();
+        if (size < (hardLimit != 0 ? hardLimit : g_totalPhysicalMem))
+        {
+            recycler->CollectBeforeOutOfMemory(trimCount);
+            result = m_heap->Allocator()->Alloc((SatoriAllocationContext*)acontext, size, flags);
+        }
+    }
+
+    return result;
 }
 
 void SatoriGC::PublishObject(uint8_t* obj)
@@ -728,6 +1039,13 @@ Object* SatoriGC::GetContainingObject(void* pInteriorPtr, bool fCollectedGenOnly
         return nullptr;
     }
 
+    // With conservative stack reporting the pointer may be stale, and point into a region that is not in use (in the cache, for one).
+    // It has no objects to look for, as in SatoriRecycler::MarkFn<true>.
+    if (SatoriUtil::IsConservativeMode() && region->Generation() < 0)
+    {
+        return nullptr;
+    }
+
     if (fCollectedGenOnly &&
         region->Generation() > m_heap->Recycler()->GetCondemnedGeneration())
     {
@@ -765,12 +1083,12 @@ void SatoriGC::DiagWalkObject2(Object* obj, walk_fn2 fn, void* context)
     }
 
     bool keepWalking = true;
-    static_cast<SatoriObject*>(obj)->ForEachObjectRef(
+    ((SatoriObject*)obj)->ForEachObjectRef(
         [&](SatoriObject** ref)
         {
             if (keepWalking && *ref != nullptr)
             {
-                keepWalking = fn(obj, reinterpret_cast<uint8_t**>(ref), context);
+                keepWalking = fn(obj, (uint8_t**)ref, context);
             }
         },
         /* includeCollectibleAllocator */ true
@@ -846,7 +1164,7 @@ void SatoriGC::DiagScanFinalizeQueue(fq_scan_fn fn, ScanContext* context)
     m_heap->FinalizationQueue()->ForEachObjectRef(
         [&](SatoriObject** ref)
         {
-            fn(reinterpret_cast<Object**>(ref), context, 0);
+            fn((Object**)ref, context, 0);
         }
     );
 }
@@ -927,7 +1245,8 @@ int SatoriGC::GetNumberOfHeaps()
 
 int SatoriGC::GetHomeHeapNumber()
 {
-    return SatoriHandlePartitioner::CurrentThreadPartition();
+    // only used to pick the handle table for a new handle
+    return SatoriHandlePartitioner::NewHandlePartition();
 }
 
 size_t SatoriGC::GetPromotedBytes(int heap_index)
@@ -942,7 +1261,8 @@ void SatoriGC::GetMemoryInfo(uint64_t* highMemLoadThresholdBytes, uint64_t* tota
 
     uint64_t totalLimit = g_totalPhysicalMem;
     *highMemLoadThresholdBytes = totalLimit * SatoriUtil::HighMemoryPercent() / 100;
-    *totalAvailableMemoryBytes = totalLimit;
+    size_t hardLimit = m_heap->HardLimit();
+    *totalAvailableMemoryBytes = hardLimit != 0 ? hardLimit : totalLimit;
 
     uint32_t memLoad = GetMemoryLoad();
     *lastRecordedMemLoadBytes = memLoad * totalLimit / 100;
@@ -1035,7 +1355,7 @@ void SatoriGC::SetCardsAfterBulkCopy(size_t dst, size_t src, size_t len)
         SatoriRecycler* recycler = m_heap->Recycler();
         if (!recycler->IsBarrierConcurrent(/* includeSwitching */ true))
         {
-            page->SetCardsForRange(dst, dst + len);
+            page->SetCardsForRangeConcurrent(dst, dst + len);
         }
 
         if (recycler->IsBarrierConcurrent(/* includeSwitching */ true))
@@ -1094,17 +1414,47 @@ void SatoriGC::BulkMoveWithWriteBarrier(void* dst, const void* src, size_t byteC
 
 int SatoriGC::RefreshMemoryLimit()
 {
-    return 0;
+    // The physical memory that DOTNET_GCTotalPhysicalMemory sets does not change, and as in the stock GC, neither does the limit.
+    if (GCConfig::GetGCTotalPhysicalMemory() != 0)
+    {
+        return refresh_success;
+    }
+
+    bool isRestricted;
+    uint64_t totalPhysicalMem = SatoriUtil::PhysicalMemoryLimit(&isRestricted);
+
+    GCConfig::RefreshHeapHardLimitSettings();
+    refresh_memory_limit_status status = refresh_success;
+    size_t hardLimit;
+    if (!ComputeHardLimit(totalPhysicalMem, isRestricted, &hardLimit))
+    {
+        status = refresh_hard_limit_invalid;
+    }
+    else if (!m_heap->TrySetHardLimit(hardLimit))
+    {
+        status = refresh_hard_limit_too_low;
+    }
+    else
+    {
+        g_totalPhysicalMem = totalPhysicalMem;
+        g_isRestrictedPhysicalMem = isRestricted;
+        // after the new limit is set (see InvalidateMemoryCheck)
+        m_heap->Recycler()->InvalidateMemoryCheck();
+    }
+
+    // what GC.GetConfigurationVariables reports: the limit in force, also when the new settings are rejected. (see Initialize)
+    GCConfig::SetGCHeapHardLimit((int64_t)m_heap->HardLimit());
+    return (int)status;
 }
 
 enable_no_gc_region_callback_status SatoriGC::EnableNoGCRegionCallback(NoGCRegionCallbackFinalizerWorkItem* callback, uint64_t callback_threshold)
 {
-    return enable_no_gc_region_callback_status();
+    return m_heap->Recycler()->EnableNoGcRegionCallback(callback, callback_threshold);
 }
 
 FinalizerWorkItem* SatoriGC::GetExtraWorkForFinalization()
 {
-    return nullptr;
+    return m_heap->Recycler()->TakeFinalizerWork();
 }
 
 uint64_t SatoriGC::GetGenerationBudget(int generation)

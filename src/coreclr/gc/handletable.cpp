@@ -33,6 +33,9 @@ DWORD g_dwHandles = 0;
 int GetConvertedGeneration(_UNCHECKED_OBJECTREF obj)
 {
     int generation = g_theGCHeap->WhichGeneration(obj);
+#ifdef FEATURE_SATORI_GC
+    generation = max(GEN_MIN_AGE, generation);
+#endif
     return generation == INT_MAX ? max_generation : generation;
 }
 #endif //DACCESS_COMPILE
@@ -394,6 +397,83 @@ void HndDestroyHandle(HHANDLETABLE hTable, uint32_t uType, OBJECTHANDLE handle)
 #endif // defined(ENABLE_PERF_COUNTERS) || defined(FEATURE_EVENT_TRACE)
 }
 
+#ifdef FEATURE_SATORI_GC
+/*
+ * HndDestroyHandles
+ *
+ * Entrypoint for freeing an array of handles of the specified type, which may belong to different tables.
+ * The handles go back to their tables directly instead of through the handle caches, so each table is
+ * locked once per run of its handles. Threads that free many handles at once would otherwise contend
+ * for the free bank of a cache on every handle, and for the lock of its table whenever the bank fills.
+ * Reorders the array.
+ *
+ */
+void HndDestroyHandles(uint32_t uType, OBJECTHANDLE *pHandles, uint32_t uCount)
+{
+    CONTRACTL
+    {
+        NOTHROW;
+        GC_NOTRIGGER;
+        MODE_ANY;
+        CAN_TAKE_LOCK;
+    }
+    CONTRACTL_END;
+
+    if (uCount == 0)
+        return;
+
+    for (uint32_t i = 0; i < uCount; i++)
+    {
+        OBJECTHANDLE handle = pHandles[i];
+
+        STRESS_LOG2(LF_GC, LL_INFO1000, "DestroyHandle: *%p->%p\n", handle, *(_UNCHECKED_OBJECTREF *)handle);
+
+        FIRE_EVENT(DestroyGCHandle, (void *)handle);
+        FIRE_EVENT(PrvDestroyGCHandle, (void *)handle);
+
+        _ASSERTE(handle);
+        _ASSERTE(HandleFetchType(handle) == uType);
+
+        // a handle is cleared before it is free, as in TableFreeSingleHandleToCache
+#ifdef DEBUG_DestroyedHandleValue
+        *(_UNCHECKED_OBJECTREF *)handle = DEBUG_DestroyedHandleValue;
+#else
+        *(_UNCHECKED_OBJECTREF *)handle = NULL;
+#endif
+    }
+
+    // sort the handles so that they are freed efficiently, outside of any lock.
+    // The handles of a segment end up together, and so do the handles of a table, unless its segments
+    // are interleaved with the segments of other tables.
+    QuickSort((uintptr_t *)pHandles, 0, uCount - 1, CompareHandlesByFreeOrder);
+
+    OBJECTHANDLE *pRun = pHandles;
+    OBJECTHANDLE *pLast = pHandles + uCount;
+    while (pRun < pLast)
+    {
+        HandleTable *pTable = HandleFetchHandleTable(*pRun);
+        _ASSERTE(uType < pTable->uTypeCount);
+
+        OBJECTHANDLE *pRunLast = pRun + 1;
+        while ((pRunLast < pLast) && (HandleFetchHandleTable(*pRunLast) == pTable))
+            pRunLast++;
+
+        {
+            CrstHolder ch(&pTable->Lock);
+
+            // handles may be freed in preemptive mode during a GC, see TableFreeHandlesInOldClumps
+            TableFreeBulkPreparedHandles(pTable, uType, pRun, (uint32_t)(pRunLast - pRun), TRUE /* fDeferBlockRemoval */);
+        }
+
+        pRun = pRunLast;
+    }
+
+#if defined(ENABLE_PERF_COUNTERS) || defined(FEATURE_EVENT_TRACE)
+    g_dwHandles -= uCount;
+#endif // defined(ENABLE_PERF_COUNTERS) || defined(FEATURE_EVENT_TRACE)
+}
+#endif // FEATURE_SATORI_GC
+
 
 /*
  * HndDestroyHandleOfUnknownType
@@ -443,6 +523,28 @@ void HndSetHandleExtraInfo(OBJECTHANDLE handle, uint32_t uType, uintptr_t lExtra
     {
         // yes - store the info
         *pUserData = lExtraInfo;
+    }
+}
+
+/*
+ * HndSetHandleExtraInfoRelease
+ *
+ * Stores owner data with handle using release semantics.
+ *
+ */
+void HndSetHandleExtraInfoRelease(OBJECTHANDLE handle, uint32_t uType, uintptr_t lExtraInfo)
+{
+    WRAPPER_NO_CONTRACT;
+
+    // fetch the user data slot for this handle if we have the right type
+    uintptr_t *pUserData = HandleValidateAndFetchUserDataPointer(handle, uType);
+
+    // is there a slot?
+    if (pUserData)
+    {
+        // Store with release semantics so object field writes are visible
+        // before the handle can publish the object to another thread.
+        VolatileStore(pUserData, lExtraInfo);
     }
 }
 
@@ -552,6 +654,7 @@ void HndLogSetEvent(OBJECTHANDLE handle, _UNCHECKED_OBJECTREF value)
  * HndWriteBarrierWorker
  *
  * Resets the generation number for the handle's clump to zero.
+ * With Satori a clump is young or old, and a clump that was never used takes the age of the first object stored in it.
  *
  */
 void HndWriteBarrierWorker(OBJECTHANDLE handle, _UNCHECKED_OBJECTREF value)
@@ -559,7 +662,7 @@ void HndWriteBarrierWorker(OBJECTHANDLE handle, _UNCHECKED_OBJECTREF value)
     _ASSERTE (value != NULL);
 
 #ifdef FEATURE_SATORI_GC
-	((SatoriObject*)value)->EscapeCheckOnHandleCreation();
+    bool isOld = ((SatoriObject*)value)->EscapeCheckOnHandleCreation();
 #endif
 
     // find the write barrier for this handle
@@ -584,6 +687,40 @@ void HndWriteBarrierWorker(OBJECTHANDLE handle, _UNCHECKED_OBJECTREF value)
     // race condition where we can lose an update (see the comment below for the race condition).
     volatile uint8_t * pClumpAge = barrier + offset;
 
+#ifdef FEATURE_SATORI_GC
+    // A clump is young (generation 1), old, or was never used. Gen1 GCs scan only the young clumps.
+    uint8_t clumpAge = *pClumpAge;
+    if (clumpAge <= GEN_MIN_AGE)
+    {
+        return;
+    }
+
+    if (isOld)
+    {
+#ifdef FEATURE_ASYNC_PINNED_HANDLES
+        // async pinned handles effectively assign multiple objects and conservatively forced to be young
+        if (HandleFetchType(handle) != HNDTYPE_ASYNCPINNED)
+#endif
+        {
+            // Satori ages handles only when all survivors are promoted. If handles to old objects
+            // made their new clumps young, the clumps would be scanned by every GC until then.
+            // So a clump that was never used takes the age of the first object stored in it.
+            // If another store takes it first, the clump is young or old, which is right either way.
+            // The exchange is atomic so that it cannot overwrite a racing young store. It needs no
+            // ordering: it publishes nothing, and to GC scans a never-used clump is already old.
+            if (clumpAge == 0xFF)
+            {
+                Interlocked::CompareExchangeUnordered(pClumpAge, (uint8_t)max_generation, (uint8_t)0xFF);
+            }
+
+            return;
+        }
+    }
+
+    // HndWriteBarrier is not under any synchronization, but no clump needs to be younger
+    // than this, so racing stores cannot leave the clump too old.
+    *pClumpAge = (uint8_t)GEN_MIN_AGE;
+#else // FEATURE_SATORI_GC
     // if this age is smaller than age of the clump, update the clump age
     if (*pClumpAge != 0) // Perf optimization: if clumpAge is 0, nothing more to do
     {
@@ -617,6 +754,7 @@ void HndWriteBarrierWorker(OBJECTHANDLE handle, _UNCHECKED_OBJECTREF value)
             *pClumpAge = (uint8_t)0;
         }
     }
+#endif // FEATURE_SATORI_GC
 }
 #endif // DACCESS_COMPILE
 

@@ -6,7 +6,9 @@ using Xunit;
 
 public class Runtime_129681
 {
-    private const int StorageLength = 8192;
+    // Near the limit, Satori fits the smaller arrays into free space that the larger ones could not use,
+    // which can take tens of thousands of them.
+    private const int StorageLength = 256 * 1024;
 
     [Fact]
     public static void TestEntryPoint()

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <GCStressIncompatible>true</GCStressIncompatible>
+    <CLRTestTargetUnsupported Condition="'$(RuntimeFlavor)' != 'coreclr'">true</CLRTestTargetUnsupported>
+    <Nullable>enable</Nullable>
+    <WarningsAsErrors>nullable</WarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(MSBuildProjectName).cs" />
+    <!-- 512 MiB of physical memory, and a hard limit of 50% of it -->
+    <CLRTestEnvironmentVariable Include="DOTNET_GCTotalPhysicalMemory" Value="0x20000000" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCHeapHardLimitPercent" Value="0x32" />
+  </ItemGroup>
+</Project>
