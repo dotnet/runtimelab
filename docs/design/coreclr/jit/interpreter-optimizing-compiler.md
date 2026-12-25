@@ -240,7 +240,6 @@ object is collected earlier. They can fail if their methods are optimized on the
 Known so far:
 
 - `JIT/Methodical/Arrays/misc/arrres_il_r`
-- `JIT/Directed/lifetime/lifetime1` (on arm64)
 - `GC/API/GC/Finalize`, `GC/API/GC/GetGenerationWR` and `GC/API/GC/KeepAliveNull`
 - `GC/API/GCHandle/HandleCopy` and `GC/API/GCHandle/Weak`
 - `GC/API/WeakReference/Finalize`
