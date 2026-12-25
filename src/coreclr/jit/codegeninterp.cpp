@@ -78,6 +78,7 @@ void InterpCodeGen::Op(InterpOpcode op)
     {
         Bailout("no opcode");
     }
+    JoinLastInstrs();
     m_prevInstr = m_lastInstr;
     m_lastInstr = (int32_t)m_code.size();
     m_code.push_back((int32_t)op);
@@ -267,6 +268,68 @@ void InterpCodeGen::RemoveLastInstr()
     }
     m_lastInstr = m_prevInstr;
     m_prevInstr = -1;
+}
+
+//------------------------------------------------------------------------
+// JoinLastInstrs: Combine the last two instructions if they copy neighbouring 4-byte fields between memory and
+// neighbouring slots. Called before anything is added, because the next instruction could have taken over the work of
+// the last one until then.
+//
+void InterpCodeGen::JoinLastInstrs()
+{
+    const int32_t first = m_prevInstr;
+    const int32_t last  = m_lastInstr;
+    if (!m_final || (first < 0))
+    {
+        return;
+    }
+
+    const InterpOpcode op     = (InterpOpcode)m_code[last];
+    const bool         isLoad = (op == INTOP_LDIND_I4);
+    if (!isLoad && (op != INTOP_STIND_I4))
+    {
+        return;
+    }
+    const InterpOpcode ops[] = {op, isLoad ? INTOP_J_LDIND_I4_X2 : INTOP_J_STIND_I4_X2,
+                                isLoad ? INTOP_J_LDIND_I4_X3 : INTOP_J_STIND_I4_X3,
+                                isLoad ? INTOP_J_LDIND_I4_X4 : INTOP_J_STIND_I4_X4};
+    int32_t            count = 0; // the number of fields that the first instruction copies
+    while (m_code[first] != ops[count])
+    {
+        if (++count == (int32_t)ArrLen(ops))
+        {
+            return;
+        }
+    }
+    count++;
+
+    const int32_t slotArg = isLoad ? 1 : 2;
+    const int32_t baseArg = isLoad ? 2 : 1;
+    const int32_t base    = m_code[last + baseArg];
+    const int32_t slot    = m_code[first + slotArg];
+    if ((count == (int32_t)ArrLen(ops)) || (m_code[first + baseArg] != base) ||
+        (m_code[last + slotArg] != slot + 8 * count) || (m_code[last + 3] != m_code[first + 3] + 4 * count))
+    {
+        return;
+    }
+    if (isLoad && ((slot + 8 * (count - 1) == base) || IsTempSlot(m_code[last + slotArg])))
+    {
+        // The base has been overwritten, or TryEmitAddToField can still use the last instruction
+        return;
+    }
+
+    RemoveLastInstr();
+    m_code[first] = ops[count];
+}
+
+// If the address of the base of the last store has been taken, the store before it can have changed the base.
+void InterpCodeGen::KeepStoreApart(const AddrMode& am)
+{
+    if ((am.base != nullptr) && am.base->OperIsLocalRead() &&
+        IsExposed(m_compiler->lvaGetDesc(am.base->AsLclVarCommon())))
+    {
+        m_prevInstr = -1;
+    }
 }
 
 // Temps hold the values of nodes, which have a single user. Their slots are known in the second pass only.
@@ -925,6 +988,13 @@ bool InterpCodeGen::MayThrowBetween(int32_t from, int32_t to)
     return false;
 }
 
+// Can the local be changed through its address?
+bool InterpCodeGen::IsExposed(LclVarDsc* varDsc)
+{
+    return varDsc->IsAddressExposed() ||
+           (varDsc->lvIsStructField && m_compiler->lvaGetDesc(varDsc->lvParentLcl)->IsAddressExposed());
+}
+
 bool InterpCodeGen::CanMoveLocalRead(int32_t from, int32_t to, GenTreeLclVarCommon* lcl)
 {
     if (to - from <= 1)
@@ -935,8 +1005,7 @@ bool InterpCodeGen::CanMoveLocalRead(int32_t from, int32_t to, GenTreeLclVarComm
     int32_t    lo      = LocalOffset(lcl);
     int32_t    hi      = lo + (varTypeIsStruct(lcl) ? (int32_t)lcl->GetLayout(m_compiler)->GetSize()
                                                     : (int32_t)genTypeSize(genActualType(lcl)));
-    bool       exposed = varDsc->IsAddressExposed() ||
-                   (varDsc->lvIsStructField && m_compiler->lvaGetDesc(varDsc->lvParentLcl)->IsAddressExposed());
+    bool       exposed = IsExposed(varDsc);
 
     for (int32_t i = from + 1; i < to; i++)
     {
@@ -1413,6 +1482,7 @@ void InterpCodeGen::EmitStore(var_types type, const AddrMode& am, int32_t src, b
             return;
         }
         Emit(ops[0][column], base, src, offset);
+        KeepStoreApart(am);
     }
 }
 
@@ -1642,6 +1712,7 @@ void InterpCodeGen::EmitBlockStore(GenTreeBlk* store)
     {
         case 4:
             Emit(INTOP_STIND_I4, base, src, offset);
+            KeepStoreApart(am);
             break;
         case 8:
             Emit(INTOP_STIND_I8, base, src, offset);
@@ -2611,6 +2682,7 @@ void InterpCodeGen::EmitCall(GenTreeCall* call, int32_t dst)
     }
     m_maxCallArgs = max(m_maxCallArgs, next - m_callArgs);
 
+    JoinLastInstrs();
     int32_t callStart = (int32_t)m_code.size();
     if (target >= 0)
     {
@@ -3365,6 +3437,7 @@ void InterpCodeGen::EmitNode(int32_t index)
 
 void InterpCodeGen::EmitBlock(BasicBlock* block)
 {
+    JoinLastInstrs();
     m_block                     = block;
     m_lastInstr                 = -1;
     m_prevInstr                 = -1;
@@ -4760,6 +4833,8 @@ void InterpCodeGen::EmitAll()
     Compiler* comp = m_compiler;
 
     m_code.clear();
+    m_lastInstr = -1;
+    m_prevInstr = -1;
     m_dataItems.clear();
     m_relocs.clear();
     m_argRanges.clear();
@@ -4924,6 +4999,7 @@ void InterpCodeGen::AddILMapping(IPmappingDscKind kind, const DebugInfo& di)
         return;
     }
 
+    JoinLastInstrs();
     const int32_t slot    = (int32_t)m_code.size();
     const bool    isLabel = (kind == IPmappingDscKind::NoMapping) || !m_blockHasLabelMapping;
     m_blockHasLabelMapping |= (kind == IPmappingDscKind::Normal);

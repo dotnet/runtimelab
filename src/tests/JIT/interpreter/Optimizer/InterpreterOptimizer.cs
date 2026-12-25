@@ -3530,6 +3530,88 @@ public unsafe class InterpreterOptimizer
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // Neighbouring fields are loaded and stored together
+
+    private sealed class FieldsNextToEachOther
+    {
+        public int A, B, C, D, E;
+        public float X, Y, Z;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void RotateFields(FieldsNextToEachOther from, FieldsNextToEachOther to)
+    {
+        int a = from.A, b = from.B, c = from.C, d = from.D, e = from.E;
+        float x = from.X, y = from.Y, z = from.Z;
+        for (int i = 0; i < 2; i++)
+        {
+            int first = a;
+            a = b;
+            b = c;
+            c = d;
+            d = e;
+            e = first;
+            (x, y, z) = (y, z, x);
+        }
+        to.A = a;
+        to.B = b;
+        to.C = c;
+        to.D = d;
+        to.E = e;
+        to.X = x;
+        to.Y = y;
+        to.Z = z;
+    }
+
+    // Every store changes the value that the next load reads
+    [MethodImpl(NoInlining)]
+    private static int OverlappingFields(int* values)
+    {
+        int a = values[0], b = values[1], c = values[2];
+        int* next = values + 1;
+        next[0] = a;
+        next[1] = b;
+        next[2] = c;
+        a = values[0];
+        b = values[1];
+        c = values[2];
+        int d = values[3];
+        return a * 1000 + b * 100 + c * 10 + d;
+    }
+
+    // The first store changes the lower half of the pointer that the second one uses
+    [MethodImpl(NoInlining)]
+    private static void PointerToItself(int lowerHalf, int value)
+    {
+        int* pointer = (int*)&pointer;
+        pointer[0] = lowerHalf;
+        pointer[1] = value;
+    }
+
+    [Fact]
+    public static void FieldsAreCopiedTogether()
+    {
+        var from = new FieldsNextToEachOther { A = 1, B = 2, C = 3, D = 4, E = 5, X = 1.5f, Y = -0.0f, Z = float.NaN };
+        int* values = stackalloc int[4];
+        for (int i = 0; i < WarmUp; i++)
+        {
+            var to = new FieldsNextToEachOther();
+            RotateFields(from, to);
+            Assert.Equal((3, 4, 5, 1, 2), (to.A, to.B, to.C, to.D, to.E));
+            Assert.Equal((float.NaN, 1.5f, -0.0f), (to.X, to.Y, to.Z));
+            Assert.Throws<NullReferenceException>(() => RotateFields(null, to));
+            Assert.Throws<NullReferenceException>(() => RotateFields(from, null));
+            values[0] = 1;
+            values[1] = 2;
+            values[2] = 3;
+            Assert.Equal(1123, OverlappingFields(values));
+            long twoFields = 0; // on the same stack as the pointer, so the upper halves of their addresses are equal
+            PointerToItself((int)(long)&twoFields, i);
+            Assert.Equal(i, ((int*)&twoFields)[1]);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
     // Calls with the prefix tail., which the C# compiler doesn't emit
 
     [Fact]

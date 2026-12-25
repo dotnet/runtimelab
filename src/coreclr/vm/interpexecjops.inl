@@ -382,6 +382,36 @@
                 J_COPY_FIELD(16, int64_t)
 #undef J_COPY_FIELD
 #undef J_COPY
+                // Neighbouring 4-byte fields and the neighbouring slots of their values, copied one after the other
+#define J_COPY_FIELDS_I4(count, copies) \
+                INTOP_CASE(INTOP_J_LDIND_I4_X ## count) \
+                { \
+                    char* base = LOCAL_VAR(ip[2], char*); \
+                    NULL_CHECK_SMALL(base); \
+                    const int32_t* from = (const int32_t*)(base + ip[3]); \
+                    int32_t* to = LOCAL_VAR_ADDR(ip[1], int32_t); \
+                    const int fromStep = 1, toStep = 2; \
+                    copies \
+                    ip += 4; \
+                    INTOP_NEXT; \
+                } \
+                INTOP_CASE(INTOP_J_STIND_I4_X ## count) \
+                { \
+                    char* base = LOCAL_VAR(ip[1], char*); \
+                    NULL_CHECK_SMALL(base); \
+                    const int32_t* from = LOCAL_VAR_ADDR(ip[2], int32_t); \
+                    int32_t* to = (int32_t*)(base + ip[3]); \
+                    const int fromStep = 2, toStep = 1; \
+                    copies \
+                    ip += 4; \
+                    INTOP_NEXT; \
+                }
+#define J_COPY_I4(i) to[(i) * toStep] = from[(i) * fromStep];
+                J_COPY_FIELDS_I4(2, J_COPY_I4(0) J_COPY_I4(1))
+                J_COPY_FIELDS_I4(3, J_COPY_I4(0) J_COPY_I4(1) J_COPY_I4(2))
+                J_COPY_FIELDS_I4(4, J_COPY_I4(0) J_COPY_I4(1) J_COPY_I4(2) J_COPY_I4(3))
+#undef J_COPY_I4
+#undef J_COPY_FIELDS_I4
                 INTOP_CASE(INTOP_J_STLOC_1) // small fields of a struct in the frame
                     LOCAL_VAR(ip[1], int8_t) = (int8_t)LOCAL_VAR(ip[2], int32_t);
                     ip += 3;

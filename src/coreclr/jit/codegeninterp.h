@@ -210,6 +210,8 @@ class InterpCodeGen
     bool IsInstr(int32_t instr, int32_t end, InterpOpcode op, int32_t length);
     bool IsLastInstr(InterpOpcode op, int32_t length);
     void RemoveLastInstr();
+    void JoinLastInstrs();
+    void KeepStoreApart(const AddrMode& am);
     bool IsTempSlot(int32_t offset);
     bool TryFoldLoad(InterpOpcode load, int32_t operand, int32_t* base, int32_t* offset);
     bool TryFoldConstant(int32_t operand, int32_t* bits);
@@ -240,6 +242,7 @@ class InterpCodeGen
 
     // Containment
     void AnalyzeBlock(BasicBlock* block);
+    bool IsExposed(LclVarDsc* varDsc);
     bool CanMoveLocalRead(int32_t from, int32_t to, GenTreeLclVarCommon* lcl);
     bool NoEffectsBetween(int32_t from, int32_t to);
     bool MayThrowBetween(int32_t from, int32_t to);
