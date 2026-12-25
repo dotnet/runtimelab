@@ -233,6 +233,20 @@ void InterpDispatchCache_ClearForLoaderAllocator(LoaderAllocator* pLoaderAllocat
 }
 
 #ifndef FEATURE_PORTABLE_ENTRYPOINTS
+static FORCEINLINE uint16_t GetEntryPointHash(PCODE entryPoint)
+{
+    LIMITED_METHOD_CONTRACT;
+    return (uint16_t)((entryPoint >> 3) ^ (entryPoint >> 15));
+}
+
+// Entry points share the table with virtual calls. System.Object has only small slot numbers as tokens, so an address
+// never matches one of them. The method in the entry can be NULL, see EntryPointToMethodDescSlow.
+static FORCEINLINE InterpDispatchCacheEntry* FindEntryPointInCache(PCODE entryPoint)
+{
+    WRAPPER_NO_CONTRACT;
+    return g_InterpDispatchCache.Find((size_t)entryPoint, g_pObjectClass, GetEntryPointHash(entryPoint));
+}
+
 // Finds the method of an entry point and remembers the result. Only the methods of precodes are remembered: precodes
 // belong to the loader allocator of their method, so ClearEntriesForLoaderAllocator drops them in time. Jitted code can
 // be freed on its own. For other entry points, the cache remembers that they have to be called as they are. If that
@@ -259,11 +273,8 @@ static FORCEINLINE MethodDesc* EntryPointToMethodDesc(PCODE entryPoint)
 #ifdef FEATURE_PORTABLE_ENTRYPOINTS
     return NonVirtualEntry2MethodDesc(entryPoint);
 #else
-    // Entry points share the table with virtual calls. System.Object has only small slot numbers as tokens,
-    // so an address never matches one of them.
-    uint16_t hash = (uint16_t)((entryPoint >> 3) ^ (entryPoint >> 15));
-    InterpDispatchCacheEntry* pEntry = g_InterpDispatchCache.Find((size_t)entryPoint, g_pObjectClass, hash);
-    return (pEntry != nullptr) ? pEntry->pTargetMD : EntryPointToMethodDescSlow(entryPoint, hash);
+    InterpDispatchCacheEntry* pEntry = FindEntryPointInCache(entryPoint);
+    return (pEntry != nullptr) ? pEntry->pTargetMD : EntryPointToMethodDescSlow(entryPoint, GetEntryPointHash(entryPoint));
 #endif // FEATURE_PORTABLE_ENTRYPOINTS
 }
 
@@ -603,6 +614,21 @@ void InvokeManagedMethod(MethodDesc *pMD, int8_t *pArgs, int8_t *pRet, PCODE tar
     pHeader->Invoke(pHeader->Routines, pArgs, pRet, pHeader->TotalStackSize, pContinuationRet);
 }
 
+// Calls a compiled method from the interpreter loop
+static FORCEINLINE void InvokeCompiledMethod(MethodDesc *pMD, int8_t *pArgs, int8_t *pRet, InterpreterFrame* pInterpreterFrame, InterpThreadContext* pThreadContext)
+{
+    WRAPPER_NO_CONTRACT;
+
+    CallStubHeader *pHeader = pMD->GetCalliCookie();
+    if (UNLIKELY(pHeader == NULL))
+    {
+        pHeader = InvokeManagedMethodHelper(pMD, (PCODE)NULL);
+    }
+
+    Object** pContinuationRet = pHeader->HasContinuationRet ? (Object**)pInterpreterFrame->GetContinuationPtr() : &pThreadContext->unusedContinuation;
+    pHeader->Invoke(pHeader->Routines, pArgs, pRet, pHeader->TotalStackSize, pContinuationRet);
+}
+
 void InvokeUnmanagedMethod(MethodDesc *targetMethod, int8_t *pArgs, int8_t *pRet, PCODE callTarget)
 {
     InvokeManagedMethod(targetMethod, pArgs, pRet, callTarget, NULL);
@@ -904,6 +930,8 @@ InterpThreadContext::InterpThreadContext(Thread *pThread)
     // RuntimeHelpers.EnsureSufficientExecutionStack guarantees
     nativeStackLimit = dac_cast<TADDR>(pThread->GetCachedStackLimit());
     nativeStackReserve = min((size_t)(64 * 1024), (size_t)(dac_cast<TADDR>(pThread->GetCachedStackBase()) - nativeStackLimit) / 4);
+    this->pThread = pThread;
+    unusedContinuation = NULL;
     interruptedHandler = {};
 #ifdef DEBUGGING_SUPPORTED
     m_bypassAddress = NULL;
@@ -1178,6 +1206,29 @@ NOINLINE static void InterpTryActivateDelayedR2RCode(InterpreterFrame* pInterpre
         AddFrame(pInterpreterFrame, pThreadContext, pFrame, pNewFrame); \
     }
 #endif // !USE_HANDLER_FUNCTIONS
+
+// Calls a method with bytecode if there is a frame for it and room on the stack. ip is the address of the next instruction.
+// This calls no function and uses only block-local state.
+#define INTOP_ENTER_METHOD(pTargetIp, pArgs, pRet) \
+    do \
+    { \
+        InterpMethodContextFrame* pChildFrame = pFrame->pNext; \
+        InterpMethod* pTargetMethod = (pTargetIp)->Method; \
+        int8_t* pFrameEnd = (pArgs) + pTargetMethod->allocaSize; \
+        if (LIKELY((TADDR)pFrame > frameListEnd && pChildFrame != NULL && pFrameEnd <= pThreadContext->pStackEnd)) \
+        { \
+            pFrame->ip = ip; \
+            pChildFrame->ReInit(pFrame, (pTargetIp), (pRet), (pArgs)); \
+            pThreadContext->pStackPointer = pFrameEnd; \
+            pFrame = pChildFrame; \
+            pMethod = pTargetMethod; \
+            _ASSERTE(pMethod->CheckIntegrity()); \
+            stack = (pArgs); \
+            assert(((size_t)stack % INTERP_STACK_ALIGNMENT) == 0); \
+            ip = (pTargetIp)->GetByteCodes(); \
+            INTOP_NEXT; \
+        } \
+    } while (0)
 
 // Exit the current frame, MAKE CERTAIN not to trigger any GC between here and the return, since the interpreter
 // async resumption logic depends on not triggering a GC here for correctness.
@@ -3948,7 +3999,26 @@ SWITCH_OPCODE:
                     frameNeedsTailcallUpdate = true;
                     INTOP_GOTO(CALLVIRT_OR_TAIL);
                 INTOP_CASE(INTOP_CALLVIRT)
+                {
+                    // The common case, without a function call: the target is in the cache
+                    returnOffset = ip[1];
+                    callArgsOffset = ip[2];
+                    Object* pThisObj = LOCAL_VAR(callArgsOffset, Object*);
+                    size_t dispatchToken = (size_t)VolatileLoadWithoutBarrier(&pMethod->pDataItems[ip[4]]);
+                    if (LIKELY(pThisObj != NULL && dispatchToken != 0))
+                    {
+                        size_t dispatchTokenHash = (size_t)VolatileLoadWithoutBarrier(&pMethod->pDataItems[ip[4] + 1]);
+                        InterpDispatchCacheEntry* pCacheEntry = g_InterpDispatchCache.Find(dispatchToken, pThisObj->GetMethodTable(), (uint16_t)dispatchTokenHash);
+                        if (LIKELY(pCacheEntry != NULL && pCacheEntry->unboxedThis == UnboxedThis::No))
+                        {
+                            targetMethod = pCacheEntry->pTargetMD;
+                            ip += 5;
+                            INTOP_GOTO(CALL_INTERP_METHOD);
+                        }
+                    }
                     frameNeedsTailcallUpdate = false;
+                    INTOP_GOTO(CALLVIRT_OR_TAIL);
+                }
 INTOP_LABEL(CALLVIRT_OR_TAIL)
                 {
                     pFrame->ip = ip;
@@ -4015,6 +4085,7 @@ INTOP_LABEL(CALLVIRT_OR_TAIL)
                     INTOP_GOTO(CALLI_OR_TAIL);
                 INTOP_CASE(INTOP_CALLI)
                     frameNeedsTailcallUpdate = false;
+                    INTOP_GOTO(CALLI_OR_TAIL);
 INTOP_LABEL(CALLI_OR_TAIL)
                 {
                     returnOffset = ip[1];
@@ -4150,7 +4221,29 @@ INTOP_LABEL(CALLI_OR_TAIL)
                     frameNeedsTailcallUpdate = true;
                     INTOP_GOTO(CALLDELEGATE_OR_TAIL);
                 INTOP_CASE(INTOP_CALLDELEGATE)
+                {
+#ifndef FEATURE_PORTABLE_ENTRYPOINTS
+                    // The common case, without a function call: a delegate with a target object, whose method is in the cache.
+                    returnOffset = ip[1];
+                    callArgsOffset = ip[2];
+                    DelegateObject* pDelegate = LOCAL_VAR(callArgsOffset, DelegateObject*);
+                    if (LIKELY(pDelegate != NULL))
+                    {
+                        PCODE targetAddress = pDelegate->GetMethodPtr();
+                        DelegateEEClass* pClass = (DelegateEEClass*)pDelegate->GetMethodTable()->GetClass();
+                        InterpDispatchCacheEntry* pCacheEntry = FindEntryPointInCache(targetAddress);
+                        if (LIKELY(pCacheEntry != NULL && pCacheEntry->pTargetMD != NULL && pClass->m_pStaticCallStub != targetAddress && pClass->m_pInstRetBuffCallStub != targetAddress))
+                        {
+                            targetMethod = pCacheEntry->pTargetMD;
+                            LOCAL_VAR(callArgsOffset, Object*) = OBJECTREFToObject(pDelegate->GetTarget());
+                            ip += 6;
+                            INTOP_GOTO(CALL_INTERP_METHOD);
+                        }
+                    }
+#endif // !FEATURE_PORTABLE_ENTRYPOINTS
                     frameNeedsTailcallUpdate = false;
+                    INTOP_GOTO(CALLDELEGATE_OR_TAIL);
+                }
 INTOP_LABEL(CALLDELEGATE_OR_TAIL)
                 {
                     pFrame->ip = ip;
@@ -4266,44 +4359,20 @@ INTOP_LABEL(CALLDELEGATE_OR_TAIL)
 
                 INTOP_CASE(INTOP_CALL)
                 {
-                    // Fast path for the common calls whose target code is already prepared: an interpreted target
-                    // with a cached child frame and room on the stack, or a compiled target. It uses only
-                    // block-local state; everything else takes the shared path below.
-                    MethodDesc* pCallTarget = (MethodDesc*)pMethod->pDataItems[ip[3]];
-                    InterpByteCodeStart* pCallTargetIp;
-                    if (LIKELY(pCallTarget->IsInterpreterCodeInitialized(pCallTargetIp)))
-                    {
-                        int8_t* pCallArgs = LOCAL_VAR_ADDR(ip[2], int8_t);
-                        if (pCallTargetIp == NULL)
-                        {
-                            int8_t* pCallRet = LOCAL_VAR_ADDR(ip[1], int8_t);
-                            ip += 4;
-                            pFrame->ip = ip;
-                            InvokeManagedMethod(pCallTarget, pCallArgs, pCallRet, (PCODE)NULL, pInterpreterFrame->GetContinuationPtr());
-                            INTOP_NEXT;
-                        }
-                        InterpMethodContextFrame* pChildFrame = pFrame->pNext;
-                        InterpMethod* pCallTargetMethod = pCallTargetIp->Method;
-                        if (LIKELY((TADDR)pFrame > frameListEnd && pChildFrame != NULL &&
-                                   pCallArgs + pCallTargetMethod->allocaSize <= pThreadContext->pStackEnd))
-                        {
-                            pFrame->ip = ip + 4;
-                            pChildFrame->ReInit(pFrame, pCallTargetIp, LOCAL_VAR_ADDR(ip[1], int8_t), pCallArgs);
-                            pFrame = pChildFrame;
-                            assert(((size_t)pFrame->pStack % INTERP_STACK_ALIGNMENT) == 0);
-                            pMethod = pCallTargetMethod;
-                            _ASSERTE(pMethod->CheckIntegrity());
-                            stack = pCallArgs;
-                            ip = pCallTargetIp->GetByteCodes();
-                            pThreadContext->pStackPointer = stack + pMethod->allocaSize;
-                            INTOP_NEXT;
-                        }
-                    }
                     returnOffset = ip[1];
                     callArgsOffset = ip[2];
-                    methodSlot = ip[3];
+                    targetMethod = (MethodDesc*)pMethod->pDataItems[ip[3]];
                     ip += 4;
-                    INTOP_GOTO(CALL_INTERP_SLOT);
+                    InterpByteCodeStart* pTargetIp = targetMethod->GetInterpreterCodeOrPoison();
+                    if ((TADDR)pTargetIp == INTERPRETER_CODE_POISON)
+                    {
+                        INTOP_GOTO(CALL_COMPILED_METHOD);
+                    }
+                    if (LIKELY(pTargetIp != NULL))
+                    {
+                        INTOP_ENTER_METHOD(pTargetIp, LOCAL_VAR_ADDR(callArgsOffset, int8_t), LOCAL_VAR_ADDR(returnOffset, int8_t));
+                    }
+                    INTOP_GOTO(PREPARE_AND_CALL_METHOD);
                 }
                 INTOP_CASE(INTOP_CALL_TAIL)
                     returnOffset = ip[1];
@@ -4327,7 +4396,33 @@ CALL_INTERP_SLOT:
 CALL_INTERP_METHOD:
 #endif
                     frameNeedsTailcallUpdate = false;
+                    INTOP_GOTO(CALL_OR_TAILCALL_INTERP_METHOD);
 INTOP_LABEL(CALL_OR_TAILCALL_INTERP_METHOD)
+                {
+                    InterpByteCodeStart* pTargetIp = targetMethod->GetInterpreterCodeOrPoison();
+                    if ((TADDR)pTargetIp == INTERPRETER_CODE_POISON)
+                    {
+                        // Interpreter-FIXME: Implement tailcall via helpers, see https://github.com/dotnet/runtime/blob/main/docs/design/features/tailcalls-with-helpers.md
+                        INTOP_GOTO(CALL_COMPILED_METHOD);
+                    }
+                    if (LIKELY(pTargetIp != NULL && !frameNeedsTailcallUpdate))
+                    {
+                        INTOP_ENTER_METHOD(pTargetIp, LOCAL_VAR_ADDR(callArgsOffset, int8_t), LOCAL_VAR_ADDR(returnOffset, int8_t));
+                    }
+                    INTOP_GOTO(PREPARE_AND_CALL_OR_TAILCALL_METHOD);
+                }
+INTOP_LABEL(CALL_COMPILED_METHOD)
+                {
+                    // Save current execution state for when we return from called method
+                    pFrame->ip = ip;
+                    InvokeCompiledMethod(targetMethod, LOCAL_VAR_ADDR(callArgsOffset, int8_t), LOCAL_VAR_ADDR(returnOffset, int8_t), pInterpreterFrame, pThreadContext);
+                    INTOP_NEXT;
+                }
+#if !USE_HANDLER_FUNCTIONS
+PREPARE_AND_CALL_METHOD:
+                    frameNeedsTailcallUpdate = false;
+#endif
+INTOP_LABEL(PREPARE_AND_CALL_OR_TAILCALL_METHOD)
                 {
                     int8_t* callArgsAddress = LOCAL_VAR_ADDR(callArgsOffset, int8_t);
                     int8_t* returnValueAddress = LOCAL_VAR_ADDR(returnOffset, int8_t);
@@ -4342,9 +4437,7 @@ INTOP_LABEL(CALL_OR_TAILCALL_INTERP_METHOD)
                     if (UNLIKELY(targetIp == NULL))
                     {
                         // If we didn't get the interpreter code pointer setup, then this is a method we need to invoke as a compiled method.
-                        // Interpreter-FIXME: Implement tailcall via helpers, see https://github.com/dotnet/runtime/blob/main/docs/design/features/tailcalls-with-helpers.md
-                        InvokeManagedMethod(targetMethod, callArgsAddress, returnValueAddress, (PCODE)NULL, pInterpreterFrame->GetContinuationPtr());
-                        INTOP_NEXT;
+                        INTOP_GOTO(CALL_COMPILED_METHOD);
                     }
 
                     if (UNLIKELY(frameNeedsTailcallUpdate))
@@ -4359,13 +4452,12 @@ INTOP_LABEL(CALL_OR_TAILCALL_INTERP_METHOD)
                     {
                         if (UNLIKELY((TADDR)pFrame <= frameListEnd) && !targetMethod->IsPInvoke())
                         {
-                            InvokeManagedMethod(targetMethod, callArgsAddress, returnValueAddress, (PCODE)NULL, pInterpreterFrame->GetContinuationPtr());
-                            INTOP_NEXT;
+                            INTOP_GOTO(CALL_COMPILED_METHOD);
                         }
 
                         // Allocate child frame.
                         {
-                            INTOP_ENSURE_CHILD_FRAME(CallMethod);
+                            INTOP_ENSURE_CHILD_FRAME(PrepareAndCallMethod);
                             InterpMethodContextFrame *pChildFrame = pFrame->pNext;
                             pChildFrame->ReInit(pFrame, targetIp, returnValueAddress, callArgsAddress);
                             pFrame = pChildFrame;
@@ -5269,6 +5361,7 @@ do                                                                      \
                     INTOP_GOTO(HANDLE_CONTINUATION);
                 INTOP_CASE(INTOP_HANDLE_CONTINUATION)
                     isGenericContinuation = false;
+                    INTOP_GOTO(HANDLE_CONTINUATION);
 INTOP_LABEL(HANDLE_CONTINUATION)
                 {
                     pFrame->ip = ip;

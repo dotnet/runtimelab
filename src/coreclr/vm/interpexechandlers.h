@@ -153,25 +153,33 @@ FORCEINLINE uint64_t ReadBytecodeWords(const int32_t* ip)
 #define INTOP_GOTO(label) INTOP_GOTO_ ## label
 #define INTOP_LABEL(label) INTOP_LABEL_ ## label
 
-#define INTOP_GOTO_CALL_OR_TAILCALL_INTERP_METHOD \
+// The parts that call targetMethod
+#define INTOP_GOTO_CALL(function, isTailCall) \
     do \
     { \
-        words1 = (uint64_t)targetMethod | (frameNeedsTailcallUpdate ? 1 : 0); \
+        words1 = (uint64_t)targetMethod | ((isTailCall) ? 1 : 0); \
         words2 = (uint32_t)returnOffset | ((uint64_t)(uint32_t)callArgsOffset << 32); \
-        JUMP_TO_HANDLER(CallMethod); \
+        JUMP_TO_HANDLER(function); \
     } while (0)
-#define INTOP_GOTO_CALL_INTERP_METHOD do { frameNeedsTailcallUpdate = false; INTOP_GOTO_CALL_OR_TAILCALL_INTERP_METHOD; } while (0)
+#define INTOP_GOTO_CALL_OR_TAILCALL_INTERP_METHOD INTOP_GOTO_CALL(CallMethod, frameNeedsTailcallUpdate)
+#define INTOP_GOTO_CALL_INTERP_METHOD INTOP_GOTO_CALL(CallMethod, false)
 #define INTOP_GOTO_CALL_INTERP_SLOT do { targetMethod = (MethodDesc*)pMethod->pDataItems[methodSlot]; INTOP_GOTO_CALL_INTERP_METHOD; } while (0)
-#define INTOP_LABEL_CALL_OR_TAILCALL_INTERP_METHOD \
-    INTOP_GOTO_CALL_OR_TAILCALL_INTERP_METHOD; \
+#define INTOP_GOTO_PREPARE_AND_CALL_OR_TAILCALL_METHOD INTOP_GOTO_CALL(PrepareAndCallMethod, frameNeedsTailcallUpdate)
+#define INTOP_GOTO_PREPARE_AND_CALL_METHOD INTOP_GOTO_CALL(PrepareAndCallMethod, false)
+#define INTOP_GOTO_CALL_COMPILED_METHOD INTOP_GOTO_CALL(CallCompiledMethod, false)
+
+#define INTOP_LABEL_CALL(function) \
     } \
-    static NOINLINE HANDLER_FUNCTION CallMethod(HANDLER_PARAMETERS) \
+    static NOINLINE HANDLER_FUNCTION function(HANDLER_PARAMETERS) \
     { \
         HANDLER_LOCALS \
         targetMethod = (MethodDesc*)(words1 & ~(uint64_t)1); \
         frameNeedsTailcallUpdate = (words1 & 1) != 0; \
         returnOffset = (int32_t)words2; \
         callArgsOffset = (int32_t)(words2 >> 32);
+#define INTOP_LABEL_CALL_OR_TAILCALL_INTERP_METHOD INTOP_LABEL_CALL(CallMethod)
+#define INTOP_LABEL_PREPARE_AND_CALL_OR_TAILCALL_METHOD INTOP_LABEL_CALL(PrepareAndCallMethod)
+#define INTOP_LABEL_CALL_COMPILED_METHOD INTOP_LABEL_CALL(CallCompiledMethod)
 
 // These start with the first slots of the instruction like a handler
 #define INTOP_GOTO_CALLVIRT_OR_TAIL JUMP_TO_HANDLER(CallVirt)
@@ -179,7 +187,6 @@ FORCEINLINE uint64_t ReadBytecodeWords(const int32_t* ip)
 #define INTOP_GOTO_CALLDELEGATE_OR_TAIL JUMP_TO_HANDLER(CallDelegate)
 #define INTOP_GOTO_HANDLE_CONTINUATION JUMP_TO_HANDLER(HandleContinuation)
 #define INTOP_LABEL_OF_TWO(function, variable, op) \
-        JUMP_TO_HANDLER(function); \
     } \
     static NOINLINE HANDLER_FUNCTION function(HANDLER_PARAMETERS) \
     { \
@@ -193,7 +200,7 @@ FORCEINLINE uint64_t ReadBytecodeWords(const int32_t* ip)
 #define OPDEF(a,b,c,d,e,f) static Handler Handler_ ## a;
 #include "intops.def"
 #undef OPDEF
-static Handler CallMethod, CallVirt, CallI, CallDelegate, HandleContinuation;
+static Handler CallMethod, PrepareAndCallMethod, CallCompiledMethod, CallVirt, CallI, CallDelegate, HandleContinuation;
 
 // A handler that needs another InterpMethodContextFrame returns to InterpExecMethod, which adds one and calls the handler again
 #define INTOP_ENSURE_CHILD_FRAME(handler) \

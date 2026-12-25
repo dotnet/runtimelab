@@ -2013,6 +2013,13 @@ public:
         return true;
     }
 
+    // NULL if it is not known yet, or INTERPRETER_CODE_POISON if the method has no bytecode
+    PTR_InterpByteCodeStart GetInterpreterCodeOrPoison() const
+    {
+        LIMITED_METHOD_CONTRACT;
+        return VolatileLoadWithoutBarrier(&m_interpreterCode);
+    }
+
     void SetInterpreterCode(PTR_InterpByteCodeStart interpreterCode)
     {
         LIMITED_METHOD_CONTRACT;
@@ -2076,7 +2083,15 @@ public:
 
 #if defined(FEATURE_INTERPRETER) && !defined(DACCESS_COMPILE)
     bool SetCalliCookie(InterpreterCalliCookie cookie);
-    InterpreterCalliCookie GetCalliCookie();
+    InterpreterCalliCookie GetCalliCookie()
+    {
+        LIMITED_METHOD_CONTRACT;
+
+        PTR_MethodDescCodeData codeData = VolatileLoadWithoutBarrier(&m_codeData);
+        if (codeData == NULL)
+            return NULL;
+        return (InterpreterCalliCookie)VolatileLoadWithoutBarrier(&codeData->CalliCookie);
+    }
     void ClearCalliCookie();
 #endif // FEATURE_INTERPRETER && !DACCESS_COMPILE
 

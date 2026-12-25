@@ -316,16 +316,6 @@ bool MethodDesc::SetCalliCookie(InterpreterCalliCookie cookie)
     return InterlockedCompareExchangeT((void**)&m_codeData->CalliCookie, (void*)cookie, (void*)NULL) == NULL;
 }
 
-InterpreterCalliCookie MethodDesc::GetCalliCookie()
-{
-    LIMITED_METHOD_CONTRACT;
-
-    PTR_MethodDescCodeData codeData = VolatileLoadWithoutBarrier(&m_codeData);
-    if (codeData == NULL)
-        return NULL;
-    return (InterpreterCalliCookie)VolatileLoadWithoutBarrier(&codeData->CalliCookie);
-}
-
 // Deletes the calli cookie of a dynamic method that is destroyed. The MethodDesc can be reused for another one.
 void MethodDesc::ClearCalliCookie()
 {

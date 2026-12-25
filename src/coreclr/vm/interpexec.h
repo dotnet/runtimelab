@@ -84,6 +84,12 @@ struct InterpThreadContext
     // stack, and also needed for the GC to be able to scan the stack.
     PTR_INT8 pStackPointer;
 
+    // The thread that this context belongs to
+    PTR_Thread pThread;
+
+    // Where calls of methods that are not async leave the value of the register for a continuation
+    Object* unusedContinuation;
+
     FrameDataAllocator frameDataAllocator;
 
     PTR_INT8 pStackMaxEnd;
