@@ -883,8 +883,19 @@ typedef void (*HELPER_FTN_V_PP)(void*, void*);
 
 InterpThreadContext::InterpThreadContext()
 {
-    pStackStart = pStackPointer = (int8_t*)VMToOSInterface::AlignedAllocate(INTERP_STACK_SIZE, INTERP_STACK_SIZE);
-    pStackEnd = pStackStart + INTERP_STACK_SIZE;
+    int8_t *pStack = (int8_t*)VMToOSInterface::ReserveMemory(INTERP_STACK_SIZE);
+    if (pStack == NULL)
+    {
+        ThrowOutOfMemory();
+    }
+    if (VMToOSInterface::CommitReservedMemory(pStack, INTERP_STACK_COMMIT_SIZE, VMToOSInterface::MemoryProtection::ReadWrite) == NULL)
+    {
+        VMToOSInterface::ReleaseMemoryReservation(pStack, INTERP_STACK_SIZE);
+        ThrowOutOfMemory();
+    }
+    pStackStart = pStackPointer = pStack;
+    pStackEnd = pStack + INTERP_STACK_COMMIT_SIZE - INTERP_STACK_SLACK_SIZE;
+    pStackMaxEnd = pStack + INTERP_STACK_SIZE - INTERP_STACK_SLACK_SIZE;
 #ifdef DEBUGGING_SUPPORTED
     m_bypassAddress = NULL;
     m_bypassOpcode = 0;
@@ -893,7 +904,33 @@ InterpThreadContext::InterpThreadContext()
 
 InterpThreadContext::~InterpThreadContext()
 {
-    VMToOSInterface::AlignedFree(pStackStart);
+    VMToOSInterface::ReleaseMemoryReservation(pStackStart, INTERP_STACK_SIZE);
+}
+
+bool InterpThreadContext::GrowStack(int8_t *pFrameEnd)
+{
+    CONTRACTL
+    {
+        NOTHROW;
+        GC_NOTRIGGER;
+        MODE_ANY;
+    }
+    CONTRACTL_END;
+
+    if (pFrameEnd > pStackMaxEnd)
+    {
+        return false;
+    }
+
+    size_t size = ALIGN_UP((size_t)(pFrameEnd - pStackEnd), INTERP_STACK_COMMIT_SIZE);
+    _ASSERTE(pStackEnd + size <= pStackMaxEnd);
+    if (VMToOSInterface::CommitReservedMemory(pStackEnd + INTERP_STACK_SLACK_SIZE, size, VMToOSInterface::MemoryProtection::ReadWrite) == NULL)
+    {
+        return false;
+    }
+
+    pStackEnd += size;
+    return true;
 }
 
 DictionaryEntry GenericHandleWorkerCore(MethodDesc * pMD, MethodTable * pMT, LPVOID signature, DWORD dictionaryIndexAndSlot, Module* pModule);
@@ -1445,7 +1482,7 @@ extern "C" ContinuationObject* AsyncHelpers_ResumeInterpreterContinuationWorker(
     frames.interpMethodContextFrame.pStack = sp;
 
     // Check the limit before writing to the frame, InterpExecMethod checks it too late for that
-    if (sp + pMethod->allocaSize > threadContext->pStackEnd)
+    if (!threadContext->EnsureStack(sp + pMethod->allocaSize))
     {
         frames.interpMethodContextFrame.ip = pSuspendData->methodStartIP->GetByteCodes();
         HandleInterpreterStackOverflow(&frames.interpreterFrame);
@@ -1738,7 +1775,7 @@ void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFr
         ip = pExceptionClauseArgs->ip;
     }
 
-    if (pFrame->pStack + pMethod->allocaSize > pThreadContext->pStackEnd)
+    if (UNLIKELY(!pThreadContext->EnsureStack(pFrame->pStack + pMethod->allocaSize)))
     {
         pFrame->ip = ip;
         HandleInterpreterStackOverflow(pInterpreterFrame);
@@ -1867,7 +1904,7 @@ SWITCH_OPCODE:
                                 ip = pNewCode->GetByteCodes();
                                 pFrame->ip = ip;
                                 pMethod = pNewCode->Method;
-                                if (UNLIKELY(stack + pMethod->allocaSize > pThreadContext->pStackEnd))
+                                if (UNLIKELY(!pThreadContext->EnsureStack(stack + pMethod->allocaSize)))
                                 {
                                     HandleInterpreterStackOverflow(pInterpreterFrame);
                                     UNREACHABLE();
@@ -3905,7 +3942,7 @@ SWITCH_OPCODE:
                             stack = pFrame->pStack;
                             ip = pFrame->startIp->GetByteCodes();
 
-                            if (UNLIKELY(stack + pMethod->allocaSize > pThreadContext->pStackEnd))
+                            if (UNLIKELY(!pThreadContext->EnsureStack(stack + pMethod->allocaSize)))
                             {
                                 pFrame->ip = ip;
                                 HandleInterpreterStackOverflow(pInterpreterFrame);
@@ -4064,7 +4101,7 @@ CALL_INTERP_METHOD:
                     stack = pFrame->pStack;
                     ip = pFrame->startIp->GetByteCodes();
 
-                    if (UNLIKELY(stack + pMethod->allocaSize > pThreadContext->pStackEnd))
+                    if (UNLIKELY(!pThreadContext->EnsureStack(stack + pMethod->allocaSize)))
                     {
                         pFrame->ip = ip;
                         HandleInterpreterStackOverflow(pInterpreterFrame);

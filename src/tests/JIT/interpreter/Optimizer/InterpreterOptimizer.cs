@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Numerics;
@@ -13,6 +14,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -2555,6 +2557,92 @@ public unsafe class InterpreterOptimizer
             Assert.Equal("ObjectString", FilterGeneric<object>.Test<string>());
             Assert.Equal("is ArgumentException", FilterGeneric<ArgumentException>.Test<object>());
         }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Optimized methods have larger frames, because they contain the locals of inlined methods. Recursion still has
+    // to get deep.
+
+    private sealed class Nested
+    {
+        public Nested Inner;
+        public string Name = "x";
+        public List<int> Values = new List<int> { 1, 2 };
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void WriteNested(Nested nested, StringBuilder text)
+    {
+        if (nested == null)
+        {
+            return;
+        }
+        foreach (int value in nested.Values)
+        {
+            text.Append(value);
+            text.Append(',');
+        }
+        var pair = new KeyValuePair<string, Nested>(nested.Name, nested);
+        if (pair.Value != null)
+        {
+            text.Append(pair.Key);
+        }
+        WriteNested(nested.Inner, text);
+        text.Append('}');
+    }
+
+    private static Func<int, int> s_countDown;
+
+    [MethodImpl(NoInlining)]
+    private static int CountDown(int count) => count == 0 ? 0 : s_countDown(count - 1) + 1;
+
+    private static Nested CreateNested(int depth)
+    {
+        Nested nested = null;
+        for (int i = 0; i < depth; i++)
+        {
+            nested = new Nested { Inner = nested };
+        }
+        return nested;
+    }
+
+    [Fact]
+    public static void DeepRecursion()
+    {
+        const int Depth = 5000;
+        Exception exception = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                s_countDown = CountDown;
+                Nested shallow = CreateNested(3);
+                for (int i = 0; i < WarmUp; i++)
+                {
+                    var text = new StringBuilder();
+                    WriteNested(shallow, text);
+                    Assert.Equal("1,2,x1,2,x1,2,x}}}", text.ToString());
+                    Assert.Equal(3, CountDown(3));
+                }
+
+                Nested deep = CreateNested(Depth);
+                for (int i = 0; i < 10; i++)
+                {
+                    Thread.Sleep(20); // the methods are being optimized
+                    var text = new StringBuilder();
+                    WriteNested(deep, text);
+                    Assert.Equal(Depth * 6, text.Length);
+                    Assert.Equal(Depth, CountDown(Depth));
+                }
+            }
+            catch (Exception e)
+            {
+                exception = e;
+            }
+        }, 16 * 1024 * 1024);
+        thread.Start();
+        thread.Join();
+        Assert.Null(exception);
     }
 
     // ------------------------------------------------------------------------------------------------------------
