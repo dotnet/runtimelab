@@ -2645,6 +2645,170 @@ public unsafe class InterpreterOptimizer
         Assert.Null(exception);
     }
 
+    private struct EightLongs
+    {
+        public long A, B, C, D, E, F, G, H;
+    }
+
+    private static Func<int, int> s_untilInsufficientDelegate;
+
+    [MethodImpl(NoInlining)]
+    private static int UntilInsufficient(int depth)
+    {
+        return RuntimeHelpers.TryEnsureSufficientExecutionStack() ? UntilInsufficient(depth + 1) : depth;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static long UntilInsufficient(int depth, EightLongs value)
+    {
+        EightLongs copy = value;
+        copy.A++;
+        return RuntimeHelpers.TryEnsureSufficientExecutionStack() ? UntilInsufficient(depth + 1, copy) : value.A;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int UntilInsufficientDelegate(int depth)
+    {
+        return RuntimeHelpers.TryEnsureSufficientExecutionStack() ? s_untilInsufficientDelegate(depth + 1) : depth;
+    }
+
+    // Array.Exists is compiled code that calls the lambda
+    [MethodImpl(NoInlining)]
+    private static int UntilInsufficientExists(int depth)
+    {
+        int deepest = depth;
+        if (RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        {
+            Array.Exists(new[] { depth + 1 }, next => (deepest = UntilInsufficientExists(next)) > 0);
+        }
+        return deepest;
+    }
+
+    // Optimization would make a copy of the finally block for the normal path
+    [MethodImpl(NoInlining | MethodImplOptions.NoOptimization)]
+    private static int UntilInsufficientFinally(int depth)
+    {
+        bool sufficient = false;
+        try
+        {
+            sufficient = RuntimeHelpers.TryEnsureSufficientExecutionStack();
+        }
+        finally
+        {
+            Touch();
+        }
+        return sufficient ? UntilInsufficientFinally(depth + 1) : depth;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void Touch()
+    {
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int UntilInsufficientThrows(int depth)
+    {
+        RuntimeHelpers.EnsureSufficientExecutionStack();
+        return UntilInsufficientThrows(depth + 1) + 1;
+    }
+
+    private static void RepeatDeepRecursion()
+    {
+        for (int round = 0; round < 10; round++)
+        {
+            long depth = (round % 5) switch
+            {
+                0 => UntilInsufficient(0),
+                1 => UntilInsufficient(0, default),
+                2 => s_untilInsufficientDelegate(0),
+                3 => UntilInsufficientExists(0),
+                _ => UntilInsufficientFinally(0)
+            };
+            Assert.True(depth > 10);
+            Assert.True(RuntimeHelpers.TryEnsureSufficientExecutionStack());
+        }
+    }
+
+    private static void RepeatDeepRecursionWithException()
+    {
+        for (int round = 0; round < 3; round++)
+        {
+            Assert.Throws<InsufficientExecutionStackException>(() => UntilInsufficientThrows(0));
+            Assert.True(RuntimeHelpers.TryEnsureSufficientExecutionStack());
+        }
+    }
+
+    private static void RunOnThread(Action action, int maxStackSize)
+    {
+        Exception exception = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception e)
+            {
+                exception = e;
+            }
+        }, maxStackSize);
+        thread.Start();
+        thread.Join();
+        Assert.Null(exception);
+    }
+
+    // The stack that a deep recursion has used is available again after it has returned
+    [Fact]
+    public static void RepeatedDeepRecursion()
+    {
+        s_untilInsufficientDelegate = UntilInsufficientDelegate;
+        RunOnThread(RepeatDeepRecursion, 512 * 1024);
+        // Unwinding many frames is slow in a Checked runtime
+        RunOnThread(RepeatDeepRecursionWithException, 256 * 1024);
+        Task.Run(RepeatDeepRecursion).GetAwaiter().GetResult();
+    }
+
+    [DllImport("msvcrt", EntryPoint = "qsort", CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe void SortWindows(int* values, nuint count, nuint size, delegate* unmanaged[Cdecl]<int*, int*, int> compare);
+
+    [DllImport("libc", EntryPoint = "qsort", CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe void SortUnix(int* values, nuint count, nuint size, delegate* unmanaged[Cdecl]<int*, int*, int> compare);
+
+    private unsafe delegate void SortFunction(int* values, nuint count, nuint size, delegate* unmanaged[Cdecl]<int*, int*, int> compare);
+
+    private static SortFunction s_sort;
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static unsafe int CompareInts(int* x, int* y) => x->CompareTo(*y);
+
+    [MethodImpl(NoInlining)]
+    private static unsafe int SortAtEachDepth(int depth)
+    {
+        int* values = stackalloc int[] { 3, 1, 2 };
+        s_sort(values, 3, sizeof(int), &CompareInts);
+        int sorted = values[0] == 1 && values[1] == 2 && values[2] == 3 ? 1 : 0;
+        return depth == 0 ? sorted : SortAtEachDepth(depth - 1) + sorted;
+    }
+
+    // A delegate for a native function, called at every depth of a recursion
+    [Fact]
+    public static unsafe void NativeDelegateInDeepRecursion()
+    {
+        int* values = stackalloc int[] { 2, 1 };
+        if (OperatingSystem.IsWindows())
+        {
+            SortWindows(values, 2, sizeof(int), &CompareInts);
+            s_sort = SortWindows;
+        }
+        else
+        {
+            SortUnix(values, 2, sizeof(int), &CompareInts);
+            s_sort = SortUnix;
+        }
+        Assert.Equal(1, values[0]);
+        Assert.Equal(3001, SortAtEachDepth(3000));
+    }
+
     // ------------------------------------------------------------------------------------------------------------
     // Calls with the prefix tail., which the C# compiler doesn't emit
 

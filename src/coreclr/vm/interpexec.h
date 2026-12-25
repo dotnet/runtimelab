@@ -26,6 +26,13 @@
 // can still write past the committed memory.
 #define INTERP_STACK_SLACK_SIZE (64 * 1024)
 #define INTERP_STACK_FRAGMENT_SIZE 4096
+// Every interpreted call takes an InterpMethodContextFrame from the native stack. It is reused by later calls, but only given
+// back when InterpExecMethod returns. So when they take this much, the next call starts another InterpExecMethod. Otherwise a
+// deep recursion would leave too little of the native stack for later calls, and
+// RuntimeHelpers.EnsureSufficientExecutionStack would fail even after it has returned.
+#ifndef INTERP_FRAME_LIST_SIZE
+#define INTERP_FRAME_LIST_SIZE (64 * 1024)
+#endif
 
 struct StackVal
 {
