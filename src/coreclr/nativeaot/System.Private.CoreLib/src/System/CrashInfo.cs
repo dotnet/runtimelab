@@ -2,11 +2,10 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime;
 using System.Runtime.CompilerServices;
 using System.Text;
-
-using Internal.DeveloperExperience;
 
 namespace System
 {
@@ -41,12 +40,21 @@ namespace System
         private readonly int _maxBufferSize;
         private readonly byte* _bufferAddress;
 
+        [FeatureSwitchDefinition("System.Diagnostics.CrashInfo.IsSupported")]
+        internal static bool IsSupported => true;
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        private static extern byte* GetCrashInfoBuffer(out int cbMaxSize);
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern byte* GetRuntimeVersion(out int cbLength);
+
         public CrashInfo()
         {
             _currentBufferIndex = 0;
             _reservedBuffer = 0;
             _isCommaNeeded = false;
-            _bufferAddress = RuntimeImports.RhGetCrashInfoBuffer(out _maxBufferSize);
+            _bufferAddress = GetCrashInfoBuffer(out _maxBufferSize);
         }
 
         public IntPtr TriageBufferAddress => new IntPtr(_bufferAddress);
@@ -112,7 +120,7 @@ namespace System
             if (!WriteIntValue("runtime_type"u8, (int)RuntimeType.NativeAOT))
                 return false;
 
-            if (!WriteValue("runtime_version"u8, new ReadOnlySpan<byte>(RuntimeImports.RhGetRuntimeVersion(out int cbLength), cbLength)))
+            if (!WriteValue("runtime_version"u8, new ReadOnlySpan<byte>(GetRuntimeVersion(out int cbLength), cbLength)))
                 return false;
 
             CrashReason crashReason = reason switch
@@ -257,7 +265,7 @@ namespace System
             if (!WriteHexValue("offset"u8, frame.GetNativeOffset()))
                 return false;
 
-            string method = DeveloperExperience.GetMethodName(ip, out _, out _);
+            string method = frame.GetCrashInfoString();
             if (method != null)
             {
                 if (!WriteStringValue("name"u8, method, maxNameSize))

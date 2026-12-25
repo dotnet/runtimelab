@@ -126,15 +126,19 @@ namespace System.Security.Cryptography
             mask |= mask >> 16;
 
             uint oneUint = 0;
-            Span<byte> oneUintBytes = MemoryMarshal.AsBytes(new Span<uint>(ref oneUint));
             uint result;
-
-            do
+            // SAFETY: To be audited
+            unsafe
             {
-                RandomNumberGeneratorImplementation.FillSpan(oneUintBytes);
-                result = mask & oneUint;
+                Span<byte> oneUintBytes = MemoryMarshal.AsBytes(new Span<uint>(ref oneUint));
+
+                do
+                {
+                    RandomNumberGeneratorImplementation.FillSpan(oneUintBytes);
+                    result = mask & oneUint;
+                }
+                while (result > range);
             }
-            while (result > range);
 
             return (int)result + fromInclusive;
         }
@@ -226,7 +230,7 @@ namespace System.Security.Cryptography
         /// <seealso cref="GetItems{T}(ReadOnlySpan{T}, Span{T})" />
         /// <seealso cref="GetItems{T}(ReadOnlySpan{T}, int)" />
         /// <seealso cref="GetHexString(Span{char}, bool)" />
-        public static unsafe string GetString(ReadOnlySpan<char> choices, int length)
+        public static string GetString(ReadOnlySpan<char> choices, int length)
         {
             if (choices.IsEmpty)
                 throw new ArgumentException(SR.Arg_EmptySpan, nameof(choices));
@@ -313,7 +317,9 @@ namespace System.Security.Cryptography
 
             // Don't overfill the buffer if the destination is smaller than the buffer size. We need to round up when
             // when dividing by two to account for an odd-length destination.
-            int needed = (destination.Length + 1) / 2;
+            // Adding one to a span of length int.MaxValue may overflow. This is handled by the unsigned shift to the right
+            // which will correct the overflow.
+            int needed = (destination.Length + 1) >>> 1;
             Span<byte> remainingRandom = randomBuffer.Slice(0, Math.Min(RandomBufferSize, needed));
             RandomNumberGenerator.Fill(remainingRandom);
 

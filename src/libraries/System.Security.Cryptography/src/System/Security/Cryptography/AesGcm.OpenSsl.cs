@@ -10,14 +10,20 @@ namespace System.Security.Cryptography
     public sealed partial class AesGcm
     {
         private SafeEvpCipherCtxHandle _ctxHandle;
+        private static readonly KeySizes s_tagByteSizes = new KeySizes(12, 16, 1);
+        private static readonly bool s_isSupported = Interop.OpenSslNoInit.OpenSslIsAvailable;
 
-        public static bool IsSupported { get; } = Interop.OpenSslNoInit.OpenSslIsAvailable;
-        public static KeySizes TagByteSizes { get; } = new KeySizes(12, 16, 1);
+        public static partial bool IsSupported => s_isSupported;
+        public static partial KeySizes TagByteSizes => s_tagByteSizes;
 
         [MemberNotNull(nameof(_ctxHandle))]
-        private void ImportKey(ReadOnlySpan<byte> key)
+        private partial void ImportKey(ReadOnlySpan<byte> key)
         {
-            _ctxHandle = Interop.Crypto.EvpCipherCreatePartial(GetCipher(key.Length * 8));
+            // SAFETY: To be audited
+            unsafe
+            {
+                _ctxHandle = Interop.Crypto.EvpCipherCreatePartial(GetCipher(key.Length * 8));
+            }
 
             Interop.Crypto.CheckValidOpenSslHandle(_ctxHandle);
             Interop.Crypto.EvpCipherSetKeyAndIV(
@@ -28,12 +34,12 @@ namespace System.Security.Cryptography
             Interop.Crypto.EvpCipherSetGcmNonceLength(_ctxHandle, NonceSize);
         }
 
-        private void EncryptCore(
+        private partial void EncryptCore(
             ReadOnlySpan<byte> nonce,
             ReadOnlySpan<byte> plaintext,
             Span<byte> ciphertext,
             Span<byte> tag,
-            ReadOnlySpan<byte> associatedData = default)
+            ReadOnlySpan<byte> associatedData)
         {
             Interop.Crypto.EvpCipherSetKeyAndIV(
                 _ctxHandle,
@@ -73,7 +79,7 @@ namespace System.Security.Cryptography
             Interop.Crypto.EvpCipherGetGcmTag(_ctxHandle, tag);
         }
 
-        private void DecryptCore(
+        private partial void DecryptCore(
             ReadOnlySpan<byte> nonce,
             ReadOnlySpan<byte> ciphertext,
             ReadOnlySpan<byte> tag,
@@ -123,16 +129,16 @@ namespace System.Security.Cryptography
         {
             switch (keySizeInBits)
             {
-                case 128: return Interop.Crypto.EvpAes128Gcm();
-                case 192: return Interop.Crypto.EvpAes192Gcm();
-                case 256: return Interop.Crypto.EvpAes256Gcm();
+                case 128: return /* SAFETY: To be audited */ unsafe(Interop.Crypto.EvpAes128Gcm());
+                case 192: return /* SAFETY: To be audited */ unsafe(Interop.Crypto.EvpAes192Gcm());
+                case 256: return /* SAFETY: To be audited */ unsafe(Interop.Crypto.EvpAes256Gcm());
                 default:
                     Debug.Fail("Key size should already be validated");
                     return IntPtr.Zero;
             }
         }
 
-        public void Dispose()
+        public partial void Dispose()
         {
             _ctxHandle.Dispose();
         }

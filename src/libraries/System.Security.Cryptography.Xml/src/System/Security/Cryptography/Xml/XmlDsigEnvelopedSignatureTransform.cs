@@ -81,7 +81,16 @@ namespace System.Security.Cryptography.Xml
             doc.PreserveWhitespace = true;
             XmlResolver resolver = ResolverSet ? _xmlResolver : XmlResolverHelper.GetThrowingResolver();
             XmlReader xmlReader = Utils.PreProcessStreamInput(stream, resolver, BaseURI!);
-            doc.Load(xmlReader);
+            long maxDepth = LocalAppContextSwitches.CryptoXmlMaxInputDocumentDepth;
+            if (maxDepth > 0)
+            {
+                Utils.LoadXmlDocumentWithMaxDepthCheck(doc, xmlReader, maxDepth);
+            }
+            else
+            {
+                doc.Load(xmlReader);
+            }
+
             _containingDocument = doc;
             if (_containingDocument == null)
                 throw new CryptographicException(SR.Cryptography_Xml_EnvelopedSignatureRequiresContext);
@@ -91,10 +100,7 @@ namespace System.Security.Cryptography.Xml
 
         private void LoadXmlNodeListInput(XmlNodeList nodeList)
         {
-            if (nodeList is null)
-            {
-                throw new ArgumentNullException(nameof(nodeList));
-            }
+            ArgumentNullException.ThrowIfNull(nodeList);
 
             _containingDocument = Utils.GetOwnerDocument(nodeList);
             if (_containingDocument == null)
@@ -107,10 +113,7 @@ namespace System.Security.Cryptography.Xml
 
         private void LoadXmlDocumentInput(XmlDocument doc)
         {
-            if (doc is null)
-            {
-                throw new ArgumentNullException(nameof(doc));
-            }
+            ArgumentNullException.ThrowIfNull(doc);
 
             _containingDocument = doc;
             _nsm = new XmlNamespaceManager(_containingDocument.NameTable);
@@ -191,6 +194,13 @@ namespace System.Security.Cryptography.Xml
             {
                 throw new ArgumentException(SR.Cryptography_Xml_TransformIncorrectInputType, nameof(type));
             }
+        }
+
+        internal override void ClearState()
+        {
+            _containingDocument = null;
+            _inputNodeList = null;
+            _nsm = null;
         }
     }
 }

@@ -3,6 +3,7 @@
 
 .assembly extern System.Console { }
 .assembly extern xunit.core {}
+.assembly extern Microsoft.DotNet.XUnitExtensions { .publickeytoken = (31 BF 38 56 AD 36 4E 35 ) }
 .assembly extern mscorlib
 {
   .publickeytoken = (B7 7A 5C 56 19 34 E0 89 )                         // .z\V.4..
@@ -30,7 +31,7 @@
        extends [mscorlib]System.Object
        implements class N`1<class N`1<class T1>>
 {
-  .method public specialname rtspecialname 
+  .method public specialname rtspecialname
           instance void  .ctor() cil managed
   {
     // Code size       9 (0x9)
@@ -82,7 +83,7 @@
 
 ENDOFTEST:
 	ldloc.2
-	ret		
+	ret
 
   } // end of method Module1::Main
 

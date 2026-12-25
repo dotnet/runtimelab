@@ -7,7 +7,8 @@ internal static partial class Interop
 {
     internal static partial class Kernel32
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Kernel32, SetLastError = true)]
-        internal static partial int GetFileType(SafeHandle hFile);
+        internal static unsafe partial int GetFileType(SafeHandle hFile);
     }
 }

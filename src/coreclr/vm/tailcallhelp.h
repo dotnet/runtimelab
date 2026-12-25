@@ -13,9 +13,6 @@ struct ArgBufferLayout;
 class TailCallHelp
 {
 public:
-    static FCDECL2(void*, AllocTailCallArgBufferWorker, INT32, void*);
-    static FCDECL2(void*, GetTailCallInfo, void**, void**);
-
     static void CreateTailCallHelperStubs(
         MethodDesc* pCallerMD, MethodDesc* pCalleeMD,
         MetaSig& callSiteSig, bool virt, bool thisArgByRef, bool hasInstArg,
@@ -46,5 +43,13 @@ private:
     static PCCOR_SIGNATURE AllocateSignature(LoaderAllocator* alloc, SigBuilder& sig, DWORD* sigLen);
     static void* AllocateBlob(LoaderAllocator* alloc, const void* blob, size_t blobLen);
 };
+
+extern "C"
+{
+    FCDECL0(void*, RuntimeHelpers_GetTailCallArgBuffer);
+    FCDECL2(void*, RuntimeHelpers_GetTailCallInfo, void**, void**);
+}
+
+extern "C" void* QCALLTYPE TailCallHelp_AllocTailCallArgBuffer(int size, QCallExceptionStatus* qcallError);
 
 #endif

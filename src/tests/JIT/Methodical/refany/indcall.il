@@ -14,6 +14,8 @@
   
 }
 .assembly extern xunit.core {}
+.assembly extern Microsoft.DotNet.XUnitExtensions { .publickeytoken = (31 BF 38 56 AD 36 4E 35 ) }
+.assembly extern TestLibrary { .ver 0:0:0:0 }
 .namespace JitTest_indcall_refany_il
 {
   .class public auto ansi Test extends ['mscorlib']System.Object

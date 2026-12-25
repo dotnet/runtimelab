@@ -13,17 +13,33 @@ namespace TestLibrary
         public static bool Is64BitProcess => IntPtr.Size == 8;
 
         public static bool IsX86Process => RuntimeInformation.ProcessArchitecture == Architecture.X86;
+        public static bool IsX64Process => RuntimeInformation.ProcessArchitecture == Architecture.X64;
         public static bool IsNotX86Process => !IsX86Process;
+        public static bool IsArmProcess => RuntimeInformation.ProcessArchitecture == Architecture.Arm;
         public static bool IsArm64Process => RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
+        public static bool IsRiscv64Process => RuntimeInformation.ProcessArchitecture == Architecture.RiscV64;
 
         public static bool IsWindows => OperatingSystem.IsWindows();
 
-        public static bool IsBuiltInComEnabled => IsWindows
+        public static bool IsNotWindows => !OperatingSystem.IsWindows();
+
+        public static bool IsOSX => OperatingSystem.IsMacOS();
+
+        public static bool IsAndroid => OperatingSystem.IsAndroid();
+
+        public static bool IsSimulator => RuntimeInformation.RuntimeIdentifier.StartsWith("iossimulator") || RuntimeInformation.RuntimeIdentifier.StartsWith("tvossimulator");
+
+        public static bool IsBuiltInComEnabled => IsWindows && IsCoreCLR && !Utilities.IsInterpreter
                                             && (AppContext.TryGetSwitch("System.Runtime.InteropServices.BuiltInComInterop.IsSupported", out bool isEnabled)
                                                 ? isEnabled
                                                 : true);
 
+        public static bool IsICorProfilerEnabled => !Utilities.IsNativeAot;
+        public static bool IsICorProfilerEnterLeaveHooksEnabled => IsICorProfilerEnabled && !Utilities.IsInterpreter;
+
         public static bool IsRareEnumsSupported => !Utilities.IsNativeAot;
+
+        public static bool IsCollectibleAssembliesSupported => !Utilities.IsNativeAot;
 
         private static volatile Tuple<bool> s_lazyNonZeroLowerBoundArraySupported;
         public static bool IsNonZeroLowerBoundArraySupported
@@ -49,18 +65,58 @@ namespace TestLibrary
 
         public static bool IsNonZeroLowerBoundArrayNotSupported => !IsNonZeroLowerBoundArraySupported;
 
-        public static bool IsMonoRuntime => Type.GetType("Mono.RuntimeStructs") != null;
+        public static bool IsTypeEquivalenceSupported => IsWindows && !Utilities.IsNativeAot;
+        public static bool IsVarArgSupported => IsWindows && !Utilities.IsNativeAot && !Utilities.IsInterpreter;
 
-        static string _variant = Environment.GetEnvironmentVariable("DOTNET_RUNTIME_VARIANT");
+        public static bool IsExceptionInteropSupported => IsWindows && !Utilities.IsNativeAot && !Utilities.IsInterpreter;
 
-        public static bool IsMonoLLVMAOT => _variant == "llvmaot";
-        public static bool IsMonoLLVMFULLAOT => _variant == "llvmfullaot";
-        public static bool IsMonoMINIFULLAOT => _variant == "minifullaot";
-        public static bool IsMonoFULLAOT => IsMonoLLVMFULLAOT || IsMonoMINIFULLAOT;
-        public static bool IsMonoInterpreter => _variant == "monointerpreter";
+        public static bool IsCoreCLR => Utilities.IsNotNativeAot;
 
         // These platforms have not had their infrastructure updated to support native test assets.
         public static bool PlatformDoesNotSupportNativeTestAssets =>
-            OperatingSystem.IsIOS() || OperatingSystem.IsTvOS() || OperatingSystem.IsWatchOS() || OperatingSystem.IsAndroid() || OperatingSystem.IsBrowser() || OperatingSystem.IsWasi();
+            OperatingSystem.IsIOS() || OperatingSystem.IsTvOS() || OperatingSystem.IsAndroid();
+
+        public static bool IsAppleMobile => OperatingSystem.IsIOS() || OperatingSystem.IsTvOS() || OperatingSystem.IsMacCatalyst();
+
+        // wasm properties
+        public static bool IsBrowser => OperatingSystem.IsBrowser();
+        public static bool IsWasi => OperatingSystem.IsWasi();
+        public static bool IsWasm => IsBrowser || IsWasi;
+        public static bool IsReadyToRunCompiled => Environment.GetEnvironmentVariable("TEST_READY_TO_RUN_MODE") == "1";
+        public static bool IsWasmReadyToRun => IsWasm && IsReadyToRunCompiled;
+        public static bool IsWasmNativeAot => IsWasm && Utilities.IsNativeAot;
+        public static bool IsNotWasmNativeAot => !IsWasmNativeAot;
+        // NativeAOT WebAssembly does not implement jmp: https://github.com/dotnet/runtime/issues/69919
+        public static bool IsJmpInstructionSupported => IsNotWasmNativeAot;
+        // The test assemblies and CoreLib were compiled into one composite image.
+        public static bool IsWholeProgramComposite => IsReadyToRunCompiled && Environment.GetEnvironmentVariable("WholeProgramCompositeBuildMode") is not null;
+        public static bool IsNotWholeProgramComposite => !IsWholeProgramComposite;
+
+        public static bool SupportsNativeLibraryLoad => !IsWasm;
+
+        // WebAssembly (CoreCLR with FEATURE_PORTABLE_ENTRYPOINTS, and NativeAOT) cannot create native-callable entrypoints
+        // at run time, e.g. for Marshal.GetFunctionPointerForDelegate or a delegate passed to a P/Invoke.
+        public static bool IsDynamicEntrypointSupported => !IsWasm;
+        public static bool IsNotMultithreadingSupported => !IsMultithreadingSupported;
+        public static bool IsMultithreadingSupported => RuntimeFeature.IsMultithreadingSupported;
+
+        public static bool IsUsingSynthesizedPgoData => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CrossGen2SynthesizePgo"));
+
+        private static readonly Lazy<bool> s_isMD5Supported = new Lazy<bool>(GetIsMD5Supported);
+        public static bool IsMD5Supported => s_isMD5Supported.Value;
+
+        private static bool GetIsMD5Supported()
+        {
+            try
+            {
+                using System.Security.Cryptography.MD5 md5 = System.Security.Cryptography.MD5.Create();
+                md5.ComputeHash(Array.Empty<byte>());
+                return true;
+            }
+            catch (Exception ex) when (ex is PlatformNotSupportedException or System.Security.Cryptography.CryptographicException)
+            {
+                return false;
+            }
+        }
     }
 }

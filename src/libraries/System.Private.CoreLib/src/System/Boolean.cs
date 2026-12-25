@@ -80,7 +80,7 @@ namespace System
         // Converts the boolean value of this instance to a String.
         public override string ToString()
         {
-            if (false == m_value)
+            if (!m_value)
             {
                 return FalseLiteral;
             }
@@ -96,22 +96,17 @@ namespace System
         {
             if (m_value)
             {
-                if (destination.Length > 3)
+                if (TrueLiteral.TryCopyTo(destination))
                 {
-                    ulong true_val = BitConverter.IsLittleEndian ? 0x65007500720054ul : 0x54007200750065ul; // "True"
-                    MemoryMarshal.Write(MemoryMarshal.AsBytes(destination), in true_val);
-                    charsWritten = 4;
+                    charsWritten = TrueLiteral.Length;
                     return true;
                 }
             }
             else
             {
-                if (destination.Length > 4)
+                if (FalseLiteral.TryCopyTo(destination))
                 {
-                    ulong fals_val = BitConverter.IsLittleEndian ? 0x73006C00610046ul : 0x460061006C0073ul; // "Fals"
-                    MemoryMarshal.Write(MemoryMarshal.AsBytes(destination), in fals_val);
-                    destination[4] = 'e';
-                    charsWritten = 5;
+                    charsWritten = FalseLiteral.Length;
                     return true;
                 }
             }
@@ -160,7 +155,7 @@ namespace System
             {
                 return 0;
             }
-            else if (m_value == false)
+            else if (!m_value)
             {
                 return -1;
             }
@@ -173,7 +168,7 @@ namespace System
             {
                 return 0;
             }
-            else if (m_value == false)
+            else if (!m_value)
             {
                 return -1;
             }
@@ -186,28 +181,6 @@ namespace System
 
         // Custom string compares for early application use by config switches, etc
         //
-#if MONO
-        // We have to keep these implementations for Mono here because MemoryExtensions.Equals("True", OrdinalIgnoreCase)
-        // triggers CompareInfo static initialization which is not desired when we parse configs on start.
-        // TODO: Remove once Mono aligns its behavior with CoreCLR around .beforefieldinit
-        // https://github.com/dotnet/runtime/issues/77513
-        internal static bool IsTrueStringIgnoreCase(ReadOnlySpan<char> value)
-        {
-            // "true" as a ulong, each char |'d with 0x0020 for case-insensitivity
-            ulong true_val = BitConverter.IsLittleEndian ? 0x65007500720074ul : 0x74007200750065ul;
-            return value.Length == 4 &&
-                   (MemoryMarshal.Read<ulong>(MemoryMarshal.AsBytes(value)) | 0x0020002000200020) == true_val;
-        }
-
-        internal static bool IsFalseStringIgnoreCase(ReadOnlySpan<char> value)
-        {
-            // "fals" as a ulong, each char |'d with 0x0020 for case-insensitivity
-            ulong fals_val = BitConverter.IsLittleEndian ? 0x73006C00610066ul : 0x660061006C0073ul;
-            return value.Length == 5 &&
-                   (((MemoryMarshal.Read<ulong>(MemoryMarshal.AsBytes(value)) | 0x0020002000200020) == fals_val) &
-                    ((value[4] | 0x20) == 'e'));
-        }
-#else
         internal static bool IsTrueStringIgnoreCase(ReadOnlySpan<char> value)
         {
             // JIT inlines and unrolls this, see https://github.com/dotnet/runtime/pull/77398
@@ -218,7 +191,6 @@ namespace System
         {
             return value.Equals(FalseLiteral, StringComparison.OrdinalIgnoreCase);
         }
-#endif
 
         // Determines whether a String represents true or false.
         //

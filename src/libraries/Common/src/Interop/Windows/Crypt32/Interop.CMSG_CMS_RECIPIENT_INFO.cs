@@ -9,7 +9,7 @@ internal static partial class Interop
     internal static partial class Crypt32
     {
         [StructLayout(LayoutKind.Sequential)]
-        internal unsafe struct CMSG_CMS_RECIPIENT_INFO
+        internal struct CMSG_CMS_RECIPIENT_INFO
         {
             internal CMsgCmsRecipientChoice dwRecipientChoice;
             // union {
@@ -18,14 +18,18 @@ internal static partial class Interop
             //  PCMSG_MAIL_LIST_RECIPIENT_INFO pMailList;   // CMSG_MAIL_LIST_RECIPIENT
             // }
             //
-            private void* pRecipientInfo;  // Do NOT add an underscore - this name still maps to a C++ Win32 header definition.
+            private unsafe void* pRecipientInfo;  // Do NOT add an underscore - this name still maps to a C++ Win32 header definition.
 
             internal unsafe CMSG_KEY_TRANS_RECIPIENT_INFO* KeyTrans
             {
                 get
                 {
                     Debug.Assert(dwRecipientChoice == CMsgCmsRecipientChoice.CMSG_KEY_TRANS_RECIPIENT);
-                    return (CMSG_KEY_TRANS_RECIPIENT_INFO*)pRecipientInfo;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        return (CMSG_KEY_TRANS_RECIPIENT_INFO*)pRecipientInfo;
+                    }
                 }
             }
 
@@ -34,7 +38,11 @@ internal static partial class Interop
                 get
                 {
                     Debug.Assert(dwRecipientChoice == CMsgCmsRecipientChoice.CMSG_KEY_AGREE_RECIPIENT);
-                    return (CMSG_KEY_AGREE_RECIPIENT_INFO*)pRecipientInfo;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        return (CMSG_KEY_AGREE_RECIPIENT_INFO*)pRecipientInfo;
+                    }
                 }
             }
         }

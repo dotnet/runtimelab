@@ -1,4 +1,5 @@
 // Licensed to the .NET Foundation under one or more agreements.
+// Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
 /*XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
@@ -78,12 +79,12 @@ RefInfoListNode* RefInfoList::removeListNode(GenTree* node, unsigned multiRegIdx
 //    compiler    - The compiler context.
 //    preallocate - The number of nodes to preallocate.
 //
-RefInfoListNodePool::RefInfoListNodePool(Compiler* compiler, unsigned preallocate)
-    : m_compiler(compiler)
+RefInfoListNodePool::RefInfoListNodePool(Compiler* m_compiler, unsigned preallocate)
+    : m_compiler(m_compiler)
 {
     if (preallocate > 0)
     {
-        RefInfoListNode* preallocatedNodes = compiler->getAllocator(CMK_LSRA).allocate<RefInfoListNode>(preallocate);
+        RefInfoListNode* preallocatedNodes = m_compiler->getAllocator(CMK_LSRA).allocate<RefInfoListNode>(preallocate);
 
         RefInfoListNode* head = preallocatedNodes;
         head->m_next          = nullptr;
@@ -160,7 +161,7 @@ Interval* LinearScan::newInterval(RegisterType theRegisterType)
     newInt->intervalIndex = static_cast<unsigned>(intervals.size() - 1);
 #endif // DEBUG
 
-    DBEXEC(VERBOSE, newInt->dump(this->compiler));
+    DBEXEC(VERBOSE, newInt->dump(this->m_compiler));
     return newInt;
 }
 
@@ -210,153 +211,140 @@ RefPosition* LinearScan::newRefPositionRaw(LsraLocation nodeLocation, GenTree* t
 //    The two RefPositions are for the same interval, which is a tree-temp.
 //
 // Notes:
-//    We require some special handling for the case where the use is a "delayRegFree" case of a fixedReg.
-//    In that case, if we change the registerAssignment on the useRefPosition, we will lose the fact that,
-//    even if we assign a different register (and rely on codegen to do the copy), that fixedReg also needs
-//    to remain busy until the Def register has been allocated.  In that case, we don't allow Case 1 or Case 4
-//    below.
-//    Here are the cases we consider (in this order):
-//    1. If The defRefPosition specifies a single register, and there are no conflicting
-//       FixedReg uses of it between the def and use, we use that register, and the code generator
-//       will insert the copy.  Note that it cannot be in use because there is a FixedRegRef for the def.
-//    2. If the useRefPosition specifies a single register, and it is not in use, and there are no
-//       conflicting FixedReg uses of it between the def and use, we use that register, and the code generator
-//       will insert the copy.
-//    3. If the defRefPosition specifies a single register (but there are conflicts, as determined
-//       in 1.), and there are no conflicts with the useRefPosition register (if it's a single register),
-///      we set the register requirements on the defRefPosition to the use registers, and the
-//       code generator will insert a copy on the def.  We can't rely on the code generator to put a copy
-//       on the use if it has multiple possible candidates, as it won't know which one has been allocated.
-//    4. If the useRefPosition specifies a single register, and there are no conflicts with the register
-//       on the defRefPosition, we leave the register requirements on the defRefPosition as-is, and set
-//       the useRefPosition to the def registers, for similar reasons to case #3.
-//    5. If both the defRefPosition and the useRefPosition specify single registers, but both have conflicts,
-//       We set the candidates on defRefPosition to be all regs of the appropriate type, and since they are
-//       single registers, codegen can insert the copy.
-//    6. Finally, if the RefPositions specify disjoint subsets of the registers (or the use is fixed but
-//       has a conflict), we must insert a copy.  The copy will be inserted before the use if the
-//       use is not fixed (in the fixed case, the code generator will insert the use).
+//    In general we only ever change registers on the def. For uses we instead
+//    prefer to insert an explicit copy in LSRA. That guarantees that the
+//    actual use register remains modelled by LSRA on the use.
 //
-// TODO-CQ: We get bad register allocation in case #3 in the situation where no register is
-// available for the lifetime.  We end up allocating a register that must be spilled, and it probably
-// won't be the register that is actually defined by the target instruction.  So, we have to copy it
-// and THEN spill it.  In this case, we should be using the def requirement.  But we need to change
-// the interface to this method a bit to make that work (e.g. returning a candidate set to use, but
-// leaving the registerAssignment as-is on the def, so that if we find that we need to spill anyway
-// we can use the fixed-reg on the def.
+//    The cases we consider otherwise are:
+//
+//    - (Inherit fixed use reg) If the useRefPosition specifies a single
+//    register, and it is not in use, and there are no conflicting FixedReg
+//    uses of it between the def and use, we use that register, and the code
+//    generator will insert the copy.
+//
+//    - (Inherit all use regs) If the defRefPosition specifies a single
+//    register, and there are no conflicts with the useRefPosition register (if
+//    it's a single register), we set the register requirements on the
+//    defRefPosition to the use registers, and the code generator will insert a
+//    copy on the def.  We can't rely on the code generator to put a copy on
+//    the use if it has multiple possible candidates, as it won't know which
+//    one has been allocated.
+//
+//    - (Any def reg) If both the defRefPosition and the useRefPosition specify
+//    single registers, but we couldn't update the def reg, we set the
+//    candidates on defRefPosition to be all regs of the appropriate type, and
+//    since they are single registers, codegen can insert the copy.
+//
+//    - (Insert copy) Finally, if the RefPositions specify disjoint subsets of
+//    the registers (or the use is fixed but has a conflict), we must insert a
+//    copy.  The copy will be inserted before the use if the use is not fixed
+//    (in the fixed case, the code generator will insert the use).
+//
+// TODO-CQ: We get bad register allocation in the (Inherit all use regs) case
+// in the situation where no register is available for the lifetime.  We end up
+// allocating a register that must be spilled, and it probably won't be the
+// register that is actually defined by the target instruction.  So, we have to
+// copy it and THEN spill it.  In this case, we should be using the def
+// requirement.  But we need to change the interface to this method a bit to
+// make that work (e.g. returning a candidate set to use, but leaving the
+// registerAssignment as-is on the def, so that if we find that we need to
+// spill anyway we can use the fixed-reg on the def.
 //
 void LinearScan::resolveConflictingDefAndUse(Interval* interval, RefPosition* defRefPosition)
 {
     assert(!interval->isLocalVar);
 
     RefPosition*     useRefPosition   = defRefPosition->nextRefPosition;
-    SingleTypeRegSet defRegAssignment = defRefPosition->registerAssignment;
     SingleTypeRegSet useRegAssignment = useRefPosition->registerAssignment;
-    regNumber        defReg           = REG_NA;
-    regNumber        useReg           = REG_NA;
-    bool             defRegConflict   = ((defRegAssignment & useRegAssignment) == RBM_NONE);
-    bool             useRegConflict   = defRegConflict;
-
-    // If the useRefPosition is a "delayRegFree", we can't change the registerAssignment
-    // on it, or we will fail to ensure that the fixedReg is busy at the time the target
-    // (of the node that uses this interval) is allocated.
-    bool canChangeUseAssignment = !useRefPosition->isFixedRegRef || !useRefPosition->delayRegFree;
+    regMaskTP        inUse            = regsBusyUntilKill | regsInUseThisLocation;
+    bool             useRegConflict = (useRegAssignment & ~inUse.GetRegSetForType(interval->registerType)) == RBM_NONE;
 
     INDEBUG(dumpLsraAllocationEvent(LSRA_EVENT_DEFUSE_CONFLICT));
-    if (!canChangeUseAssignment)
-    {
-        INDEBUG(dumpLsraAllocationEvent(LSRA_EVENT_DEFUSE_FIXED_DELAY_USE));
-    }
-    if (defRefPosition->isFixedRegRef && !defRegConflict)
-    {
-        defReg = defRefPosition->assignedReg();
-        if (canChangeUseAssignment)
-        {
-#ifdef DEBUG
-            RegRecord*   defRegRecord            = getRegisterRecord(defReg);
-            RefPosition* currFixedRegRefPosition = defRegRecord->recentRefPosition;
-            assert((currFixedRegRefPosition != nullptr) &&
-                   (currFixedRegRefPosition->nodeLocation == defRefPosition->nodeLocation));
-#endif
 
-            LsraLocation nextRegLoc = getNextFixedRef(defReg, defRefPosition->getRegisterType());
-            if (nextRegLoc > useRefPosition->getRefEndLocation())
+    // If the defRefPosition is multireg then we cannot change any of its
+    // register assignments. That could cause us to require a parallel
+    // assignment during codegen that could have cycles in it. For example,
+    // x64 DivRem always defines into RAX and RDX, so it would be a problem
+    // to change the register assignments to RDX and RAX respectively.
+    bool canChangeDef = !defRefPosition->treeNode->IsMultiRegNode();
+
+    // Avoid changing the def reg away from its assignment if that register is
+    // currently busy. The reason is that we have a number of places in LSRA
+    // that assume that BuildDef(tree, SRBM_REG) means that SRBM_REG will be
+    // spilled if necessary, so they do not bother to kill SRBM_REG explicitly.
+    // However, that spilling happens only if we actually assign the def to
+    // SRBM_REG.
+    // A slightly better way would be to also unassign the fixed reg always,
+    // but this is mostly a stress-only case because the presence of the fixed
+    // reg on the def should make most intervals prefer not to be allocated to
+    // that register.
+    if (canChangeDef && defRefPosition->isFixedRegRef)
+    {
+        RegRecord* defRegRecord = getRegisterRecord(defRefPosition->assignedReg());
+        canChangeDef = (defRegRecord->assignedInterval == nullptr) || !defRegRecord->assignedInterval->isActive;
+    }
+
+    if (canChangeDef)
+    {
+        if (useRefPosition->isFixedRegRef)
+        {
+            regNumber useReg = useRefPosition->assignedReg();
+
+            LsraLocation nextRegLoc = getNextFixedRef(useReg, useRefPosition->getRegisterType());
+
+            // We know that useRefPosition is a fixed use, so there is a next reference.
+            assert(nextRegLoc <= useRefPosition->nodeLocation);
+
+            // First, check to see if there are any conflicting FixedReg references between the def and use.
+            if (nextRegLoc == useRefPosition->nodeLocation)
             {
-                // This is case #1.  Use the defRegAssignment
-                INDEBUG(dumpLsraAllocationEvent(LSRA_EVENT_DEFUSE_CASE1));
-                useRefPosition->registerAssignment = defRegAssignment;
-                return;
+                // OK, no conflicting FixedReg references.
+                // Now, check to see whether it is currently in use.
+                RegRecord* useRegRecord = getRegisterRecord(useReg);
+                if (!useRegConflict && (useRegRecord->assignedInterval != nullptr))
+                {
+                    RefPosition* possiblyConflictingRef         = useRegRecord->assignedInterval->recentRefPosition;
+                    LsraLocation possiblyConflictingRefLocation = possiblyConflictingRef->getRefEndLocation();
+                    if (possiblyConflictingRefLocation >= defRefPosition->nodeLocation)
+                    {
+                        useRegConflict = true;
+                    }
+                }
+                if (!useRegConflict)
+                {
+                    INDEBUG(dumpLsraAllocationEvent(LSRA_EVENT_DEFUSE_DEF_IN_FIXED_USE, interval));
+                    defRefPosition->registerAssignment = useRegAssignment;
+                    return;
+                }
             }
             else
             {
-                defRegConflict = true;
+                useRegConflict = true;
             }
         }
-    }
-    if (useRefPosition->isFixedRegRef && !useRegConflict)
-    {
-        useReg = useRefPosition->assignedReg();
-
-        LsraLocation nextRegLoc = getNextFixedRef(useReg, useRefPosition->getRegisterType());
-
-        // We know that useRefPosition is a fixed use, so there is a next reference.
-        assert(nextRegLoc <= useRefPosition->nodeLocation);
-
-        // First, check to see if there are any conflicting FixedReg references between the def and use.
-        if (nextRegLoc == useRefPosition->nodeLocation)
+        if (defRefPosition->isFixedRegRef)
         {
-            // OK, no conflicting FixedReg references.
-            // Now, check to see whether it is currently in use.
-            RegRecord* useRegRecord = getRegisterRecord(useReg);
-            if (useRegRecord->assignedInterval != nullptr)
-            {
-                RefPosition* possiblyConflictingRef         = useRegRecord->assignedInterval->recentRefPosition;
-                LsraLocation possiblyConflictingRefLocation = possiblyConflictingRef->getRefEndLocation();
-                if (possiblyConflictingRefLocation >= defRefPosition->nodeLocation)
-                {
-                    useRegConflict = true;
-                }
-            }
             if (!useRegConflict)
             {
-                // This is case #2.  Use the useRegAssignment
-                INDEBUG(dumpLsraAllocationEvent(LSRA_EVENT_DEFUSE_CASE2, interval));
+                INDEBUG(dumpLsraAllocationEvent(LSRA_EVENT_DEFUSE_DEF_IN_USE, interval));
                 defRefPosition->registerAssignment = useRegAssignment;
+                defRefPosition->isFixedRegRef      = false;
+                return;
+            }
+            if (useRefPosition->isFixedRegRef)
+            {
+                INDEBUG(dumpLsraAllocationEvent(LSRA_EVENT_DEFUSE_ANY_DEF, interval));
+                RegisterType regType = interval->registerType;
+                assert((getRegisterType(interval, defRefPosition) == regType) &&
+                       (getRegisterType(interval, useRefPosition) == regType));
+                SingleTypeRegSet candidates        = allRegs(regType);
+                defRefPosition->registerAssignment = candidates;
+                defRefPosition->isFixedRegRef      = false;
                 return;
             }
         }
-        else
-        {
-            useRegConflict = true;
-        }
     }
-    if ((defReg != REG_NA) && !useRegConflict)
-    {
-        // This is case #3.
-        INDEBUG(dumpLsraAllocationEvent(LSRA_EVENT_DEFUSE_CASE3, interval));
-        defRefPosition->registerAssignment = useRegAssignment;
-        return;
-    }
-    if ((useReg != REG_NA) && !defRegConflict && canChangeUseAssignment)
-    {
-        // This is case #4.
-        INDEBUG(dumpLsraAllocationEvent(LSRA_EVENT_DEFUSE_CASE4, interval));
-        useRefPosition->registerAssignment = defRegAssignment;
-        return;
-    }
-    if ((defReg != REG_NA) && (useReg != REG_NA))
-    {
-        // This is case #5.
-        INDEBUG(dumpLsraAllocationEvent(LSRA_EVENT_DEFUSE_CASE5, interval));
-        RegisterType regType = interval->registerType;
-        assert((getRegisterType(interval, defRefPosition) == regType) &&
-               (getRegisterType(interval, useRefPosition) == regType));
-        SingleTypeRegSet candidates        = allRegs(regType);
-        defRefPosition->registerAssignment = candidates;
-        defRefPosition->isFixedRegRef      = false;
-        return;
-    }
-    INDEBUG(dumpLsraAllocationEvent(LSRA_EVENT_DEFUSE_CASE6, interval));
+    INDEBUG(dumpLsraAllocationEvent(LSRA_EVENT_DEFUSE_COPY, interval));
     return;
 }
 
@@ -373,7 +361,7 @@ void LinearScan::resolveConflictingDefAndUse(Interval* interval, RefPosition* de
 void LinearScan::applyCalleeSaveHeuristics(RefPosition* rp)
 {
 #ifdef TARGET_AMD64
-    if (compiler->opts.compDbgEnC)
+    if (m_compiler->opts.compDbgEnC)
     {
         // We only use RSI and RDI for EnC code, so we don't want to favor callee-save regs.
         return;
@@ -577,7 +565,7 @@ RefPosition* LinearScan::newRefPosition(Interval*        theInterval,
         // In the case we're using floating point registers we must make sure
         // this flag was set previously in the compiler since this will mandate
         // whether LSRA will take into consideration FP reg killsets.
-        assert(compiler->compFloatingPointUsed || ((mask & RBM_FLT_CALLEE_SAVED) == 0));
+        assert(m_compiler->compFloatingPointUsed || ((mask & RBM_FLT_CALLEE_SAVED) == 0));
     }
 #endif // DEBUG
 
@@ -644,60 +632,20 @@ RefPosition* LinearScan::newRefPosition(Interval*        theInterval,
 }
 
 //------------------------------------------------------------------------
-// IsContainableMemoryOp: Checks whether this is a memory op that can be contained.
-//
-// Arguments:
-//    node        - the node of interest.
-//
-// Return value:
-//    True if this will definitely be a memory reference that could be contained.
-//
-// Notes:
-//    This differs from the isMemoryOp() method on GenTree because it checks for
-//    the case of doNotEnregister local. This won't include locals that
-//    for some other reason do not become register candidates, nor those that get
-//    spilled.
-//    Also, because we usually call this before we redo dataflow, any new lclVars
-//    introduced after the last dataflow analysis will not yet be marked lvTracked,
-//    so we don't use that.
-//
-bool LinearScan::isContainableMemoryOp(GenTree* node)
-{
-    if (node->isMemoryOp())
-    {
-        return true;
-    }
-    if (node->IsLocal())
-    {
-        if (!enregisterLocalVars)
-        {
-            return true;
-        }
-        const LclVarDsc* varDsc = compiler->lvaGetDesc(node->AsLclVar());
-        return varDsc->lvDoNotEnregister;
-    }
-    return false;
-}
-
-//------------------------------------------------------------------------
 // addKillForRegs: Adds a RefTypeKill ref position for the given registers.
 //
 // Arguments:
 //    mask        - the mask (set) of registers.
 //    currentLoc  - the location at which they should be added
 //
-void LinearScan::addKillForRegs(regMaskTP mask, LsraLocation currentLoc)
+RefPosition* LinearScan::addKillForRegs(regMaskTP mask, LsraLocation currentLoc)
 {
     // The mask identifies a set of registers that will be used during
     // codegen. Mark these as modified here, so when we do final frame
     // layout, we'll know about all these registers. This is especially
     // important if mask contains callee-saved registers, which affect the
-    // frame size since we need to save/restore them. In the case where we
-    // have a copyBlk with GC pointers, can need to call the
-    // CORINFO_HELP_ASSIGN_BYREF helper, which kills callee-saved RSI and
-    // RDI, if LSRA doesn't assign RSI/RDI, they wouldn't get marked as
-    // modified until codegen, which is too late.
-    compiler->codeGen->regSet.rsSetRegsModified(mask DEBUGARG(true));
+    // frame size since we need to save/restore them.
+    m_compiler->codeGen->regSet.rsSetRegsModified(mask DEBUGARG(true));
 
     RefPosition* pos = newRefPosition((Interval*)nullptr, currentLoc, RefTypeKill, nullptr, mask.getLow());
 
@@ -705,6 +653,8 @@ void LinearScan::addKillForRegs(regMaskTP mask, LsraLocation currentLoc)
 
     *killTail = pos;
     killTail  = &pos->nextRefPosition;
+
+    return pos;
 }
 
 //------------------------------------------------------------------------
@@ -724,10 +674,10 @@ regMaskTP LinearScan::getKillSetForStoreInd(GenTreeStoreInd* tree)
 
     regMaskTP killMask = RBM_NONE;
 
-    GCInfo::WriteBarrierForm writeBarrierForm = compiler->codeGen->gcInfo.gcIsWriteBarrierCandidate(tree);
+    GCInfo::WriteBarrierForm writeBarrierForm = m_compiler->codeGen->gcInfo.gcIsWriteBarrierCandidate(tree);
     if (writeBarrierForm != GCInfo::WBF_NoBarrier)
     {
-        if (compiler->codeGen->genUseOptimizedWriteBarriers(writeBarrierForm))
+        if (m_compiler->codeGen->genUseOptimizedWriteBarriers(writeBarrierForm))
         {
             // We can't determine the exact helper to be used at this point, because it depends on
             // the allocated register for the `data` operand. However, all the (x86) optimized
@@ -738,8 +688,8 @@ regMaskTP LinearScan::getKillSetForStoreInd(GenTreeStoreInd* tree)
         else
         {
             // Figure out which helper we're going to use, and then get the kill set for that helper.
-            CorInfoHelpFunc helper = compiler->codeGen->genWriteBarrierHelperForWriteBarrierForm(writeBarrierForm);
-            killMask               = compiler->compHelperCallKillSet(helper);
+            CorInfoHelpFunc helper = m_compiler->codeGen->genWriteBarrierHelperForWriteBarrierForm(writeBarrierForm);
+            killMask               = m_compiler->compHelperCallKillSet(helper);
         }
     }
     return killMask;
@@ -780,7 +730,27 @@ regMaskTP LinearScan::getKillSetForMul(GenTreeOp* mulNode)
     regMaskTP killMask = RBM_NONE;
 #ifdef TARGET_XARCH
     assert(mulNode->OperIsMul());
-    if (!mulNode->OperIs(GT_MUL) || (((mulNode->gtFlags & GTF_UNSIGNED) != 0) && mulNode->gtOverflowEx()))
+    if (!mulNode->OperIs(GT_MUL))
+    {
+        // If we can use the mulx instruction, we don't need to kill RAX
+        if (mulNode->IsUnsigned() && m_compiler->compOpportunisticallyDependsOn(InstructionSet_AVX2))
+        {
+            // If on operand is contained, we define fixed RDX register for use, so we don't need to kill register.
+            if (mulNode->gtGetOp1()->isContained() || mulNode->gtGetOp2()->isContained())
+            {
+                killMask = RBM_NONE;
+            }
+            else
+            {
+                killMask = RBM_RDX;
+            }
+        }
+        else
+        {
+            killMask = RBM_RAX | RBM_RDX;
+        }
+    }
+    else if (mulNode->IsUnsigned() && mulNode->gtOverflowEx())
     {
         killMask = RBM_RAX | RBM_RDX;
     }
@@ -822,13 +792,13 @@ regMaskTP LinearScan::getKillSetForCall(GenTreeCall* call)
 {
     regMaskTP killMask = RBM_CALLEE_TRASH;
 #ifdef TARGET_X86
-    if (compiler->compFloatingPointUsed)
+    if (m_compiler->compFloatingPointUsed)
     {
-        if (call->TypeGet() == TYP_DOUBLE)
+        if (call->TypeIs(TYP_DOUBLE))
         {
             needDoubleTmpForFPCall = true;
         }
-        else if (call->TypeGet() == TYP_FLOAT)
+        else if (call->TypeIs(TYP_FLOAT))
         {
             needFloatTmpForFPCall = true;
         }
@@ -836,13 +806,14 @@ regMaskTP LinearScan::getKillSetForCall(GenTreeCall* call)
 #endif // TARGET_X86
     if (call->IsHelperCall())
     {
-        CorInfoHelpFunc helpFunc = compiler->eeGetHelperNum(call->gtCallMethHnd);
-        killMask                 = compiler->compHelperCallKillSet(helpFunc);
+        CorInfoHelpFunc helpFunc = call->GetHelperNum();
+        killMask                 = m_compiler->compHelperCallKillSet(helpFunc);
     }
 
     // if there is no FP used, we can ignore the FP kills
-    if (!compiler->compFloatingPointUsed)
+    if (!needToKillFloatRegs)
     {
+        assert(!m_compiler->compFloatingPointUsed || !enregisterLocalVars);
 #if defined(TARGET_XARCH)
 
 #ifdef TARGET_AMD64
@@ -863,15 +834,15 @@ regMaskTP LinearScan::getKillSetForCall(GenTreeCall* call)
 #ifdef TARGET_ARM
     if (call->IsVirtualStub())
     {
-        killMask.AddGprRegs(compiler->virtualStubParamInfo->GetRegMask().GetIntRegSet());
+        killMask.AddGprRegs(m_compiler->virtualStubParamInfo->GetRegMask().GetIntRegSet() DEBUG_ARG(RBM_ALLINT));
     }
 #else  // !TARGET_ARM
     // Verify that the special virtual stub call registers are in the kill mask.
     // We don't just add them unconditionally to the killMask because for most architectures
     // they are already in the RBM_CALLEE_TRASH set,
     // and we don't want to introduce extra checks and calls in this hot function.
-    assert(!call->IsVirtualStub() ||
-           ((killMask & compiler->virtualStubParamInfo->GetRegMask()) == compiler->virtualStubParamInfo->GetRegMask()));
+    assert(!call->IsVirtualStub() || ((killMask & m_compiler->virtualStubParamInfo->GetRegMask()) ==
+                                      m_compiler->virtualStubParamInfo->GetRegMask()));
 #endif // !TARGET_ARM
 
 #ifdef SWIFT_SUPPORT
@@ -879,7 +850,7 @@ regMaskTP LinearScan::getKillSetForCall(GenTreeCall* call)
     // so don't use the register post-call until it is consumed by SwiftError.
     if (call->HasSwiftErrorHandling())
     {
-        killMask.AddGprRegs(RBM_SWIFT_ERROR.GetIntRegSet());
+        killMask.AddGprRegs(RBM_SWIFT_ERROR.GetIntRegSet() DEBUG_ARG(RBM_ALLINT));
     }
 #endif // SWIFT_SUPPORT
 
@@ -897,45 +868,11 @@ regMaskTP LinearScan::getKillSetForCall(GenTreeCall* call)
 regMaskTP LinearScan::getKillSetForBlockStore(GenTreeBlk* blkNode)
 {
     assert(blkNode->OperIsStoreBlk());
-    regMaskTP killMask = RBM_NONE;
 
-    bool isCopyBlk = varTypeIsStruct(blkNode->Data());
-    switch (blkNode->gtBlkOpKind)
-    {
-        case GenTreeBlk::BlkOpKindCpObjUnroll:
-#ifdef TARGET_XARCH
-        case GenTreeBlk::BlkOpKindCpObjRepInstr:
-#endif // TARGET_XARCH
-            assert(isCopyBlk && blkNode->AsBlk()->GetLayout()->HasGCPtr());
-            killMask = compiler->compHelperCallKillSet(CORINFO_HELP_ASSIGN_BYREF);
-            break;
-
-#ifdef TARGET_XARCH
-        case GenTreeBlk::BlkOpKindRepInstr:
-            if (isCopyBlk)
-            {
-                // rep movs kills RCX, RDI and RSI
-                killMask.AddGprRegs(SRBM_RCX | SRBM_RDI | SRBM_RSI);
-            }
-            else
-            {
-                // rep stos kills RCX and RDI.
-                // (Note that the Data() node, if not constant, will be assigned to
-                // RCX, but it's find that this kills it, as the value is not available
-                // after this node in any case.)
-                killMask.AddGprRegs(SRBM_RDI | SRBM_RCX);
-            }
-            break;
-#endif
-        case GenTreeBlk::BlkOpKindUnrollMemmove:
-        case GenTreeBlk::BlkOpKindUnroll:
-        case GenTreeBlk::BlkOpKindLoop:
-        case GenTreeBlk::BlkOpKindInvalid:
-            // for these 'gtBlkOpKind' kinds, we leave 'killMask' = RBM_NONE
-            break;
-    }
-
-    return killMask;
+    // After removing BlkOpKindRepInstr, the remaining block-store kinds
+    // (BlkOpKindUnroll, BlkOpKindUnrollMemmove, BlkOpKindLoop, BlkOpKindInvalid)
+    // don't kill any fixed registers; helper calls handle their own kill sets.
+    return RBM_NONE;
 }
 
 #ifdef FEATURE_HW_INTRINSICS
@@ -956,7 +893,7 @@ regMaskTP LinearScan::getKillSetForHWIntrinsic(GenTreeHWIntrinsic* node)
 #ifdef TARGET_XARCH
     switch (node->GetHWIntrinsicId())
     {
-        case NI_SSE2_MaskMove:
+        case NI_X86Base_MaskMove:
             // maskmovdqu uses edi as the implicit address register.
             // Although it is set as the srcCandidate on the address, if there is also a fixed
             // assignment for the definition of the address, resolveConflictingDefAndUse() may
@@ -980,14 +917,28 @@ regMaskTP LinearScan::getKillSetForHWIntrinsic(GenTreeHWIntrinsic* node)
 // getKillSetForReturn: Determine the liveness kill set for a return node.
 //
 // Arguments:
-//    NONE (this kill set is independent of the details of the specific return.)
+//    returnNode - the return node
 //
 // Return Value:    a register mask of the registers killed
 //
-regMaskTP LinearScan::getKillSetForReturn()
+regMaskTP LinearScan::getKillSetForReturn(GenTree* returnNode)
 {
-    return compiler->compIsProfilerHookNeeded() ? compiler->compHelperCallKillSet(CORINFO_HELP_PROF_FCN_LEAVE)
-                                                : RBM_NONE;
+    regMaskTP killSet = RBM_NONE;
+
+    if (m_compiler->compIsProfilerHookNeeded())
+    {
+        killSet = m_compiler->compHelperCallKillSet(CORINFO_HELP_PROF_FCN_LEAVE);
+
+#if defined(TARGET_ARM)
+        // For arm methods with no return value R0 is also trashed.
+        if (returnNode->TypeIs(TYP_VOID))
+        {
+            killSet |= RBM_R0;
+        }
+#endif
+    }
+
+    return killSet;
 }
 
 //------------------------------------------------------------------------
@@ -1000,8 +951,8 @@ regMaskTP LinearScan::getKillSetForReturn()
 //
 regMaskTP LinearScan::getKillSetForProfilerHook()
 {
-    return compiler->compIsProfilerHookNeeded() ? compiler->compHelperCallKillSet(CORINFO_HELP_PROF_FCN_TAILCALL)
-                                                : RBM_NONE;
+    return m_compiler->compIsProfilerHookNeeded() ? m_compiler->compHelperCallKillSet(CORINFO_HELP_PROF_FCN_TAILCALL)
+                                                  : RBM_NONE;
 }
 
 #ifdef DEBUG
@@ -1050,7 +1001,7 @@ regMaskTP LinearScan::getKillSetForNode(GenTree* tree)
             break;
 
         case GT_RETURNTRAP:
-            killMask = compiler->compHelperCallKillSet(CORINFO_HELP_STOP_FOR_GC);
+            killMask = m_compiler->compHelperCallKillSet(CORINFO_HELP_STOP_FOR_GC);
             break;
 
         case GT_CALL:
@@ -1068,7 +1019,7 @@ regMaskTP LinearScan::getKillSetForNode(GenTree* tree)
         // more details.
         case GT_RETURN:
         case GT_SWIFT_ERROR_RET:
-            killMask = getKillSetForReturn();
+            killMask = getKillSetForReturn(tree);
             break;
 
         case GT_PROF_HOOK:
@@ -1081,6 +1032,14 @@ regMaskTP LinearScan::getKillSetForNode(GenTree* tree)
             killMask = getKillSetForHWIntrinsic(tree->AsHWIntrinsic());
             break;
 #endif // FEATURE_HW_INTRINSICS
+
+        case GT_PATCHPOINT:
+            killMask = m_compiler->compHelperCallKillSet(CORINFO_HELP_PATCHPOINT);
+            break;
+
+        case GT_PATCHPOINT_FORCED:
+            killMask = m_compiler->compHelperCallKillSet(CORINFO_HELP_PATCHPOINT_FORCED);
+            break;
 
         default:
             // for all other 'tree->OperGet()' kinds, leave 'killMask' = RBM_NONE
@@ -1112,7 +1071,7 @@ regMaskTP LinearScan::getKillSetForNode(GenTree* tree)
 //
 //    This method can add kills even if killMask is RBM_NONE, if this tree is one of the
 //    special cases that signals that we can't permit callee save registers to hold GC refs.
-
+//
 bool LinearScan::buildKillPositionsForNode(GenTree* tree, LsraLocation currentLoc, regMaskTP killMask)
 {
     bool insertedKills = false;
@@ -1131,15 +1090,15 @@ bool LinearScan::buildKillPositionsForNode(GenTree* tree, LsraLocation currentLo
         // if (!blockSequence[curBBSeqNum]->isRunRarely())
         if (enregisterLocalVars)
         {
-            VarSetOps::Iter iter(compiler, currentLiveVars);
+            VarSetOps::Iter iter(m_compiler, currentLiveVars);
             unsigned        varIndex = 0;
             while (iter.NextElem(&varIndex))
             {
-                LclVarDsc* varDsc = compiler->lvaGetDescByTrackedIndex(varIndex);
+                LclVarDsc* varDsc = m_compiler->lvaGetDescByTrackedIndex(varIndex);
 #if FEATURE_PARTIAL_SIMD_CALLEE_SAVE
                 if (Compiler::varTypeNeedsPartialCalleeSave(varDsc->GetRegisterType()))
                 {
-                    if (!VarSetOps::IsMember(compiler, largeVectorCalleeSaveCandidateVars, varIndex))
+                    if (!VarSetOps::IsMember(m_compiler, largeVectorCalleeSaveCandidateVars, varIndex))
                     {
                         continue;
                     }
@@ -1147,53 +1106,33 @@ bool LinearScan::buildKillPositionsForNode(GenTree* tree, LsraLocation currentLo
                 else
 #endif // FEATURE_PARTIAL_SIMD_CALLEE_SAVE
                     if (varTypeIsFloating(varDsc) &&
-                        !VarSetOps::IsMember(compiler, fpCalleeSaveCandidateVars, varIndex))
+                        !VarSetOps::IsMember(m_compiler, fpCalleeSaveCandidateVars, varIndex))
                     {
                         continue;
                     }
-                Interval*  interval   = getIntervalForLocalVar(varIndex);
-                const bool isCallKill = ((killMask.getLow() == RBM_INT_CALLEE_TRASH) || (killMask == RBM_CALLEE_TRASH));
-                SingleTypeRegSet regsKillMask = killMask.GetRegSetForType(interval->registerType);
 
-                if (isCallKill)
-                {
-                    interval->preferCalleeSave = true;
-                }
-
-                // We are more conservative about allocating callee-saves registers to write-thru vars, since
-                // a call only requires reloading after (not spilling before). So we record (above) the fact
-                // that we'd prefer a callee-save register, but we don't update the preferences at this point.
-                // See the "heuristics for writeThru intervals" in 'buildIntervals()'.
-                if (!interval->isWriteThru || !isCallKill)
-                {
-                    SingleTypeRegSet newPreferences = allRegs(interval->registerType) & (~regsKillMask);
-
-                    if (newPreferences != RBM_NONE)
-                    {
-                        if (!interval->isWriteThru)
-                        {
-                            // Update the register aversion as long as this is not write-thru vars for
-                            // reason mentioned above.
-                            interval->registerAversion |= regsKillMask;
-                        }
-                        interval->updateRegisterPreferences(newPreferences);
-                    }
-                    else
-                    {
-                        // If there are no callee-saved registers, the call could kill all the registers.
-                        // This is a valid state, so in that case assert should not trigger. The RA will spill in order
-                        // to free a register later.
-                        assert(compiler->opts.compDbgEnC || (calleeSaveRegs(varDsc->lvType) == RBM_NONE) ||
-                               varTypeIsStruct(varDsc->lvType));
-                    }
-                }
+                Interval* interval = getIntervalForLocalVar(varIndex);
+                updateIntervalPreferencesForKill(interval, killMask);
             }
+        }
+
+        // Now update preferences of LIR edges to avoid the killed registers.
+        for (RefInfoListNode* cur = defList.Begin(); cur != defList.End(); cur = cur->Next())
+        {
+            Interval* interval = cur->ref->getInterval();
+            if (interval->isLocalVar)
+            {
+                // Handled via liveness above
+                continue;
+            }
+
+            updateIntervalPreferencesForKill(interval, killMask);
         }
 
         insertedKills = true;
     }
 
-    if (compiler->killGCRefs(tree))
+    if (m_compiler->killGCRefs(tree))
     {
         RefPosition* pos = newRefPosition((Interval*)nullptr, currentLoc, RefTypeKillGCRefs, tree,
                                           (availableIntRegs & ~RBM_ARG_REGS.GetIntRegSet()));
@@ -1204,44 +1143,43 @@ bool LinearScan::buildKillPositionsForNode(GenTree* tree, LsraLocation currentLo
 }
 
 //------------------------------------------------------------------------
-// LinearScan::isCandidateMultiRegLclVar: Check whether a MultiReg node should
-//                                        remain a candidate MultiReg
+// updateIntervalPreferencesForKill:
+//   Update the specified interval to take into account that some registers will
+//   be killed while it is live.
 //
 // Arguments:
-//    lclNode - the GT_LCL_VAR or GT_STORE_LCL_VAR of interest
+//    interval - The interval
+//    killMask - Registers that will be killed during the interval's lifetime
 //
-// Return Value:
-//    true iff it remains a MultiReg lclVar.
-//
-// Notes:
-//    When identifying candidates, the register allocator will only retain
-//    promoted fields of a multi-reg local as candidates if all of its fields
-//    are candidates. This is because of the added complexity of dealing with a
-//    def or use of a multi-reg lclVar when only some of the fields have liveness
-//    info.
-//    At the time we determine whether a multi-reg lclVar can still be handled
-//    as such, we've already completed Lowering, so during the build phase of
-//    LSRA we have to reset the GTF_VAR_MULTIREG flag if necessary as we visit
-//    each node.
-//
-bool LinearScan::isCandidateMultiRegLclVar(GenTreeLclVar* lclNode)
+void LinearScan::updateIntervalPreferencesForKill(Interval* interval, regMaskTP killMask)
 {
-    assert(compiler->lvaEnregMultiRegVars && lclNode->IsMultiReg());
-    LclVarDsc* varDsc = compiler->lvaGetDesc(lclNode);
-    assert(varDsc->lvPromoted);
-    bool isMultiReg = (compiler->lvaGetPromotionType(varDsc) == Compiler::PROMOTION_TYPE_INDEPENDENT);
-    if (!isMultiReg)
+    const bool       isCallKill   = ((killMask.getLow() == RBM_INT_CALLEE_TRASH) || (killMask == RBM_CALLEE_TRASH));
+    SingleTypeRegSet regsKillMask = killMask.GetRegSetForType(interval->registerType);
+
+    if (isCallKill)
     {
-        lclNode->ClearMultiReg();
+        interval->preferCalleeSave = true;
     }
-#ifdef DEBUG
-    for (unsigned int i = 0; i < varDsc->lvFieldCnt; i++)
+
+    // We are more conservative about allocating callee-saves registers to write-thru vars, since
+    // a call only requires reloading after (not spilling before). So we record (above) the fact
+    // that we'd prefer a callee-save register, but we don't update the preferences at this point.
+    // See the "heuristics for writeThru intervals" in 'buildIntervals()'.
+    if (!interval->isWriteThru || !isCallKill)
     {
-        LclVarDsc* fieldVarDsc = compiler->lvaGetDesc(varDsc->lvFieldLclStart + i);
-        assert(isCandidateVar(fieldVarDsc) == isMultiReg);
+        SingleTypeRegSet newPreferences = allRegs(interval->registerType) & (~regsKillMask);
+
+        if (newPreferences != RBM_NONE)
+        {
+            if (!interval->isWriteThru)
+            {
+                // Update the register aversion as long as this is not write-thru vars for
+                // reason mentioned above.
+                interval->registerAversion |= regsKillMask;
+            }
+            interval->updateRegisterPreferences(newPreferences);
+        }
     }
-#endif // DEBUG
-    return isMultiReg;
 }
 
 //------------------------------------------------------------------------
@@ -1273,32 +1211,11 @@ bool LinearScan::isCandidateMultiRegLclVar(GenTreeLclVar* lclNode)
 //
 bool LinearScan::checkContainedOrCandidateLclVar(GenTreeLclVar* lclNode)
 {
-    bool isCandidate;
-    bool makeContained = false;
     // We shouldn't be calling this if this node was already contained.
     assert(!lclNode->isContained());
-    // If we have a multireg local, verify that its fields are still register candidates.
-    if (lclNode->IsMultiReg())
-    {
-        // Multi-reg uses must support containment, but if we have an actual multi-reg local
-        // we don't want it to be RegOptional in fixed-use cases, so that we can ensure proper
-        // liveness modeling (e.g. if one field is in a register required by another field, in
-        // a RegOptional case we won't handle the conflict properly if we decide not to allocate).
-        isCandidate = isCandidateMultiRegLclVar(lclNode);
-        if (isCandidate)
-        {
-            assert(!lclNode->IsRegOptional());
-        }
-        else
-        {
-            makeContained = true;
-        }
-    }
-    else
-    {
-        isCandidate   = compiler->lvaGetDesc(lclNode)->lvLRACandidate;
-        makeContained = !isCandidate && lclNode->IsRegOptional();
-    }
+
+    bool isCandidate   = m_compiler->lvaGetDesc(lclNode)->lvLRACandidate;
+    bool makeContained = !isCandidate && lclNode->IsRegOptional();
     if (makeContained)
     {
         lclNode->ClearRegOptional();
@@ -1442,7 +1359,7 @@ Interval* LinearScan::getUpperVectorInterval(unsigned varIndex)
             continue;
         }
         noway_assert(interval.isUpperVector);
-        if (interval.relatedInterval->getVarIndex(compiler) == varIndex)
+        if (interval.relatedInterval->getVarIndex(m_compiler) == varIndex)
         {
             return &interval;
         }
@@ -1470,14 +1387,14 @@ void LinearScan::buildUpperVectorSaveRefPositions(GenTree*                tree,
 {
     if ((tree != nullptr) && tree->IsCall())
     {
-        if (tree->AsCall()->IsNoReturn() || compiler->fgIsThrow(tree))
+        if (tree->AsCall()->IsNoReturn() || m_compiler->fgIsThrow(tree))
         {
             // No point in having vector save/restore if the call will not return.
             return;
         }
     }
 
-    if (enregisterLocalVars && !VarSetOps::IsEmpty(compiler, largeVectorVars))
+    if (enregisterLocalVars && !VarSetOps::IsEmpty(m_compiler, largeVectorVars))
     {
         // We assume that the kill set includes at least some callee-trash registers, but
         // that it doesn't include any callee-save registers.
@@ -1493,19 +1410,20 @@ void LinearScan::buildUpperVectorSaveRefPositions(GenTree*                tree,
         //
         // This will create more UpperSave/UpperRestore RefPositions then needed, but we need to do
         // this for correctness anyway.
-        VARSET_TP bbLiveDefs(VarSetOps::Union(compiler, compiler->compCurBB->bbLiveIn, compiler->compCurBB->bbVarDef));
+        VARSET_TP bbLiveDefs(
+            VarSetOps::Union(m_compiler, m_compiler->compCurBB->bbLiveIn, m_compiler->compCurBB->bbVarDef));
 
-        VARSET_TP liveDefsLargeVectors(VarSetOps::Intersection(compiler, bbLiveDefs, largeVectorVars));
+        VARSET_TP liveDefsLargeVectors(VarSetOps::Intersection(m_compiler, bbLiveDefs, largeVectorVars));
 
         // Make sure that `liveLargeVectors` captures the currentLiveVars as well.
-        VARSET_TP liveLargeVectors(VarSetOps::Intersection(compiler, currentLiveVars, largeVectorVars));
+        VARSET_TP liveLargeVectors(VarSetOps::Intersection(m_compiler, currentLiveVars, largeVectorVars));
 
-        assert(VarSetOps::IsSubset(compiler, liveLargeVectors, liveDefsLargeVectors));
+        assert(VarSetOps::IsSubset(m_compiler, liveLargeVectors, liveDefsLargeVectors));
 
-        VarSetOps::Iter iter(compiler, liveDefsLargeVectors);
+        VarSetOps::Iter iter(m_compiler, liveDefsLargeVectors);
         unsigned        varIndex = 0;
         bool            blockAlwaysReturn =
-            compiler->compCurBB->KindIs(BBJ_THROW, BBJ_EHFINALLYRET, BBJ_EHFAULTRET, BBJ_EHFILTERRET, BBJ_EHCATCHRET);
+            m_compiler->compCurBB->KindIs(BBJ_THROW, BBJ_EHFINALLYRET, BBJ_EHFAULTRET, BBJ_EHFILTERRET, BBJ_EHCATCHRET);
 
         while (iter.NextElem(&varIndex))
         {
@@ -1517,7 +1435,7 @@ void LinearScan::buildUpperVectorSaveRefPositions(GenTree*                tree,
                                                   RBM_FLT_CALLEE_SAVED.GetFloatRegSet());
                 varInterval->isPartiallySpilled = true;
                 pos->skipSaveRestore            = blockAlwaysReturn;
-                pos->liveVarUpperSave           = VarSetOps::IsMember(compiler, liveLargeVectors, varIndex);
+                pos->liveVarUpperSave           = VarSetOps::IsMember(m_compiler, liveLargeVectors, varIndex);
 #ifdef TARGET_XARCH
                 pos->regOptional = true;
 #endif
@@ -1540,7 +1458,7 @@ void LinearScan::buildUpperVectorSaveRefPositions(GenTree*                tree,
             if (defNode->OperIs(GT_LCL_VAR))
             {
                 const GenTreeLclVar* lcl    = defNode->AsLclVar();
-                const LclVarDsc*     varDsc = compiler->lvaGetDesc(lcl);
+                const LclVarDsc*     varDsc = m_compiler->lvaGetDesc(lcl);
                 regType                     = varDsc->GetRegisterType();
             }
             else
@@ -1548,10 +1466,11 @@ void LinearScan::buildUpperVectorSaveRefPositions(GenTree*                tree,
                 const GenTreeCall*          call      = defNode->AsCall();
                 const CORINFO_CLASS_HANDLE  retClsHnd = call->gtRetClsHnd;
                 Compiler::structPassingKind howToReturnStruct;
-                regType = compiler->getReturnTypeForStruct(retClsHnd, call->GetUnmanagedCallConv(), &howToReturnStruct);
+                regType =
+                    m_compiler->getReturnTypeForStruct(retClsHnd, call->GetUnmanagedCallConv(), &howToReturnStruct);
                 if (howToReturnStruct == Compiler::SPK_ByValueAsHfa)
                 {
-                    regType = compiler->GetHfaType(retClsHnd);
+                    regType = m_compiler->GetHfaType(retClsHnd);
                 }
 #if defined(TARGET_ARM64)
                 else if (howToReturnStruct == Compiler::SPK_ByValue)
@@ -1596,7 +1515,7 @@ void LinearScan::buildUpperVectorRestoreRefPosition(
     if (lclVarInterval->isPartiallySpilled)
     {
         lclVarInterval->isPartiallySpilled = false;
-        unsigned     varIndex              = lclVarInterval->getVarIndex(compiler);
+        unsigned     varIndex              = lclVarInterval->getVarIndex(m_compiler);
         Interval*    upperVectorInterval   = getUpperVectorInterval(varIndex);
         RefPosition* savePos               = upperVectorInterval->recentRefPosition;
         if (!isUse && !savePos->liveVarUpperSave)
@@ -1677,7 +1596,7 @@ int LinearScan::ComputeOperandDstCount(GenTree* operand)
     {
         // Operands that are values and are not contained, consume all of their operands
         // and produce one or more registers.
-        return operand->GetRegisterDstCount(compiler);
+        return operand->GetRegisterDstCount();
     }
     else
     {
@@ -1728,7 +1647,7 @@ void LinearScan::buildRefPositionsForNode(GenTree* tree, LsraLocation currentLoc
     if (VERBOSE)
     {
         dumpDefList();
-        compiler->gtDispTree(tree, nullptr, nullptr, true);
+        m_compiler->gtDispTree(tree, nullptr, nullptr, true);
     }
 #endif // DEBUG
 
@@ -1739,12 +1658,12 @@ void LinearScan::buildRefPositionsForNode(GenTree* tree, LsraLocation currentLoc
         // address computation. In this case we need to check whether it is a last use.
         if (tree->IsLocal() && ((tree->gtFlags & GTF_VAR_DEATH) != 0))
         {
-            LclVarDsc* const varDsc = compiler->lvaGetDesc(tree->AsLclVarCommon());
+            LclVarDsc* const varDsc = m_compiler->lvaGetDesc(tree->AsLclVarCommon());
             if (isCandidateVar(varDsc))
             {
                 assert(varDsc->lvTracked);
                 unsigned varIndex = varDsc->lvVarIndex;
-                VarSetOps::RemoveElemD(compiler, currentLiveVars, varIndex);
+                VarSetOps::RemoveElemD(m_compiler, currentLiveVars, varIndex);
 
                 UpdatePreferencesOfDyingLocal(getIntervalForLocalVar(varIndex));
             }
@@ -1823,13 +1742,6 @@ void LinearScan::buildRefPositionsForNode(GenTree* tree, LsraLocation currentLoc
             }
         }
 
-        if (tree->OperIsPutArgSplit())
-        {
-            // While we have attempted to account for any "specialPutArg" defs above, we're only looking at RefPositions
-            // created for this node. We must be defining at least one register in the PutArgSplit, so conservatively
-            // add one less than the maximum number of registers args to 'minRegCount'.
-            minRegCount += MAX_REG_ARG - 1;
-        }
         for (refPositionMark++; refPositionMark != refPositions.end(); refPositionMark++)
         {
             RefPosition* newRefPosition    = &(*refPositionMark);
@@ -1959,7 +1871,7 @@ void LinearScan::buildPhysRegRecords()
     // callee trash and should appear at the end up the existing callee
     // trash set
 
-    if (compiler->canUseEvexEncoding())
+    if (getEvexIsSupported())
     {
         regOrderFlt     = &lsraRegOrderFltEvex[0];
         regOrderFltSize = lsraRegOrderFltEvexSize;
@@ -1984,7 +1896,7 @@ void LinearScan::buildPhysRegRecords()
 #if defined(TARGET_XARCH)
     // xarch has mask registers available when EVEX is supported
 
-    if (compiler->canUseEvexEncoding())
+    if (getEvexIsSupported())
     {
         for (unsigned int i = 0; i < lsraRegOrderMskSize; i++)
         {
@@ -2018,27 +1930,28 @@ void LinearScan::insertZeroInitRefPositions()
 {
     assert(enregisterLocalVars);
 #ifdef DEBUG
-    VARSET_TP expectedLiveVars(VarSetOps::Intersection(compiler, registerCandidateVars, compiler->fgFirstBB->bbLiveIn));
-    assert(VarSetOps::Equal(compiler, currentLiveVars, expectedLiveVars));
+    VARSET_TP expectedLiveVars(
+        VarSetOps::Intersection(m_compiler, registerCandidateVars, m_compiler->fgFirstBB->bbLiveIn));
+    assert(VarSetOps::Equal(m_compiler, currentLiveVars, expectedLiveVars));
 #endif //  DEBUG
 
     // insert defs for this, then a block boundary
 
-    VarSetOps::Iter iter(compiler, currentLiveVars);
+    VarSetOps::Iter iter(m_compiler, currentLiveVars);
     unsigned        varIndex = 0;
     while (iter.NextElem(&varIndex))
     {
-        LclVarDsc* varDsc = compiler->lvaGetDescByTrackedIndex(varIndex);
-        if (!varDsc->lvIsParam && isCandidateVar(varDsc))
+        LclVarDsc* varDsc = m_compiler->lvaGetDescByTrackedIndex(varIndex);
+        if (!varDsc->lvIsParam && !varDsc->lvIsParamRegTarget && isCandidateVar(varDsc))
         {
-            JITDUMP("V%02u was live in to first block:", compiler->lvaTrackedIndexToLclNum(varIndex));
+            JITDUMP("V%02u was live in to first block:", m_compiler->lvaTrackedIndexToLclNum(varIndex));
             Interval* interval = getIntervalForLocalVar(varIndex);
-            if (compiler->info.compInitMem || varTypeIsGC(varDsc->TypeGet()))
+            if (m_compiler->info.compInitMem || varTypeIsGC(varDsc->TypeGet()))
             {
                 varDsc->lvMustInit = true;
 
                 // OSR will handle init of locals and promoted fields thereof
-                if (compiler->lvaIsOSRLocal(compiler->lvaTrackedIndexToLclNum(varIndex)))
+                if (m_compiler->lvaIsOSRLocal(m_compiler->lvaTrackedIndexToLclNum(varIndex)))
                 {
                     JITDUMP(" will be initialized by OSR\n");
                     // setIntervalAsSpilled(interval);
@@ -2059,18 +1972,18 @@ void LinearScan::insertZeroInitRefPositions()
     }
 
     // We must also insert zero-inits for any finallyVars if they are refs or if compInitMem is true.
-    if (compiler->lvaEnregEHVars)
+    if (m_compiler->lvaEnregEHVars)
     {
-        VarSetOps::Iter iter(compiler, finallyVars);
+        VarSetOps::Iter iter(m_compiler, finallyVars);
         unsigned        varIndex = 0;
         while (iter.NextElem(&varIndex))
         {
-            LclVarDsc* varDsc = compiler->lvaGetDescByTrackedIndex(varIndex);
-            if (!varDsc->lvIsParam && isCandidateVar(varDsc))
+            LclVarDsc* varDsc = m_compiler->lvaGetDescByTrackedIndex(varIndex);
+            if (!varDsc->lvIsParam && !varDsc->lvIsParamRegTarget && isCandidateVar(varDsc))
             {
-                JITDUMP("V%02u is a finally var:", compiler->lvaTrackedIndexToLclNum(varIndex));
+                JITDUMP("V%02u is a finally var:", m_compiler->lvaTrackedIndexToLclNum(varIndex));
                 Interval* interval = getIntervalForLocalVar(varIndex);
-                if (compiler->info.compInitMem || varTypeIsGC(varDsc->TypeGet()))
+                if (m_compiler->info.compInitMem || varTypeIsGC(varDsc->TypeGet()))
                 {
                     if (interval->recentRefPosition == nullptr)
                     {
@@ -2090,110 +2003,6 @@ void LinearScan::insertZeroInitRefPositions()
                     }
                 }
             }
-        }
-    }
-}
-
-#if defined(UNIX_AMD64_ABI) || defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
-//------------------------------------------------------------------------
-// UpdateRegStateForStructArg:
-//    Sets the register state for an argument of type STRUCT.
-//    This is shared between with AMD64's SystemV systems and LoongArch64-ABI.
-//
-// Arguments:
-//    argDsc - the LclVarDsc for the argument of interest
-//
-// Notes:
-//     See Compiler::raUpdateRegStateForArg(RegState *regState, LclVarDsc *argDsc) in regalloc.cpp
-//         for how state for argument is updated for unix non-structs and Windows AMD64 structs.
-//
-void LinearScan::UpdateRegStateForStructArg(LclVarDsc* argDsc)
-{
-    assert(varTypeIsStruct(argDsc));
-    RegState* intRegState   = &compiler->codeGen->intRegState;
-    RegState* floatRegState = &compiler->codeGen->floatRegState;
-
-    if ((argDsc->GetArgReg() != REG_STK) && (argDsc->GetArgReg() != REG_NA))
-    {
-        if ((genRegMask(argDsc->GetArgReg()) & RBM_ALLFLOAT) != RBM_NONE)
-        {
-            assert((genRegMask(argDsc->GetArgReg()) & RBM_FLTARG_REGS) != RBM_NONE);
-            floatRegState->rsCalleeRegArgMaskLiveIn.AddRegNumInMask(argDsc->GetArgReg());
-        }
-        else
-        {
-            assert((genRegMask(argDsc->GetArgReg()) & fullIntArgRegMask(compiler->info.compCallConv)) != RBM_NONE);
-            intRegState->rsCalleeRegArgMaskLiveIn.AddRegNumInMask(argDsc->GetArgReg());
-        }
-    }
-
-    if ((argDsc->GetOtherArgReg() != REG_STK) && (argDsc->GetOtherArgReg() != REG_NA))
-    {
-        if (genRegMask(argDsc->GetOtherArgReg()) & (RBM_ALLFLOAT))
-        {
-            assert(genRegMask(argDsc->GetOtherArgReg()) & (RBM_FLTARG_REGS));
-            floatRegState->rsCalleeRegArgMaskLiveIn.AddRegNumInMask(argDsc->GetOtherArgReg());
-        }
-        else
-        {
-            assert((genRegMask(argDsc->GetOtherArgReg()) & fullIntArgRegMask(compiler->info.compCallConv)) != RBM_NONE);
-            intRegState->rsCalleeRegArgMaskLiveIn.AddRegNumInMask(argDsc->GetOtherArgReg());
-        }
-    }
-}
-
-#endif // defined(UNIX_AMD64_ABI) || defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
-
-//------------------------------------------------------------------------
-// updateRegStateForArg: Updates rsCalleeRegArgMaskLiveIn for the appropriate
-//    regState (either compiler->intRegState or compiler->floatRegState),
-//    with the lvArgReg on "argDsc"
-//
-// Arguments:
-//    argDsc - the argument for which the state is to be updated.
-//
-// Return Value: None
-//
-// Assumptions:
-//    The argument is live on entry to the function
-//    (or is untracked and therefore assumed live)
-//
-void LinearScan::updateRegStateForArg(LclVarDsc* argDsc)
-{
-#if defined(UNIX_AMD64_ABI) || defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
-    // For SystemV-AMD64 and LoongArch64 calls the argDsc
-    // can have 2 registers (for structs.). Handle them here.
-    if (varTypeIsStruct(argDsc))
-    {
-        UpdateRegStateForStructArg(argDsc);
-    }
-    else
-#endif // defined(UNIX_AMD64_ABI) || defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
-    {
-        RegState* intRegState   = &compiler->codeGen->intRegState;
-        RegState* floatRegState = &compiler->codeGen->floatRegState;
-        bool      isFloat       = emitter::isFloatReg(argDsc->GetArgReg());
-
-        if (argDsc->lvIsHfaRegArg())
-        {
-            isFloat = true;
-        }
-
-        if (isFloat)
-        {
-            JITDUMP("Float arg V%02u in reg %s\n", compiler->lvaGetLclNum(argDsc), getRegName(argDsc->GetArgReg()));
-            compiler->raUpdateRegStateForArg(floatRegState, argDsc);
-        }
-        else
-        {
-            JITDUMP("Int arg V%02u in reg %s\n", compiler->lvaGetLclNum(argDsc), getRegName(argDsc->GetArgReg()));
-#if FEATURE_MULTIREG_ARGS
-            if (argDsc->GetOtherArgReg() != REG_NA)
-            {
-                JITDUMP("(second half) in reg %s\n", getRegName(argDsc->GetOtherArgReg()));
-            }
-#endif // FEATURE_MULTIREG_ARGS
-            compiler->raUpdateRegStateForArg(intRegState, argDsc);
         }
     }
 }
@@ -2221,16 +2030,16 @@ void LinearScan::buildIntervals()
         printf("\n-----------------\n");
         printf("LIVENESS:\n");
         printf("-----------------\n");
-        for (BasicBlock* const block : compiler->Blocks())
+        for (BasicBlock* const block : m_compiler->Blocks())
         {
             printf(FMT_BB "\nuse: ", block->bbNum);
-            dumpConvertedVarSet(compiler, block->bbVarUse);
+            dumpConvertedVarSet(m_compiler, block->bbVarUse);
             printf("\ndef: ");
-            dumpConvertedVarSet(compiler, block->bbVarDef);
+            dumpConvertedVarSet(m_compiler, block->bbVarDef);
             printf("\n in: ");
-            dumpConvertedVarSet(compiler, block->bbLiveIn);
+            dumpConvertedVarSet(m_compiler, block->bbLiveIn);
             printf("\nout: ");
-            dumpConvertedVarSet(compiler, block->bbLiveOut);
+            dumpConvertedVarSet(m_compiler, block->bbLiveOut);
             printf("\n");
         }
     }
@@ -2252,6 +2061,15 @@ void LinearScan::buildIntervals()
     // remove the frame pointer from the masks.
     setFrameType();
 
+    // Updating lowGprRegs with final value
+#if defined(TARGET_XARCH)
+#if defined(TARGET_AMD64)
+    lowGprRegs = (availableIntRegs & RBM_LOWINT.GetIntRegSet());
+#else
+    lowGprRegs = availableIntRegs;
+#endif // TARGET_AMD64
+#endif // TARGET_XARCH
+
     DBEXEC(VERBOSE, TupleStyleDump(LSRA_DUMP_PRE));
 
     // second part:
@@ -2262,7 +2080,7 @@ void LinearScan::buildIntervals()
     // Previously, the block sequencing was done for the (formerly separate) Build pass,
     // and the curBBNum was left as the last block sequenced. This block was then used to set the
     // weight for the entry (ParamDef) RefPositions. It would be logical to set this to the
-    // normalized entry weight (compiler->fgCalledCount), but that results in a net regression.
+    // normalized entry weight (m_compiler->fgCalledCount), but that results in a net regression.
     if (!blockSequencingDone)
     {
         setBlockSequence();
@@ -2272,44 +2090,67 @@ void LinearScan::buildIntervals()
     // Assign these RefPositions to the (nonexistent) BB0.
     curBBNum = 0;
 
-    RegState* intRegState                   = &compiler->codeGen->intRegState;
-    RegState* floatRegState                 = &compiler->codeGen->floatRegState;
-    intRegState->rsCalleeRegArgMaskLiveIn   = RBM_NONE;
-    floatRegState->rsCalleeRegArgMaskLiveIn = RBM_NONE;
-    regsInUseThisLocation                   = RBM_NONE;
-    regsInUseNextLocation                   = RBM_NONE;
+    regMaskTP* calleeRegArgMaskLiveIn = &m_compiler->codeGen->calleeRegArgMaskLiveIn;
+    *calleeRegArgMaskLiveIn           = RBM_NONE;
+    regsInUseThisLocation             = RBM_NONE;
+    regsInUseNextLocation             = RBM_NONE;
 
-#ifdef SWIFT_SUPPORT
-    if (compiler->info.compCallConv == CorInfoCallConvExtension::Swift)
+    // Compute live incoming parameter registers. The liveness is based on the
+    // locals we are expecting to store the registers into in the prolog.
+    for (unsigned lclNum = 0; lclNum < m_compiler->info.compArgsCount; lclNum++)
     {
-        for (unsigned lclNum = 0; lclNum < compiler->info.compArgsCount; lclNum++)
+        LclVarDsc*                   lcl     = m_compiler->lvaGetDesc(lclNum);
+        const ABIPassingInformation& abiInfo = m_compiler->lvaGetParameterABIInfo(lclNum);
+        for (const ABIPassingSegment& seg : abiInfo.Segments())
         {
-            LclVarDsc* argDsc = compiler->lvaGetDesc(lclNum);
-
-            if ((argDsc->lvRefCnt() == 0) && !compiler->opts.compDbgCode)
+            if (!seg.IsPassedInRegister())
             {
                 continue;
             }
 
-            const ABIPassingInformation& abiInfo = compiler->lvaGetParameterABIInfo(lclNum);
-            for (unsigned i = 0; i < abiInfo.NumSegments; i++)
+            const ParameterRegisterLocalMapping* mapping =
+                m_compiler->FindParameterRegisterLocalMappingByRegister(seg.GetRegister());
+
+            bool isParameterLive = !lcl->lvTracked || m_compiler->compJmpOpUsed || (lcl->lvRefCnt() != 0);
+            bool isLive;
+            if (mapping != nullptr)
             {
-                const ABIPassingSegment& seg = abiInfo.Segment(i);
-                if (seg.IsPassedInRegister())
+                LclVarDsc* mappedLcl = m_compiler->lvaGetDesc(mapping->LclNum);
+                bool       isMappedLclLive =
+                    !mappedLcl->lvTracked || m_compiler->compJmpOpUsed || (mappedLcl->lvRefCnt() != 0);
+                if (mappedLcl->lvIsStructField)
                 {
-                    RegState* regState = genIsValidFloatReg(seg.GetRegister()) ? floatRegState : intRegState;
-                    regState->rsCalleeRegArgMaskLiveIn |= seg.GetRegisterMask();
+                    // Struct fields are not saved into their parameter local
+                    isLive = isMappedLclLive;
                 }
+                else
+                {
+                    isLive = isParameterLive || isMappedLclLive;
+                }
+            }
+            else
+            {
+                isLive = isParameterLive;
+            }
+
+            JITDUMP("Arg V%02u is %s in reg %s\n", mapping != nullptr ? mapping->LclNum : lclNum,
+                    isLive ? "live" : "dead", getRegName(seg.GetRegister()));
+
+            if (isLive)
+            {
+                *calleeRegArgMaskLiveIn |= seg.GetRegisterMask();
             }
         }
     }
-#endif
 
-    for (unsigned int varIndex = 0; varIndex < compiler->lvaTrackedCount; varIndex++)
+    // Now build initial definitions for all parameters, preferring their ABI
+    // register if passed in one.
+    for (unsigned int varIndex = 0; varIndex < m_compiler->lvaTrackedCount; varIndex++)
     {
-        LclVarDsc* argDsc = compiler->lvaGetDescByTrackedIndex(varIndex);
+        unsigned   lclNum = m_compiler->lvaTrackedIndexToLclNum(varIndex);
+        LclVarDsc* lclDsc = m_compiler->lvaGetDesc(lclNum);
 
-        if (!argDsc->lvIsParam)
+        if (!isCandidateVar(lclDsc))
         {
             continue;
         }
@@ -2320,82 +2161,58 @@ void LinearScan::buildIntervals()
         // Use lvRefCnt instead of checking bbLiveIn because if it's volatile we
         // won't have done dataflow on it, but it needs to be marked as live-in so
         // it will get saved in the prolog.
-        if (!compiler->compJmpOpUsed && argDsc->lvRefCnt() == 0 && !compiler->opts.compDbgCode)
+        if (!m_compiler->compJmpOpUsed && (lclDsc->lvRefCnt() == 0) && !m_compiler->opts.compDbgCode)
         {
             continue;
         }
 
-        if (argDsc->lvIsRegArg)
+        regNumber paramReg = REG_NA;
+        if (lclDsc->lvIsParamRegTarget)
         {
-            updateRegStateForArg(argDsc);
+            // Prefer the first ABI register.
+            const ParameterRegisterLocalMapping* mapping =
+                m_compiler->FindParameterRegisterLocalMappingByLocal(lclNum, 0);
+            assert(mapping != nullptr);
+            paramReg = mapping->RegisterSegment->GetRegister();
         }
-
-        if (isCandidateVar(argDsc))
+        else if (lclDsc->lvIsParam)
         {
-            buildInitialParamDef(argDsc, argDsc->lvIsRegArg ? argDsc->GetArgReg() : REG_NA);
-        }
-        else if (argDsc->lvPromoted)
-        {
-            for (unsigned fieldVarNum = argDsc->lvFieldLclStart;
-                 fieldVarNum < argDsc->lvFieldLclStart + argDsc->lvFieldCnt; ++fieldVarNum)
+            if (m_compiler->opts.IsOSR())
             {
-                const LclVarDsc* fieldVarDsc = compiler->lvaGetDesc(fieldVarNum);
-                if (fieldVarDsc->lvLRACandidate)
+                // Fall through with no preferred register since parameter are
+                // not passed in registers for OSR
+            }
+            else if (lclDsc->lvIsStructField)
+            {
+                // All fields passed in registers should be assigned via the
+                // lvIsParamRegTarget mechanism, so this must be a stack
+                // argument.
+                assert(!m_compiler->lvaGetParameterABIInfo(lclDsc->lvParentLcl).HasAnyRegisterSegment());
+
+                // Fall through with paramReg == REG_NA
+            }
+            else
+            {
+                // Enregisterable parameter, may or may not be a stack arg.
+                // Prefer the first register if there is one.
+                const ABIPassingInformation& abiInfo = m_compiler->lvaGetParameterABIInfo(lclNum);
+                for (const ABIPassingSegment& seg : abiInfo.Segments())
                 {
-                    assert(fieldVarDsc->lvTracked);
-                    buildInitialParamDef(fieldVarDsc, REG_NA);
+                    if (seg.IsPassedInRegister())
+                    {
+                        paramReg = seg.GetRegister();
+                        break;
+                    }
                 }
             }
         }
         else
         {
-            // We can overwrite the register (i.e. codegen saves it on entry)
-            assert(argDsc->lvRefCnt() == 0 || !argDsc->lvIsRegArg || argDsc->lvDoNotEnregister ||
-                   !argDsc->lvLRACandidate || (varTypeIsFloating(argDsc->TypeGet()) && compiler->opts.compDbgCode));
+            // Not a parameter or target of a parameter register
+            continue;
         }
-    }
 
-    // Now set up the reg state for the non-tracked args
-    // (We do this here because we want to generate the ParamDef RefPositions in tracked
-    // order, so that loop doesn't hit the non-tracked args)
-
-    for (unsigned argNum = 0; argNum < compiler->info.compArgsCount; argNum++)
-    {
-        LclVarDsc* argDsc = compiler->lvaGetDesc(argNum);
-
-        if (argDsc->lvPromoted)
-        {
-            for (unsigned fieldVarNum = argDsc->lvFieldLclStart;
-                 fieldVarNum < argDsc->lvFieldLclStart + argDsc->lvFieldCnt; ++fieldVarNum)
-            {
-                LclVarDsc* fieldVarDsc = compiler->lvaGetDesc(fieldVarNum);
-                noway_assert(fieldVarDsc->lvIsParam);
-                if (!fieldVarDsc->lvTracked && fieldVarDsc->lvIsRegArg)
-                {
-                    updateRegStateForArg(fieldVarDsc);
-                }
-            }
-        }
-        else
-        {
-            noway_assert(argDsc->lvIsParam);
-            if (!argDsc->lvTracked && argDsc->lvIsRegArg)
-            {
-                updateRegStateForArg(argDsc);
-            }
-        }
-    }
-
-    // If there is a secret stub param, it is also live in
-    if (compiler->info.compPublishStubParam)
-    {
-        intRegState->rsCalleeRegArgMaskLiveIn.AddGprRegs(RBM_SECRET_STUB_PARAM.GetIntRegSet());
-
-        LclVarDsc* stubParamDsc = compiler->lvaGetDesc(compiler->lvaStubArgumentVar);
-        if (isCandidateVar(stubParamDsc))
-        {
-            buildInitialParamDef(stubParamDsc, REG_SECRET_STUB_PARAM);
-        }
+        buildInitialParamDef(lclDsc, paramReg);
     }
 
 #ifdef DEBUG
@@ -2408,36 +2225,35 @@ void LinearScan::buildIntervals()
     numPlacedArgLocals = 0;
     placedArgRegs      = RBM_NONE;
 
-    BasicBlock* predBlock = nullptr;
     BasicBlock* prevBlock = nullptr;
 
     // Initialize currentLiveVars to the empty set.  We will set it to the current
     // live-in at the entry to each block (this will include the incoming args on
     // the first block).
-    VarSetOps::AssignNoCopy(compiler, currentLiveVars, VarSetOps::MakeEmpty(compiler));
+    VarSetOps::AssignNoCopy(m_compiler, currentLiveVars, VarSetOps::MakeEmpty(m_compiler));
 
     for (block = startBlockSequence(); block != nullptr; block = moveToNextBlock())
     {
         JITDUMP("\nNEW BLOCK " FMT_BB "\n", block->bbNum);
-        compiler->compCurBB = block;
-
-        bool predBlockIsAllocated = false;
-        predBlock                 = findPredBlockForLiveIn(block, prevBlock DEBUGARG(&predBlockIsAllocated));
-        if (predBlock != nullptr)
-        {
-            JITDUMP("\n\nSetting " FMT_BB " as the predecessor for determining incoming variable registers of " FMT_BB
-                    "\n",
-                    predBlock->bbNum, block->bbNum);
-            assert(predBlock->bbNum <= bbNumMaxBeforeResolution);
-            blockInfo[block->bbNum].predBBNum = predBlock->bbNum;
-        }
+        m_compiler->compCurBB = block;
 
         if (localVarsEnregistered)
         {
-            VarSetOps::AssignNoCopy(compiler, currentLiveVars,
-                                    VarSetOps::Intersection(compiler, registerCandidateVars, block->bbLiveIn));
+            needToKillFloatRegs                    = m_compiler->compFloatingPointUsed;
+            bool              predBlockIsAllocated = false;
+            BasicBlock* const predBlock = findPredBlockForLiveIn(block, prevBlock DEBUGARG(&predBlockIsAllocated));
+            if (predBlock != nullptr)
+            {
+                JITDUMP("\n\nSetting " FMT_BB
+                        " as the predecessor for determining incoming variable registers of " FMT_BB "\n",
+                        predBlock->bbNum, block->bbNum);
+                assert(predBlock->bbNum <= bbNumMaxBeforeResolution);
+                blockInfo[block->bbNum].predBBNum = predBlock->bbNum;
+            }
+            VarSetOps::AssignNoCopy(m_compiler, currentLiveVars,
+                                    VarSetOps::Intersection(m_compiler, registerCandidateVars, block->bbLiveIn));
 
-            if (block == compiler->fgFirstBB)
+            if (block == m_compiler->fgFirstBB)
             {
                 insertZeroInitRefPositions();
                 // The first real location is at 1; 0 is for the entry.
@@ -2456,32 +2272,32 @@ void LinearScan::buildIntervals()
             if (!blockInfo[block->bbNum].hasEHBoundaryIn)
             {
                 // Any lclVars live-in on a non-EH boundary edge are resolution candidates.
-                VarSetOps::UnionD(compiler, resolutionCandidateVars, currentLiveVars);
+                VarSetOps::UnionD(m_compiler, resolutionCandidateVars, currentLiveVars);
 
-                if (block != compiler->fgFirstBB)
+                if (block != m_compiler->fgFirstBB)
                 {
-                    VARSET_TP newLiveIn(VarSetOps::MakeCopy(compiler, currentLiveVars));
+                    VARSET_TP newLiveIn(VarSetOps::MakeCopy(m_compiler, currentLiveVars));
                     if (predBlock != nullptr)
                     {
                         // Compute set difference: newLiveIn = currentLiveVars - predBlock->bbLiveOut
-                        VarSetOps::DiffD(compiler, newLiveIn, predBlock->bbLiveOut);
+                        VarSetOps::DiffD(m_compiler, newLiveIn, predBlock->bbLiveOut);
                     }
                     // Don't create dummy defs for EH vars; we'll load them from the stack as/when needed.
-                    VarSetOps::DiffD(compiler, newLiveIn, exceptVars);
+                    VarSetOps::DiffD(m_compiler, newLiveIn, exceptVars);
 
                     // Create dummy def RefPositions
 
-                    if (!VarSetOps::IsEmpty(compiler, newLiveIn))
+                    if (!VarSetOps::IsEmpty(m_compiler, newLiveIn))
                     {
                         // If we are using locations from a predecessor, we should never require DummyDefs.
                         assert(!predBlockIsAllocated);
                         JITDUMP("Creating dummy definitions\n");
-                        VarSetOps::Iter iter(compiler, newLiveIn);
+                        VarSetOps::Iter iter(m_compiler, newLiveIn);
                         unsigned        varIndex = 0;
                         while (iter.NextElem(&varIndex))
                         {
                             // Add a dummyDef for any candidate vars that are in the "newLiveIn" set.
-                            LclVarDsc* varDsc = compiler->lvaGetDescByTrackedIndex(varIndex);
+                            LclVarDsc* varDsc = m_compiler->lvaGetDescByTrackedIndex(varIndex);
                             assert(isCandidateVar(varDsc));
                             Interval*    interval = getIntervalForLocalVar(varIndex);
                             RefPosition* pos      = newRefPosition(interval, currentLoc, RefTypeDummyDef, nullptr,
@@ -2492,6 +2308,11 @@ void LinearScan::buildIntervals()
                     }
                 }
             }
+        }
+        else
+        {
+            // If state isn't live across blocks, set FP register kill switch per block.
+            needToKillFloatRegs = false;
         }
 
         // Add a dummy RefPosition to mark the block boundary.
@@ -2525,9 +2346,14 @@ void LinearScan::buildIntervals()
         // do that in the prolog. We handle registers in the prolog and the
         // stack args in the scratch BB that we have ensured exists. The
         // handling clobbers REG_SCRATCH, so kill it here.
-        if ((block == compiler->fgFirstBB) && compiler->lvaHasAnySwiftStackParamToReassemble())
+        bool prologUsesScratchReg = m_compiler->lvaHasAnySwiftStackParamToReassemble();
+#ifdef TARGET_X86
+        // On x86, CodeGen::genFnProlog does a varargs preprocessing that uses
+        // the scratch register.
+        prologUsesScratchReg |= m_compiler->info.compIsVarArgs;
+#endif
+        if ((block == m_compiler->fgFirstBB) && prologUsesScratchReg)
         {
-            assert(compiler->fgFirstBBisScratch());
             addKillForRegs(genRegMask(REG_SCRATCH), currentLoc + 1);
             currentLoc += 2;
         }
@@ -2535,29 +2361,41 @@ void LinearScan::buildIntervals()
         // For frame poisoning we generate code into scratch BB right after prolog since
         // otherwise the prolog might become too large. In this case we will put the poison immediate
         // into the scratch register, so it will be killed here.
-        if (compiler->compShouldPoisonFrame() && (block == compiler->fgFirstBB))
+        if (m_compiler->compShouldPoisonFrame() && (block == m_compiler->fgFirstBB))
         {
-            assert(compiler->fgFirstBBisScratch());
             regMaskTP killed;
 #if defined(TARGET_XARCH)
             // Poisoning uses EAX for small vars and rep stosd that kills edi, ecx and eax for large vars.
             killed = RBM_EDI | RBM_ECX | RBM_EAX;
 #else
             // Poisoning uses REG_SCRATCH for small vars and memset helper for big vars.
-            killed = compiler->compHelperCallKillSet(CORINFO_HELP_NATIVE_MEMSET);
+            killed = m_compiler->compHelperCallKillSet(CORINFO_HELP_NATIVE_MEMSET);
             killed.AddRegNumInMask(REG_SCRATCH);
 #endif
             addKillForRegs(killed, currentLoc + 1);
             currentLoc += 2;
         }
 
+#ifdef TARGET_ARM64
+        if (m_compiler->compUsesUnknownSizeFrame && (block == m_compiler->fgFirstBB))
+        {
+            regMaskTP killed = RBM_NONE;
+            killed.AddRegNumInMask(REG_SCRATCH);
+            killed.AddRegNumInMask(REG_SCRATCH_V);
+            killed.AddRegNumInMask(REG_SCRATCH_P);
+
+            addKillForRegs(killed, currentLoc + 1);
+            currentLoc += 2;
+        }
+#endif
+
         LIR::Range& blockRange = LIR::AsRange(block);
         for (GenTree* node : blockRange)
         {
             // We increment the location of each tree node by 2 so that the node definition, if any,
             // is at a new location and doesn't interfere with the uses.
-            // For multi-reg local stores, the 'BuildMultiRegStoreLoc' method will further increment the
-            // location by 2 for each destination register beyond the first.
+            // For multi-reg local stores, 'BuildStoreLclVars' will further
+            // increment the location by 2 for each destination register beyond the first.
 
 #ifdef DEBUG
             node->gtSeqNum = currentLoc;
@@ -2578,13 +2416,30 @@ void LinearScan::buildIntervals()
             currentLoc += 2;
         }
 
+        if (m_compiler->getNeedsGSSecurityCookie() && block->KindIs(BBJ_RETURN))
+        {
+            // The cookie check will kill some registers that it is using.
+            // Model this to ensure values that are kept live throughout the
+            // method are properly made available.
+            bool         isTailCall   = block->HasFlag(BBF_HAS_JMP);
+            GenTreeCall* tailCallNode = nullptr;
+            if (isTailCall && block->lastNode()->OperIs(GT_CALL))
+            {
+                tailCallNode = block->lastNode()->AsCall();
+                assert(tailCallNode->IsFastTailCall());
+            }
+
+            addKillForRegs(m_compiler->codeGen->genGetGSCookieTempRegs(isTailCall, tailCallNode), currentLoc + 1);
+            currentLoc += 2;
+        }
+
         if (localVarsEnregistered)
         {
 #if FEATURE_PARTIAL_SIMD_CALLEE_SAVE
             // At the end of each block, create upperVectorRestores for any largeVectorVars that may be
             // partiallySpilled (during the build phase all intervals will be marked isPartiallySpilled if
             // they *may) be partially spilled at any point.
-            VarSetOps::Iter largeVectorVarsIter(compiler, largeVectorVars);
+            VarSetOps::Iter largeVectorVarsIter(m_compiler, largeVectorVars);
             unsigned        largeVectorVarIndex = 0;
             while (largeVectorVarsIter.NextElem(&largeVectorVarIndex))
             {
@@ -2620,37 +2475,37 @@ void LinearScan::buildIntervals()
             // Note that a block ending with GT_JMP has no successors and hence the variables
             // for which dummy use ref positions are added are arguments of the method.
 
-            VARSET_TP expUseSet(VarSetOps::MakeCopy(compiler, block->bbLiveOut));
-            VarSetOps::IntersectionD(compiler, expUseSet, registerCandidateVars);
+            VARSET_TP expUseSet(VarSetOps::MakeCopy(m_compiler, block->bbLiveOut));
+            VarSetOps::IntersectionD(m_compiler, expUseSet, registerCandidateVars);
             BasicBlock* nextBlock = getNextBlock();
             if (nextBlock != nullptr)
             {
-                VarSetOps::DiffD(compiler, expUseSet, nextBlock->bbLiveIn);
+                VarSetOps::DiffD(m_compiler, expUseSet, nextBlock->bbLiveIn);
             }
 
-            block->VisitAllSuccs(compiler, [=, &expUseSet](BasicBlock* succ) {
-                if (VarSetOps::IsEmpty(compiler, expUseSet))
+            block->VisitAllSuccs(m_compiler, [=, &expUseSet](BasicBlock* succ) {
+                if (VarSetOps::IsEmpty(m_compiler, expUseSet))
                 {
                     return BasicBlockVisit::Abort;
                 }
 
                 if (!isBlockVisited(succ))
                 {
-                    VarSetOps::DiffD(compiler, expUseSet, succ->bbLiveIn);
+                    VarSetOps::DiffD(m_compiler, expUseSet, succ->bbLiveIn);
                 }
 
                 return BasicBlockVisit::Continue;
             });
 
-            if (!VarSetOps::IsEmpty(compiler, expUseSet))
+            if (!VarSetOps::IsEmpty(m_compiler, expUseSet))
             {
                 JITDUMP("Exposed uses:\n");
-                VarSetOps::Iter iter(compiler, expUseSet);
+                VarSetOps::Iter iter(m_compiler, expUseSet);
                 unsigned        varIndex = 0;
                 while (iter.NextElem(&varIndex))
                 {
-                    unsigned         varNum = compiler->lvaTrackedToVarNum[varIndex];
-                    const LclVarDsc* varDsc = compiler->lvaGetDesc(varNum);
+                    unsigned         varNum = m_compiler->lvaTrackedToVarNum[varIndex];
+                    const LclVarDsc* varDsc = m_compiler->lvaGetDesc(varNum);
                     assert(isCandidateVar(varDsc));
                     Interval*    interval = getIntervalForLocalVar(varIndex);
                     RefPosition* pos =
@@ -2660,13 +2515,13 @@ void LinearScan::buildIntervals()
             }
 
             // Clear the "last use" flag on any vars that are live-out from this block.
-            VARSET_TP       bbLiveDefs(VarSetOps::Intersection(compiler, registerCandidateVars, block->bbLiveOut));
-            VarSetOps::Iter iter(compiler, bbLiveDefs);
+            VARSET_TP       bbLiveDefs(VarSetOps::Intersection(m_compiler, registerCandidateVars, block->bbLiveOut));
+            VarSetOps::Iter iter(m_compiler, bbLiveDefs);
             unsigned        varIndex = 0;
             while (iter.NextElem(&varIndex))
             {
-                unsigned         varNum = compiler->lvaTrackedToVarNum[varIndex];
-                LclVarDsc* const varDsc = compiler->lvaGetDesc(varNum);
+                unsigned         varNum = m_compiler->lvaTrackedToVarNum[varIndex];
+                LclVarDsc* const varDsc = m_compiler->lvaGetDesc(varNum);
                 assert(isCandidateVar(varDsc));
                 RefPosition* const lastRP = getIntervalForLocalVar(varIndex)->lastRefPosition;
                 // We should be able to assert that lastRP is non-null if it is live-out, but sometimes liveness
@@ -2683,9 +2538,9 @@ void LinearScan::buildIntervals()
             if (VERBOSE)
             {
                 printf("use: ");
-                dumpConvertedVarSet(compiler, block->bbVarUse);
+                dumpConvertedVarSet(m_compiler, block->bbVarUse);
                 printf("\ndef: ");
-                dumpConvertedVarSet(compiler, block->bbVarDef);
+                dumpConvertedVarSet(m_compiler, block->bbVarDef);
                 printf("\n");
             }
 #endif // DEBUG
@@ -2706,12 +2561,12 @@ void LinearScan::buildIntervals()
 
     if (localVarsEnregistered)
     {
-        if (compiler->lvaKeepAliveAndReportThis())
+        if (m_compiler->lvaKeepAliveAndReportThis())
         {
             // If we need to KeepAliveAndReportThis, add a dummy exposed use of it at the end
-            unsigned keepAliveVarNum = compiler->info.compThisArg;
-            assert(compiler->info.compIsStatic == false);
-            const LclVarDsc* varDsc = compiler->lvaGetDesc(keepAliveVarNum);
+            unsigned keepAliveVarNum = m_compiler->info.compThisArg;
+            assert(m_compiler->info.compIsStatic == false);
+            const LclVarDsc* varDsc = m_compiler->lvaGetDesc(keepAliveVarNum);
             if (isCandidateVar(varDsc))
             {
                 JITDUMP("Adding exposed use of this, for lvaKeepAliveAndReportThis\n");
@@ -2722,14 +2577,14 @@ void LinearScan::buildIntervals()
             }
         }
         // Adjust heuristics for writeThru intervals.
-        if (compiler->compHndBBtabCount > 0)
+        if (m_compiler->compHndBBtabCount > 0)
         {
-            VarSetOps::Iter iter(compiler, exceptVars);
+            VarSetOps::Iter iter(m_compiler, exceptVars);
             unsigned        varIndex = 0;
             while (iter.NextElem(&varIndex))
             {
-                unsigned   varNum   = compiler->lvaTrackedToVarNum[varIndex];
-                LclVarDsc* varDsc   = compiler->lvaGetDesc(varNum);
+                unsigned   varNum   = m_compiler->lvaTrackedToVarNum[varIndex];
+                LclVarDsc* varDsc   = m_compiler->lvaGetDesc(varNum);
                 Interval*  interval = getIntervalForLocalVar(varIndex);
                 assert(interval->isWriteThru);
                 weight_t weight = varDsc->lvRefCntWtd();
@@ -2767,16 +2622,14 @@ void LinearScan::buildIntervals()
                     {
                         calleeSaveCount = CNT_CALLEE_ENREG;
                     }
-#if defined(TARGET_XARCH) && defined(FEATURE_SIMD)
                     else if (varTypeUsesMaskReg(interval->registerType))
                     {
-                        calleeSaveCount = CNT_CALLEE_SAVED_MASK;
+                        calleeSaveCount = CNT_CALLEE_ENREG_MASK;
                     }
-#endif // TARGET_XARCH && FEATURE_SIMD
                     else
                     {
                         assert(varTypeUsesFloatReg(interval->registerType));
-                        calleeSaveCount = CNT_CALLEE_SAVED_FLOAT;
+                        calleeSaveCount = CNT_CALLEE_ENREG_FLOAT;
                     }
 
                     if ((weight <= (BB_UNITY_WEIGHT * 7)) || varDsc->lvVarIndex >= calleeSaveCount)
@@ -2797,9 +2650,9 @@ void LinearScan::buildIntervals()
 #ifdef DEBUG
         if (getLsraExtendLifeTimes())
         {
-            for (unsigned lclNum = 0; lclNum < compiler->lvaCount; lclNum++)
+            for (unsigned lclNum = 0; lclNum < m_compiler->lvaCount; lclNum++)
             {
-                LclVarDsc* varDsc = compiler->lvaGetDesc(lclNum);
+                LclVarDsc* varDsc = m_compiler->lvaGetDesc(lclNum);
                 if (varDsc->lvLRACandidate)
                 {
                     JITDUMP("Adding exposed use of V%02u for LsraExtendLifetimes\n", lclNum);
@@ -2816,12 +2669,12 @@ void LinearScan::buildIntervals()
     // If the last block has successors, create a RefTypeBB to record
     // what's live
 
-    if (prevBlock->NumSucc(compiler) > 0)
+    if (prevBlock->NumSucc() > 0)
     {
         RefPosition* pos = newRefPosition((Interval*)nullptr, currentLoc, RefTypeBB, nullptr, RBM_NONE);
     }
 
-    needNonIntegerRegisters |= compiler->compFloatingPointUsed;
+    needNonIntegerRegisters |= m_compiler->compFloatingPointUsed;
     if (!needNonIntegerRegisters)
     {
         availableRegCount = REG_INT_COUNT;
@@ -2851,7 +2704,7 @@ void LinearScan::buildIntervals()
 
 #ifdef DEBUG
     // Make sure we don't have any blocks that were not visited
-    for (BasicBlock* const block : compiler->Blocks())
+    for (BasicBlock* const block : m_compiler->Blocks())
     {
         assert(isBlockVisited(block));
     }
@@ -2905,13 +2758,13 @@ void LinearScan::buildInitialParamDef(const LclVarDsc* varDsc, regNumber paramRe
 void LinearScan::stressSetRandomParameterPreferences()
 {
     CLRRandom rng;
-    rng.Init(compiler->info.compMethodHash());
-    regMaskTP intRegs   = compiler->codeGen->intRegState.rsCalleeRegArgMaskLiveIn;
-    regMaskTP floatRegs = compiler->codeGen->floatRegState.rsCalleeRegArgMaskLiveIn;
+    rng.Init(m_compiler->info.compMethodHash());
+    regMaskTP intRegs   = m_compiler->codeGen->calleeRegArgMaskLiveIn & RBM_ALLINT;
+    regMaskTP floatRegs = m_compiler->codeGen->calleeRegArgMaskLiveIn & RBM_ALLFLOAT;
 
-    for (unsigned int varIndex = 0; varIndex < compiler->lvaTrackedCount; varIndex++)
+    for (unsigned int varIndex = 0; varIndex < m_compiler->lvaTrackedCount; varIndex++)
     {
-        LclVarDsc* argDsc = compiler->lvaGetDescByTrackedIndex(varIndex);
+        LclVarDsc* argDsc = m_compiler->lvaGetDescByTrackedIndex(varIndex);
 
         if (!argDsc->lvIsParam || !isCandidateVar(argDsc))
         {
@@ -2967,9 +2820,9 @@ void LinearScan::validateIntervals()
         JITDUMP("REFPOSITIONS DURING VALIDATE INTERVALS (RefPositions per interval)\n");
         JITDUMP("------------\n\n");
 
-        for (unsigned i = 0; i < compiler->lvaTrackedCount; i++)
+        for (unsigned i = 0; i < m_compiler->lvaTrackedCount; i++)
         {
-            if (!compiler->lvaGetDescByTrackedIndex(i)->lvLRACandidate)
+            if (!m_compiler->lvaGetDescByTrackedIndex(i)->lvLRACandidate)
             {
                 continue;
             }
@@ -2989,9 +2842,9 @@ void LinearScan::validateIntervals()
                 {
                     if (!ref->lastUse)
                     {
-                        if (compiler->info.compMethodName != nullptr)
+                        if (m_compiler->info.compMethodName != nullptr)
                         {
-                            JITDUMP("%s: ", compiler->info.compMethodName);
+                            JITDUMP("%s: ", m_compiler->info.compMethodName);
                         }
                         JITDUMP("LocalVar V%02u: undefined use at %u\n", interval->varNum, ref->nodeLocation);
                         assert(false);
@@ -3091,7 +2944,8 @@ RefPosition* LinearScan::BuildDef(GenTree* tree, SingleTypeRegSet dstCandidates,
 
     if (!varTypeUsesIntReg(type))
     {
-        compiler->compFloatingPointUsed = true;
+        m_compiler->compFloatingPointUsed = true;
+        needToKillFloatRegs               = true;
     }
 
     Interval* interval = newInterval(type);
@@ -3139,6 +2993,7 @@ RefPosition* LinearScan::BuildDef(GenTree* tree, SingleTypeRegSet dstCandidates,
 #ifndef TARGET_ARM
     setTgtPref(interval, tgtPrefUse);
     setTgtPref(interval, tgtPrefUse2);
+    setTgtPref(interval, tgtPrefUse3);
 #endif // !TARGET_ARM
 
 #if FEATURE_PARTIAL_SIMD_CALLEE_SAVE
@@ -3183,19 +3038,6 @@ int LinearScan::BuildCallArgUses(GenTreeCall* call)
         }
 #endif
 
-#if FEATURE_ARG_SPLIT
-        if (argNode->OperIs(GT_PUTARG_SPLIT))
-        {
-            unsigned regCount = argNode->AsPutArgSplit()->gtNumRegs;
-            for (unsigned int i = 0; i < regCount; i++)
-            {
-                BuildUse(argNode, genSingleTypeRegMask(argNode->AsPutArgSplit()->GetRegNumByIdx(i)), i);
-            }
-            srcCount += regCount;
-            continue;
-        }
-#endif
-
         // Each register argument corresponds to one source.
         if (argNode->OperIsPutArgReg())
         {
@@ -3204,7 +3046,7 @@ int LinearScan::BuildCallArgUses(GenTreeCall* call)
             continue;
         }
 
-        assert(!arg.NewAbiInfo.HasAnyRegisterSegment());
+        assert(!arg.AbiInfo.HasAnyRegisterSegment());
         assert(argNode->OperIs(GT_PUTARG_STK));
     }
 
@@ -3436,7 +3278,7 @@ void LinearScan::BuildCallDefsWithKills(GenTree* tree, int dstCount, regMaskTP d
 //
 void LinearScan::UpdatePreferencesOfDyingLocal(Interval* interval)
 {
-    assert(!VarSetOps::IsMember(compiler, currentLiveVars, interval->getVarIndex(compiler)));
+    assert(!VarSetOps::IsMember(m_compiler, currentLiveVars, interval->getVarIndex(m_compiler)));
 
     // If we see a use of a local between placing a register and a call then we
     // want to update that local's preferences to exclude the "placed" register.
@@ -3462,7 +3304,7 @@ void LinearScan::UpdatePreferencesOfDyingLocal(Interval* interval)
     // Find the registers that we should remove from the preference set because
     // they are occupied with argument values.
     regMaskTP unpref   = placedArgRegs;
-    unsigned  varIndex = interval->getVarIndex(compiler);
+    unsigned  varIndex = interval->getVarIndex(m_compiler);
     for (size_t i = 0; i < numPlacedArgLocals; i++)
     {
         if (placedArgLocals[i].VarIndex == varIndex)
@@ -3479,8 +3321,8 @@ void LinearScan::UpdatePreferencesOfDyingLocal(Interval* interval)
         if (VERBOSE)
         {
             printf("Last use of V%02u between PUTARG and CALL. Removing occupied arg regs from preferences: ",
-                   compiler->lvaTrackedIndexToLclNum(varIndex));
-            compiler->dumpRegMask(unpref);
+                   m_compiler->lvaTrackedIndexToLclNum(varIndex));
+            m_compiler->dumpRegMask(unpref);
             printf("\n");
         }
 #endif
@@ -3529,23 +3371,9 @@ RefPosition* LinearScan::BuildUse(GenTree* operand, SingleTypeRegSet candidates,
         // we can update currentLiveVars at the same place that we create the RefPosition.
         if ((operand->gtFlags & GTF_VAR_DEATH) != 0)
         {
-            unsigned varIndex = interval->getVarIndex(compiler);
-            VarSetOps::RemoveElemD(compiler, currentLiveVars, varIndex);
+            unsigned varIndex = interval->getVarIndex(m_compiler);
+            VarSetOps::RemoveElemD(m_compiler, currentLiveVars, varIndex);
             UpdatePreferencesOfDyingLocal(interval);
-        }
-#if FEATURE_PARTIAL_SIMD_CALLEE_SAVE
-        buildUpperVectorRestoreRefPosition(interval, currentLoc, operand, true, (unsigned)multiRegIdx);
-#endif
-    }
-    else if (operand->IsMultiRegLclVar())
-    {
-        assert(compiler->lvaEnregMultiRegVars);
-        LclVarDsc* varDsc      = compiler->lvaGetDesc(operand->AsLclVar());
-        LclVarDsc* fieldVarDsc = compiler->lvaGetDesc(varDsc->lvFieldLclStart + multiRegIdx);
-        interval               = getIntervalForLocalVar(fieldVarDsc->lvVarIndex);
-        if (operand->AsLclVar()->IsLastUse(multiRegIdx))
-        {
-            VarSetOps::RemoveElemD(compiler, currentLiveVars, fieldVarDsc->lvVarIndex);
         }
 #if FEATURE_PARTIAL_SIMD_CALLEE_SAVE
         buildUpperVectorRestoreRefPosition(interval, currentLoc, operand, true, (unsigned)multiRegIdx);
@@ -3696,11 +3524,12 @@ int LinearScan::BuildOperandUses(GenTree* node, SingleTypeRegSet candidates)
 #ifdef TARGET_ARM64
             if (HWIntrinsicInfo::IsScalable(hwintrinsic->GetHWIntrinsicId()))
             {
+                int count = 0;
                 for (size_t argNum = 1; argNum <= numArgs; argNum++)
                 {
-                    BuildOperandUses(hwintrinsic->Op(argNum), candidates);
+                    count += BuildOperandUses(hwintrinsic->Op(argNum), candidates);
                 }
-                return (int)numArgs;
+                return count;
             }
 #endif
             assert(numArgs == 2);
@@ -3725,10 +3554,10 @@ int LinearScan::BuildOperandUses(GenTree* node, SingleTypeRegSet candidates)
         // ANDs may be contained in a chain.
         return BuildBinaryUses(node->AsOp(), candidates);
     }
-    if (node->OperIs(GT_NEG, GT_CAST, GT_LSH, GT_RSH, GT_RSZ, GT_ROR))
+    if (node->OperIs(GT_NEG, GT_CAST, GT_BFIZ, GT_LSH, GT_RSH, GT_RSZ, GT_ROR))
     {
         // NEG can be contained for mneg on arm64
-        // CAST and LSH for ADD with sign/zero extension
+        // CAST and BFIZ for arithmetic and compares with sign/zero extension
         // LSH, RSH, RSZ, and ROR for various "shifted register" instructions on arm64
         return BuildOperandUses(node->gtGetOp1(), candidates);
     }
@@ -3766,10 +3595,7 @@ void LinearScan::AddDelayFreeUses(RefPosition* useRefPosition, GenTree* rmwNode)
     GenTree*  addr         = nullptr;
     if ((rmwNode != nullptr) && isCandidateLocalRef(rmwNode))
     {
-        rmwInterval = getIntervalForLocalVarNode(rmwNode->AsLclVar());
-        // Note: we don't handle multi-reg vars here. It's not clear that there are any cases
-        // where we'd encounter a multi-reg var in an RMW context.
-        assert(!rmwNode->AsLclVar()->IsMultiReg());
+        rmwInterval  = getIntervalForLocalVarNode(rmwNode->AsLclVar());
         rmwIsLastUse = rmwNode->AsLclVar()->IsLastUse(0);
     }
     // If node != rmwNode, then definitely node should be marked as "delayFree".
@@ -3847,24 +3673,17 @@ int LinearScan::BuildDelayFreeUses(GenTree*         node,
         }
     }
 
-    // Don't mark as delay free if there is a mismatch in register types
-    bool addDelayFreeUses = false;
+#ifdef TARGET_ARM64
     // Multi register nodes should not go via this route.
     assert(!node->IsMultiRegNode());
-    // Multi register nodes should always use fp registers (this includes vectors).
-    assert(varTypeUsesFloatReg(node->TypeGet()) || !node->IsMultiRegNode());
-    if (rmwNode == nullptr || varTypeUsesSameRegType(rmwNode->TypeGet(), node->TypeGet()) ||
-        (rmwNode->IsMultiRegNode() && varTypeUsesFloatReg(node->TypeGet())))
-    {
-        addDelayFreeUses = true;
-    }
+    // The rmwNode should have the same register type as the node
+    assert(rmwNode == nullptr || varTypeUsesSameRegType(rmwNode->TypeGet(), node->TypeGet()) ||
+           (rmwNode->IsMultiRegNode() && varTypeUsesFloatReg(node->TypeGet())));
+#endif
 
     if (use != nullptr)
     {
-        if (addDelayFreeUses)
-        {
-            AddDelayFreeUses(use, rmwNode);
-        }
+        AddDelayFreeUses(use, rmwNode);
         if (useRefPositionRef != nullptr)
         {
             *useRefPositionRef = use;
@@ -3880,20 +3699,14 @@ int LinearScan::BuildDelayFreeUses(GenTree*         node,
     if (addrMode->HasBase() && !addrMode->Base()->isContained())
     {
         use = BuildUse(addrMode->Base(), candidates);
-        if (addDelayFreeUses)
-        {
-            AddDelayFreeUses(use, rmwNode);
-        }
+        AddDelayFreeUses(use, rmwNode);
         srcCount++;
     }
 
     if (addrMode->HasIndex() && !addrMode->Index()->isContained())
     {
         use = BuildUse(addrMode->Index(), candidates);
-        if (addDelayFreeUses)
-        {
-            AddDelayFreeUses(use, rmwNode);
-        }
+        AddDelayFreeUses(use, rmwNode);
         srcCount++;
     }
 
@@ -3917,26 +3730,80 @@ int LinearScan::BuildDelayFreeUses(GenTree*         node,
 // Notes:
 //    The operands must already have been processed by buildRefPositionsForNode, and their
 //    RefInfoListNodes placed in the defList.
+//    For TARGET_XARCH:
+//              Case 1: APX is not supported at all – We do not need to worry about it at all
+//                      since high GPR doesn’t come into play at all. So, in effect, candidates are
+//                      limited to lowGPRs
+//              Case 2: APX is supported but EVEX support is not there – In this case, we need
+//                      to restrict candidates to just lowGPRs
+//              Case 3: APX support exists with EVEX support. – In this case, we do not need
+//                      to do anything. Can give LSRA access to all registers for this node
 //
 int LinearScan::BuildBinaryUses(GenTreeOp* node, SingleTypeRegSet candidates)
 {
     GenTree* op1 = node->gtGetOp1();
     GenTree* op2 = node->gtGetOp2IfPresent();
-
 #ifdef TARGET_XARCH
     if (node->OperIsBinary() && isRMWRegOper(node))
     {
         assert(op2 != nullptr);
-        return BuildRMWUses(node, op1, op2, candidates);
+        if (candidates == RBM_NONE && varTypeUsesFloatReg(node) && (op1->isContainedIndir() || op2->isContainedIndir()))
+        {
+            if (op1->isContainedIndir() && !getEvexIsSupported())
+            {
+                return BuildRMWUses(node, op1, op2, lowGprRegs, candidates);
+            }
+            else if (op2->isContainedIndir() && !getEvexIsSupported())
+            {
+                return BuildRMWUses(node, op1, op2, candidates, lowGprRegs);
+            }
+            else
+            {
+                return BuildRMWUses(node, op1, op2, candidates, candidates);
+            }
+        }
+        return BuildRMWUses(node, op1, op2, candidates, candidates);
     }
 #endif // TARGET_XARCH
     int srcCount = 0;
     if (op1 != nullptr)
     {
-        srcCount += BuildOperandUses(op1, candidates);
+#ifdef TARGET_XARCH
+        // BSWAP creates movbe
+        if (op1->isContainedIndir() && !getEvexIsSupported())
+        {
+            if (candidates == RBM_NONE)
+            {
+                srcCount += BuildOperandUses(op1, lowGprRegs);
+            }
+            else
+            {
+                assert((candidates & lowGprRegs) != RBM_NONE);
+                srcCount += BuildOperandUses(op1, candidates & lowGprRegs);
+            }
+        }
+        else
+#endif
+        {
+            srcCount += BuildOperandUses(op1, candidates);
+        }
     }
     if (op2 != nullptr)
     {
+#ifdef TARGET_XARCH
+        if (op2->isContainedIndir() && !getEvexIsSupported())
+        {
+            if (candidates == RBM_NONE)
+            {
+                candidates = lowGprRegs;
+            }
+            else
+            {
+                assert((candidates & lowGprRegs) != RBM_NONE);
+                srcCount += BuildOperandUses(op1, candidates & lowGprRegs);
+            }
+        }
+#endif
         srcCount += BuildOperandUses(op2, candidates);
     }
     return srcCount;
@@ -3965,9 +3832,10 @@ int LinearScan::BuildCastUses(GenTreeCast* cast, SingleTypeRegSet candidates)
     RefPosition* srcUse = BuildUse(src, candidates);
 
 #ifdef TARGET_64BIT
-    // A long -> int cast is a copy - the code generator will elide
-    // it if the source and destination registers are the same.
-    if (src->TypeIs(TYP_LONG) && cast->TypeIs(TYP_INT))
+    // A long -> int cast or a non-overflowing int -> int cast is a copy - the code generator
+    // will elide it if the source and destination registers are the same.
+    if ((src->TypeIs(TYP_LONG) && cast->TypeIs(TYP_INT)) ||
+        (src->TypeIs(TYP_INT) && (cast->CastToType() == TYP_INT) && !cast->gtOverflow()))
     {
         tgtPrefUse = srcUse;
     }
@@ -3985,17 +3853,15 @@ int LinearScan::BuildCastUses(GenTreeCast* cast, SingleTypeRegSet candidates)
 // Notes:
 //    This takes an index to enable building multiple defs for a multi-reg local.
 //
-void LinearScan::BuildStoreLocDef(GenTreeLclVarCommon* storeLoc,
-                                  LclVarDsc*           varDsc,
-                                  RefPosition*         singleUseRef,
-                                  int                  index)
+void LinearScan::BuildStoreLocDef(GenTree* storeLoc, LclVarDsc* varDsc, RefPosition* singleUseRef, int index)
 {
     assert(varDsc->lvTracked);
     unsigned  varIndex       = varDsc->lvVarIndex;
     Interval* varDefInterval = getIntervalForLocalVar(varIndex);
+
     if (!storeLoc->IsLastUse(index))
     {
-        VarSetOps::AddElemD(compiler, currentLiveVars, varIndex);
+        VarSetOps::AddElemD(m_compiler, currentLiveVars, varIndex);
     }
     if (singleUseRef != nullptr)
     {
@@ -4033,6 +3899,16 @@ void LinearScan::BuildStoreLocDef(GenTreeLclVarCommon* storeLoc,
     defCandidates = allRegs(type);
 #endif // TARGET_X86
 
+#ifdef TARGET_XARCH
+    // TODO-Xarch-apx: Revisit once extended EVEX is available. Currently limiting high GPR for int <-> float
+    GenTree* storeSrc = storeLoc->gtGetOp1();
+    if (storeSrc->isContained() && storeSrc->OperIs(GT_BITCAST) && varTypeUsesIntReg(type) &&
+        varTypeUsesFloatReg(storeSrc->gtGetOp1()))
+    {
+        defCandidates = lowGprRegs;
+    }
+#endif // TARGET_XARCH
+
     RefPosition* def = newRefPosition(varDefInterval, currentLoc + 1, RefTypeDef, storeLoc, defCandidates, index);
     if (varDefInterval->isWriteThru)
     {
@@ -4049,78 +3925,83 @@ void LinearScan::BuildStoreLocDef(GenTreeLclVarCommon* storeLoc,
 }
 
 //------------------------------------------------------------------------
-// BuildMultiRegStoreLoc: Set register requirements for a store of a lclVar
+// BuildStoreLclVars: Build interleaved uses and scalar definitions.
 //
 // Arguments:
-//    storeLoc - the multireg local store (GT_STORE_LCL_VAR)
+//    store - The lowered multiple-definition store
 //
 // Returns:
 //    The number of source registers read.
 //
-int LinearScan::BuildMultiRegStoreLoc(GenTreeLclVar* storeLoc)
+// Remarks:
+//    For multi-reg local stores of multi-reg sources, the code generator will read each source
+//    register, and then move it, if needed, to the destination register. These nodes have
+//    2*N locations where N is the number of registers, so that the liveness can
+//    be reflected accordingly. This model is shared by GT_STORE_LCL_VARS and by GT_STORE_LCL_VAR
+//    of a multi-reg local.
+//
+//    The liveness model is as follows:
+//       use reg #0 from src, including any reload or copy
+//       define reg #0
+//       use reg #1 from src, including any reload or copy
+//       define reg #1
+//       etc.
+//    Imagine the following scenario:
+//       There are 3 registers used. Prior to this node, they occupy registers r3, r2 and r1.
+//       There are 3 registers defined by this node. They need to be placed in r1, r2 and r3,
+//       in that order.
+//
+//    If we modeled this as using all the source registers at once, we'd have to adopt one
+//    of the following models:
+//     - All (or all but one) of the incoming sources are marked "delayFree" so that they won't
+//       get the same register as any of the registers being defined. This would result in copies for
+//       the common case where the source and destination registers are the same (e.g. when a CALL
+//       result is assigned to a lclVar, which is then returned).
+//       - For our example (and for many/most cases) we would have to copy or spill all sources.
+//     - We allow circular dependencies between source and destination registers. This would require
+//       the code generator to determine the order in which the copies must be generated, and would
+//       require a temp register in case a swap is required. This complexity would have to be handled
+//       in both the normal code generation case, as well as for copies & reloads, as they are currently
+//       modeled by the register allocator to happen just prior to the use.
+//       - For our example, a temp would be required to swap r1 and r3, unless a swap instruction is
+//         available on the target.
+//
+//    By using and defining each register in order, we avoid these issues, and the register
+//    allocator will ensure that any conflicts are resolved via spill or inserted COPYs.
+//    For our example, the register allocator would simply spill r1 because the first def requires it.
+//    The code generator would move r3 to r1, leave r2 alone, and then load the spilled value into r3.
+//
+int LinearScan::BuildStoreLclVars(GenTreeStoreLclVars* store)
 {
-    GenTree*     op1      = storeLoc->gtGetOp1();
-    unsigned int dstCount = storeLoc->GetFieldCount(compiler);
-    unsigned int srcCount = dstCount;
-    LclVarDsc*   varDsc   = compiler->lvaGetDesc(storeLoc);
-
-    assert(compiler->lvaEnregMultiRegVars);
-    assert(storeLoc->OperGet() == GT_STORE_LCL_VAR);
-    bool isMultiRegSrc = op1->IsMultiRegNode();
-    // The source must be:
-    // - a multi-reg source
-    // - an enregisterable SIMD type, or
-    // - in-memory local
-    //
-    if (isMultiRegSrc)
+    GenTree* source = store->Data();
+    assert(source->IsMultiRegNode());
+    assert(store->gtCount == source->GetMultiRegCount());
+    for (unsigned i = 0; i < store->gtCount; i++)
     {
-        assert(op1->GetMultiRegCount(compiler) == srcCount);
-    }
-    else if (varTypeIsEnregisterable(op1))
-    {
-        // Create a delay free use, as we'll have to use it to create each field
-        RefPosition* use = BuildUse(op1, RBM_NONE);
-        setDelayFree(use);
-        srcCount = 1;
-    }
-    else
-    {
-        // Otherwise we must have an in-memory struct lclVar.
-        // We will just load directly into the register allocated for this lclVar,
-        // so we don't need to build any uses.
-        assert(op1->OperIs(GT_LCL_VAR) && op1->isContained() && op1->TypeIs(TYP_STRUCT));
-        srcCount = 0;
-    }
-    // For multi-reg local stores of multi-reg sources, the code generator will read each source
-    // register, and then move it, if needed, to the destination register. These nodes have
-    // 2*N locations where N is the number of registers, so that the liveness can
-    // be reflected accordingly.
-    //
-    for (unsigned int i = 0; i < dstCount; ++i)
-    {
-        LclVarDsc*   fieldVarDsc  = compiler->lvaGetDesc(varDsc->lvFieldLclStart + i);
-        RefPosition* singleUseRef = nullptr;
-
-        if (isMultiRegSrc)
-        {
-            SingleTypeRegSet srcCandidates = RBM_NONE;
+        GenTreeStoreLclVars::Destination& def        = store->GetDestination(i);
+        LclVarDsc*                        dsc        = m_compiler->lvaGetDesc(def.LclNum);
+        SingleTypeRegSet                  candidates = RBM_NONE;
 #ifdef TARGET_X86
-            var_types type = fieldVarDsc->TypeGet();
-            if (varTypeIsByte(type))
-            {
-                srcCandidates = allByteRegs();
-            }
-#endif // TARGET_X86
-            singleUseRef = BuildUse(op1, srcCandidates, i);
+        if (varTypeIsByte(dsc))
+        {
+            candidates = allByteRegs();
         }
-        assert(isCandidateVar(fieldVarDsc));
-        BuildStoreLocDef(storeLoc, fieldVarDsc, singleUseRef, i);
-        if (isMultiRegSrc && (i < (dstCount - 1)))
+#endif
+        RefPosition* use = BuildUse(source, candidates, i);
+        if (isCandidateVar(dsc))
+        {
+            BuildStoreLocDef(store, dsc, use, i);
+        }
+        else
+        {
+            def.RegNum = REG_NA;
+        }
+        if (i + 1 < store->gtCount)
         {
             currentLoc += 2;
         }
     }
-    return srcCount;
+    return store->gtCount;
 }
 
 //------------------------------------------------------------------------
@@ -4140,20 +4021,21 @@ int LinearScan::BuildStoreLoc(GenTreeLclVarCommon* storeLoc)
     GenTree*     op1 = storeLoc->gtGetOp1();
     int          srcCount;
     RefPosition* singleUseRef = nullptr;
-    LclVarDsc*   varDsc       = compiler->lvaGetDesc(storeLoc);
-
-    if (storeLoc->IsMultiRegLclVar())
-    {
-        return BuildMultiRegStoreLoc(storeLoc->AsLclVar());
-    }
+    LclVarDsc*   varDsc       = m_compiler->lvaGetDesc(storeLoc);
 
 // First, define internal registers.
 #ifdef FEATURE_SIMD
-    if (varTypeIsSIMD(storeLoc) && !op1->IsVectorZero() && (storeLoc->TypeGet() == TYP_SIMD12))
+    if (varTypeIsSIMD(storeLoc) && !op1->IsVectorZero() && storeLoc->TypeIs(TYP_SIMD12))
     {
+#ifdef TARGET_ARM64
+        // Need an additional register to extract upper 4 bytes of Vector3,
+        // it has to be float for x86.
+        buildInternalIntRegisterDefForNode(storeLoc);
+#else
         // Need an additional register to extract upper 4 bytes of Vector3,
         // it has to be float for x86.
         buildInternalFloatRegisterDefForNode(storeLoc, allSIMDRegs());
+#endif // TARGET_ARM64
     }
 #endif // FEATURE_SIMD
 
@@ -4163,35 +4045,27 @@ int LinearScan::BuildStoreLoc(GenTreeLclVarCommon* storeLoc)
     {
         // This is the case where the source produces multiple registers.
         // This must be a store lclvar.
-        assert(storeLoc->OperGet() == GT_STORE_LCL_VAR);
-        srcCount = op1->GetMultiRegCount(compiler);
+        assert(storeLoc->OperIs(GT_STORE_LCL_VAR));
+        srcCount = op1->GetMultiRegCount();
 
         for (int i = 0; i < srcCount; ++i)
         {
             BuildUse(op1, RBM_NONE, i);
         }
-#if defined(FEATURE_SIMD) && defined(TARGET_X86)
-        if (TargetOS::IsWindows && !compiler->compOpportunisticallyDependsOn(InstructionSet_SSE41))
-        {
-            if (varTypeIsSIMD(storeLoc) && op1->IsCall())
-            {
-                // Need an additional register to create a SIMD8 from EAX/EDX without SSE4.1.
-                buildInternalFloatRegisterDefForNode(storeLoc, allSIMDRegs());
-
-                if (isCandidateVar(varDsc))
-                {
-                    // This internal register must be different from the target register.
-                    setInternalRegsDelayFree = true;
-                }
-            }
-        }
-#endif // FEATURE_SIMD && TARGET_X86
     }
     else if (op1->isContained() && op1->OperIs(GT_BITCAST))
     {
-        GenTree*     bitCastSrc   = op1->gtGetOp1();
-        RegisterType registerType = regType(bitCastSrc->TypeGet());
-        singleUseRef              = BuildUse(bitCastSrc, allRegs(registerType));
+        GenTree*         bitCastSrc    = op1->gtGetOp1();
+        RegisterType     registerType  = regType(bitCastSrc->TypeGet());
+        SingleTypeRegSet srcCandidates = allRegs(registerType);
+#ifdef TARGET_XARCH
+        // TODO-Xarch-apx: Revisit once extended EVEX is available. Currently limiting high GPR for int <-> float
+        if (varTypeUsesIntReg(bitCastSrc) && varTypeUsesFloatReg(varDsc->GetRegisterType(storeLoc)))
+        {
+            srcCandidates = lowGprRegs;
+        }
+#endif // TARGET_XARCH
+        singleUseRef = BuildUse(bitCastSrc, srcCandidates);
 
         Interval* srcInterval = singleUseRef->getInterval();
         assert(regType(srcInterval->registerType) == registerType);
@@ -4292,9 +4166,9 @@ int LinearScan::BuildReturn(GenTree* tree)
     GenTree* op1 = tree->AsOp()->GetReturnValue();
 
 #if !defined(TARGET_64BIT)
-    if (tree->TypeGet() == TYP_LONG)
+    if (tree->TypeIs(TYP_LONG))
     {
-        assert((op1->OperGet() == GT_LONG) && op1->isContained());
+        assert(op1->OperIs(GT_LONG) && op1->isContained());
         GenTree* loVal = op1->gtGetOp1();
         GenTree* hiVal = op1->gtGetOp2();
         BuildUse(loVal, RBM_LNGRET_LO.GetIntRegSet());
@@ -4303,13 +4177,13 @@ int LinearScan::BuildReturn(GenTree* tree)
     }
     else
 #endif // !defined(TARGET_64BIT)
-        if ((tree->TypeGet() != TYP_VOID) && !op1->isContained())
+        if (!tree->TypeIs(TYP_VOID) && !op1->isContained())
         {
             SingleTypeRegSet useCandidates = RBM_NONE;
 
 #if FEATURE_MULTIREG_RET
 #ifdef TARGET_ARM64
-            if (varTypeIsSIMD(tree) && !op1->IsMultiRegLclVar())
+            if (varTypeIsSIMD(tree))
             {
                 BuildUse(op1, RBM_DOUBLERET.GetFloatRegSet());
                 return 1;
@@ -4319,70 +4193,23 @@ int LinearScan::BuildReturn(GenTree* tree)
             if (varTypeIsStruct(tree))
             {
                 // op1 has to be either a lclvar or a multi-reg returning call
-                if ((op1->OperGet() == GT_LCL_VAR) && !op1->IsMultiRegLclVar())
+                if (op1->OperIs(GT_LCL_VAR))
                 {
                     BuildUse(op1, useCandidates);
                 }
                 else
                 {
-                    noway_assert(op1->IsMultiRegCall() || (op1->IsMultiRegLclVar() && compiler->lvaEnregMultiRegVars));
+                    noway_assert(op1->IsMultiRegCall());
 
-                    ReturnTypeDesc retTypeDesc = compiler->compRetTypeDesc;
+                    ReturnTypeDesc retTypeDesc = m_compiler->compRetTypeDesc;
                     const int      srcCount    = retTypeDesc.GetReturnRegCount();
-                    assert(op1->GetMultiRegCount(compiler) == static_cast<unsigned>(srcCount));
+                    assert(op1->GetMultiRegCount() == static_cast<unsigned>(srcCount));
 
-                    // For any source that's coming from a different register file, we need to ensure that
-                    // we reserve the specific ABI register we need.
-                    bool hasMismatchedRegTypes = false;
-                    if (op1->IsMultiRegLclVar())
-                    {
-                        for (int i = 0; i < srcCount; i++)
-                        {
-                            RegisterType srcType = regType(op1->AsLclVar()->GetFieldTypeByIndex(compiler, i));
-                            RegisterType dstType = regType(retTypeDesc.GetReturnRegType(i));
-                            if (srcType != dstType)
-                            {
-                                hasMismatchedRegTypes = true;
-                                SingleTypeRegSet dstRegMask =
-                                    genSingleTypeRegMask(retTypeDesc.GetABIReturnReg(i, compiler->info.compCallConv));
-
-                                if (varTypeUsesIntReg(dstType))
-                                {
-                                    buildInternalIntRegisterDefForNode(tree, dstRegMask);
-                                }
-#if defined(TARGET_XARCH) && defined(FEATURE_SIMD)
-                                else if (varTypeUsesMaskReg(dstType))
-                                {
-                                    buildInternalMaskRegisterDefForNode(tree, dstRegMask);
-                                }
-#endif // TARGET_XARCH && FEATURE_SIMD
-                                else
-                                {
-                                    assert(varTypeUsesFloatReg(dstType));
-                                    buildInternalFloatRegisterDefForNode(tree, dstRegMask);
-                                }
-                            }
-                        }
-                    }
                     for (int i = 0; i < srcCount; i++)
                     {
-                        // We will build uses of the type of the operand registers/fields, and the codegen
-                        // for return will move as needed.
-                        if (!hasMismatchedRegTypes || (regType(op1->AsLclVar()->GetFieldTypeByIndex(compiler, i)) ==
-                                                       regType(retTypeDesc.GetReturnRegType(i))))
-                        {
-                            BuildUse(op1,
-                                     genSingleTypeRegMask(retTypeDesc.GetABIReturnReg(i, compiler->info.compCallConv)),
-                                     i);
-                        }
-                        else
-                        {
-                            BuildUse(op1, RBM_NONE, i);
-                        }
-                    }
-                    if (hasMismatchedRegTypes)
-                    {
-                        buildInternalRegisterUses();
+                        BuildUse(op1,
+                                 genSingleTypeRegMask(retTypeDesc.GetABIReturnReg(i, m_compiler->info.compCallConv)),
+                                 i);
                     }
                     return srcCount;
                 }
@@ -4405,11 +4232,7 @@ int LinearScan::BuildReturn(GenTree* tree)
                         break;
                     case TYP_DOUBLE:
                         // We ONLY want the valid double register in the RBM_DOUBLERET mask.
-#ifdef TARGET_AMD64
                         useCandidates = (RBM_DOUBLERET & RBM_ALLDOUBLE).GetFloatRegSet();
-#else
-                    useCandidates = (RBM_DOUBLERET & RBM_ALLDOUBLE).GetFloatRegSet();
-#endif // TARGET_AMD64
                         break;
                     case TYP_LONG:
                         useCandidates = RBM_LNGRET.GetIntRegSet();
@@ -4421,6 +4244,32 @@ int LinearScan::BuildReturn(GenTree* tree)
                 BuildUse(op1, useCandidates);
                 return 1;
             }
+        }
+        else if (!tree->TypeIs(TYP_VOID) && op1->OperIsFieldList())
+        {
+            const ReturnTypeDesc& retDesc = m_compiler->compRetTypeDesc;
+
+            unsigned regIndex = 0;
+            for (const GenTreeFieldList::Use& use : op1->AsFieldList()->Uses())
+            {
+                GenTree*  tree   = use.GetNode();
+                regNumber retReg = retDesc.GetABIReturnReg(regIndex, m_compiler->info.compCallConv);
+                BuildUse(tree, genSingleTypeRegMask(retReg));
+
+                regIndex++;
+            }
+
+            return regIndex;
+        }
+        else
+        {
+            // In other cases we require the incoming operand to be in the
+            // right register(s) when we build the use(s), and thus we do not
+            // need to model that as a kill. However, in this case we have a
+            // contained operand. Codegen will move it to the right return
+            // registers; thus they will be killed.
+            regMaskTP killedRegs = m_compiler->compRetTypeDesc.GetABIReturnRegs(m_compiler->info.compCallConv);
+            buildKillPositionsForNode(tree, currentLoc + 1, killedRegs);
         }
 
     // No kills or defs.
@@ -4511,7 +4360,7 @@ int LinearScan::BuildPutArgReg(GenTreeUnOp* node)
     SingleTypeRegSet argMask = genSingleTypeRegMask(argReg);
     RefPosition*     use     = BuildUse(op1, argMask);
 
-    // Record that this register is occupied by a register now.
+    // Record that this register is occupied by an argument now.
     placedArgRegs.AddRegNumInMask(argReg);
 
     if (supportsSpecialPutArg() && isCandidateLocalRef(op1) && ((op1->gtFlags & GTF_VAR_DEATH) == 0))
@@ -4529,7 +4378,7 @@ int LinearScan::BuildPutArgReg(GenTreeUnOp* node)
         // keep the register in its local set if we see it die before the call
         // (see UpdatePreferencesOfDyingLocal).
         assert(numPlacedArgLocals < ArrLen(placedArgLocals));
-        placedArgLocals[numPlacedArgLocals].VarIndex = use->getInterval()->getVarIndex(compiler);
+        placedArgLocals[numPlacedArgLocals].VarIndex = use->getInterval()->getVarIndex(m_compiler);
         placedArgLocals[numPlacedArgLocals].Reg      = argReg;
         numPlacedArgLocals++;
     }
@@ -4564,7 +4413,7 @@ int LinearScan::BuildGCWriteBarrier(GenTree* tree)
 
 #if defined(TARGET_X86) && NOGC_WRITE_BARRIERS
 
-    bool useOptimizedWriteBarrierHelper = compiler->codeGen->genUseOptimizedWriteBarriers(tree->AsStoreInd());
+    bool useOptimizedWriteBarrierHelper = m_compiler->codeGen->genUseOptimizedWriteBarriers(tree->AsStoreInd());
     if (useOptimizedWriteBarrierHelper)
     {
         // Special write barrier:
@@ -4595,10 +4444,14 @@ int LinearScan::BuildGCWriteBarrier(GenTree* tree)
 //
 int LinearScan::BuildCmp(GenTree* tree)
 {
-#if defined(TARGET_XARCH)
+#if defined(TARGET_AMD64)
+    assert(tree->OperIsCompare() || tree->OperIs(GT_CMP, GT_TEST, GT_BT, GT_CCMP));
+#elif defined(TARGET_X86)
     assert(tree->OperIsCompare() || tree->OperIs(GT_CMP, GT_TEST, GT_BT));
 #elif defined(TARGET_ARM64)
     assert(tree->OperIsCompare() || tree->OperIs(GT_CMP, GT_TEST, GT_JCMP, GT_JTEST, GT_CCMP));
+#elif defined(TARGET_RISCV64)
+    assert(tree->OperIsCmpCompare() || tree->OperIs(GT_JCMP));
 #else
     assert(tree->OperIsCompare() || tree->OperIs(GT_CMP, GT_TEST, GT_JCMP));
 #endif
@@ -4637,37 +4490,7 @@ int LinearScan::BuildCmpOperands(GenTree* tree)
     GenTree*         op2           = tree->gtGetOp2();
 
 #ifdef TARGET_X86
-    bool needByteRegs = false;
-    if (varTypeIsByte(tree))
-    {
-        if (varTypeUsesIntReg(op1))
-        {
-            needByteRegs = true;
-        }
-    }
-    // Example1: GT_EQ(int, op1 of type ubyte, op2 of type ubyte) - in this case codegen uses
-    // ubyte as the result of comparison and if the result needs to be materialized into a reg
-    // simply zero extend it to TYP_INT size.  Here is an example of generated code:
-    //         cmp dl, byte ptr[addr mode]
-    //         movzx edx, dl
-    else if (varTypeIsByte(op1) && varTypeIsByte(op2))
-    {
-        needByteRegs = true;
-    }
-    // Example2: GT_EQ(int, op1 of type ubyte, op2 is GT_CNS_INT) - in this case codegen uses
-    // ubyte as the result of the comparison and if the result needs to be materialized into a reg
-    // simply zero extend it to TYP_INT size.
-    else if (varTypeIsByte(op1) && op2->IsCnsIntOrI())
-    {
-        needByteRegs = true;
-    }
-    // Example3: GT_EQ(int, op1 is GT_CNS_INT, op2 of type ubyte) - in this case codegen uses
-    // ubyte as the result of the comparison and if the result needs to be materialized into a reg
-    // simply zero extend it to TYP_INT size.
-    else if (op1->IsCnsIntOrI() && varTypeIsByte(op2))
-    {
-        needByteRegs = true;
-    }
+    bool needByteRegs = (varTypeIsByte(tree) && varTypeUsesIntReg(op1)) || (tree->AsOp()->GetCompareSize() == 1);
     if (needByteRegs)
     {
         if (!op1->isContained())
@@ -4680,6 +4503,19 @@ int LinearScan::BuildCmpOperands(GenTree* tree)
         }
     }
 #endif // TARGET_X86
+
+#ifdef TARGET_AMD64
+    if (op2->isContainedIndir() && varTypeUsesFloatReg(op1) && op2Candidates == RBM_NONE)
+    {
+        // We only use RSI and RDI for EnC code, so we don't want to favor callee-save regs.
+        op2Candidates = lowGprRegs;
+    }
+    if (op1->isContainedIndir() && varTypeUsesFloatReg(op2) && op1Candidates == RBM_NONE)
+    {
+        // We only use RSI and RDI for EnC code, so we don't want to favor callee-save regs.
+        op1Candidates = lowGprRegs;
+    }
+#endif // TARGET_AMD64
 
     int srcCount = BuildOperandUses(op1, op1Candidates);
     srcCount += BuildOperandUses(op2, op2Candidates);
@@ -4718,3 +4554,24 @@ void LinearScan::MarkSwiftErrorBusyForCall(GenTreeCall* call)
     setDelayFree(swiftErrorRegRecord->lastRefPosition);
 }
 #endif
+
+//------------------------------------------------------------------------
+// MarkAsyncContinuationBusyForCall:
+//   Add a ref position that marks the async continuation register as busy
+//   until it is killed.
+//
+// Arguments:
+//    call - The call node
+//
+void LinearScan::MarkAsyncContinuationBusyForCall(GenTreeCall* call)
+{
+    // We model the async continuation like the swift error register: we ensure
+    // the node follows the call in lowering, and make it delay freed to ensure
+    // nothing is allocated into the register between the call and
+    // ASYNC_CONTINUATION node. We need to add a kill here in the right spot as
+    // not all targets may naturally have one created.
+    assert(call->gtNext != nullptr);
+    assert(call->gtNext->OperIs(GT_ASYNC_CONTINUATION));
+    RefPosition* refPos = addKillForRegs(RBM_ASYNC_CONTINUATION_RET, currentLoc + 1);
+    setDelayFree(refPos);
+}

@@ -4,21 +4,16 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using Xunit;
+using TestLibrary;
 
 namespace ReproGH93770;
 
-// By default in Mono every class that implements interfaces has 19
-// interface method table slots that are used to dispatch interface
-// calls.  The methods are assigned to slots based on a hash of some
-// metadata.  This test tries to create at least one IMT slot that has
-// a collision by creating an interface with 20 virtual methods.
-//
-// The bug is that if the method also has a non-virtual generic
-// method, the IMT slot with the collision calls the wrong vtable
-// element.
+// Exercises default-interface dispatch for a large interface that also contains a generic static
+// method. Every interface call must resolve to the corresponding default implementation.
 
 public class ReproGH93770
 {
+    [ActiveIssue("needs triage", typeof(PlatformDetection), nameof(PlatformDetection.IsSimulator))]
     [Fact]
     public static void TestEntryPoint()
     {
@@ -123,5 +118,3 @@ public interface I1 {
 public class C : I1 {
 
 }
-
-

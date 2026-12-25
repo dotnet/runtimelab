@@ -9,6 +9,7 @@
 using System;
 using System.Runtime.InteropServices;
 using Xunit;
+using TestLibrary;
 
 public class Foo{
     public int i=42;
@@ -40,7 +41,6 @@ public class Test{
     public static void MyCallback(Object o){
         return;
     }
-
   [Fact]
   public static int TestEntryPoint(){
       bool caught=false;

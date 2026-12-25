@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection.Internal;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace System.Reflection.Metadata
 {
@@ -144,7 +145,11 @@ namespace System.Reflection.Metadata
                 Throw.ArgumentOutOfRange(nameof(byteCount));
             }
 
-            WriteBytes(new ReadOnlySpan<byte>(buffer, byteCount));
+            // SAFETY: To be audited
+            unsafe
+            {
+                WriteBytes(new ReadOnlySpan<byte>(buffer, byteCount));
+            }
         }
 
         internal void WriteBytes(ReadOnlySpan<byte> buffer)
@@ -397,7 +402,11 @@ namespace System.Reflection.Metadata
         {
             if (BitConverter.IsLittleEndian)
             {
-                WriteBytes(MemoryMarshal.AsBytes(value));
+                // SAFETY: To be audited
+                unsafe
+                {
+                    WriteBytes(MemoryMarshal.AsBytes(value));
+                }
             }
             else
             {
@@ -464,12 +473,17 @@ namespace System.Reflection.Metadata
             WriteUTF8(value, 0, value.Length, allowUnpairedSurrogates, prependSize: false);
         }
 
-        private unsafe void WriteUTF8(string str, int start, int length, bool allowUnpairedSurrogates, bool prependSize)
+        private void WriteUTF8(string str, int start, int length, bool allowUnpairedSurrogates, bool prependSize)
         {
             fixed (char* strPtr = str)
             {
                 char* charPtr = strPtr + start;
-                int byteCount = BlobUtilities.GetUTF8ByteCount(charPtr, length);
+                int byteCount;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    byteCount = Encoding.UTF8.GetByteCount(charPtr, length);
+                }
 
                 if (prependSize)
                 {
@@ -477,7 +491,11 @@ namespace System.Reflection.Metadata
                 }
 
                 int startOffset = Advance(byteCount);
-                _buffer.WriteUTF8(startOffset, charPtr, length, byteCount, allowUnpairedSurrogates);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    _buffer.WriteUTF8(startOffset, charPtr, length, byteCount, allowUnpairedSurrogates);
+                }
             }
         }
 

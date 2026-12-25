@@ -85,13 +85,12 @@ namespace System.Text
                 byteCount *= EncoderFallback.MaxCharCount;
 
             // 4 Time input because 1st input could require code page change and also that char could require 2 code points
-            byteCount *= 4;
-
-            if (byteCount > 0x7fffffff)
+            if (byteCount > int.MaxValue / 4)
                 throw new ArgumentOutOfRangeException(nameof(charCount), SR.ArgumentOutOfRange_GetByteCountOverflow);
 
-            return (int)byteCount;
+            return 4 * (int)byteCount;
         }
+
 
         // Our MaxCharCount is the same as the byteCount.  There are a few sequences
         // where 2 (or more) bytes could become 2 chars, but that's still 1 to 1.
@@ -119,7 +118,11 @@ namespace System.Text
         public override unsafe int GetByteCount(char* chars, int count, EncoderNLS? baseEncoder)
         {
             // Use null pointer to ask GetBytes for count
-            return GetBytes(chars, count, null, 0, baseEncoder);
+            // SAFETY: To be audited
+            unsafe
+            {
+                return GetBytes(chars, count, null, 0, baseEncoder);
+            }
         }
 
         // Workhorse
@@ -135,7 +138,12 @@ namespace System.Text
             ISCIIEncoder? encoder = (ISCIIEncoder?)baseEncoder;
 
             // prepare our helpers
-            EncodingByteBuffer buffer = new EncodingByteBuffer(this, encoder, bytes, byteCount, chars, charCount);
+            EncodingByteBuffer buffer;
+            // SAFETY: To be audited
+            unsafe
+            {
+                buffer = new EncodingByteBuffer(this, encoder, bytes, byteCount, chars, charCount);
+            }
 
             int currentCodePage = _defaultCodePage;
             bool bLastVirama = false;
@@ -301,7 +309,11 @@ namespace System.Text
         public override unsafe int GetCharCount(byte* bytes, int count, DecoderNLS? baseDecoder)
         {
             // Just call GetChars with null chars saying we want count
-            return GetChars(bytes, count, null, 0, baseDecoder);
+            // SAFETY: To be audited
+            unsafe
+            {
+                return GetChars(bytes, count, null, 0, baseDecoder);
+            }
         }
 
         // For decoding, the following interesting rules apply:
@@ -324,7 +336,12 @@ namespace System.Text
             ISCIIDecoder? decoder = (ISCIIDecoder?)baseDecoder;
 
             // Get our info.
-            EncodingCharBuffer buffer = new EncodingCharBuffer(this, decoder, chars, charCount, bytes, byteCount);
+            EncodingCharBuffer buffer;
+            // SAFETY: To be audited
+            unsafe
+            {
+                buffer = new EncodingCharBuffer(this, decoder, chars, charCount, bytes, byteCount);
+            }
 
             int currentCodePage = _defaultCodePage;
             bool bLastATR = false;
@@ -428,8 +445,8 @@ namespace System.Text
                         bLastATR = false;
 
                         // we know we can't have any of these other modes
-                        Debug.Assert(bLastVirama == false, "[ISCIIEncoding.GetChars] Expected no bLastVirama in bLastATR mode");
-                        Debug.Assert(bLastDevenagariStressAbbr == false, "[ISCIIEncoding.GetChars] Expected no bLastDevenagariStressAbbr in bLastATR mode");
+                        Debug.Assert(!bLastVirama, "[ISCIIEncoding.GetChars] Expected no bLastVirama in bLastATR mode");
+                        Debug.Assert(!bLastDevenagariStressAbbr, "[ISCIIEncoding.GetChars] Expected no bLastDevenagariStressAbbr in bLastATR mode");
                         Debug.Assert(cLastCharForNextNukta == (char)0, "[ISCIIEncoding.GetChars] Expected no cLastCharForNextNukta in bLastATR mode");
                         Debug.Assert(cLastCharForNoNextNukta == (char)0, "[ISCIIEncoding.GetChars] Expected no cLastCharForNoNextNukta in bLastATR mode");
                         // Keep processing this byte
@@ -459,8 +476,8 @@ namespace System.Text
                         bLastVirama = false;
 
                         // We know we can't have any of these other modes
-                        Debug.Assert(bLastATR == false, "[ISCIIEncoding.GetChars] Expected no bLastATR in bLastVirama mode");
-                        Debug.Assert(bLastDevenagariStressAbbr == false, "[ISCIIEncoding.GetChars] Expected no bLastDevenagariStressAbbr in bLastVirama mode");
+                        Debug.Assert(!bLastATR, "[ISCIIEncoding.GetChars] Expected no bLastATR in bLastVirama mode");
+                        Debug.Assert(!bLastDevenagariStressAbbr, "[ISCIIEncoding.GetChars] Expected no bLastDevenagariStressAbbr in bLastVirama mode");
                         Debug.Assert(cLastCharForNextNukta == (char)0, "[ISCIIEncoding.GetChars] Expected no cLastCharForNextNukta in bLastVirama mode");
                         Debug.Assert(cLastCharForNoNextNukta == (char)0, "[ISCIIEncoding.GetChars] Expected no cLastCharForNoNextNukta in bLastVirama mode");
                     }
@@ -495,8 +512,8 @@ namespace System.Text
                         // (last character was added when mode was set)
                         bLastDevenagariStressAbbr = false;
 
-                        Debug.Assert(bLastATR == false, "[ISCIIEncoding.GetChars] Expected no bLastATR in bLastDevenagariStressAbbr mode");
-                        Debug.Assert(bLastVirama == false, "[ISCIIEncoding.GetChars] Expected no bLastVirama in bLastDevenagariStressAbbr mode");
+                        Debug.Assert(!bLastATR, "[ISCIIEncoding.GetChars] Expected no bLastATR in bLastDevenagariStressAbbr mode");
+                        Debug.Assert(!bLastVirama, "[ISCIIEncoding.GetChars] Expected no bLastVirama in bLastDevenagariStressAbbr mode");
                         Debug.Assert(cLastCharForNextNukta == (char)0, "[ISCIIEncoding.GetChars] Expected no cLastCharForNextNukta in bLastDevenagariStressAbbr mode");
                         Debug.Assert(cLastCharForNoNextNukta == (char)0, "[ISCIIEncoding.GetChars] Expected no cLastCharForNoNextNukta in bLastDevenagariStressAbbr mode");
                     }
@@ -525,9 +542,9 @@ namespace System.Text
                         // Keep processing this byte, turn off mode.
                         cLastCharForNextNukta = cLastCharForNoNextNukta = '\0';
 
-                        Debug.Assert(bLastATR == false, "[ISCIIEncoding.GetChars] Expected no bLastATR in cLastCharForNextNukta mode");
-                        Debug.Assert(bLastVirama == false, "[ISCIIEncoding.GetChars] Expected no bLastVirama in cLastCharForNextNukta mode");
-                        Debug.Assert(bLastDevenagariStressAbbr == false, "[ISCIIEncoding.GetChars] Expected no bLastDevenagariStressAbbr in cLastCharForNextNukta mode");
+                        Debug.Assert(!bLastATR, "[ISCIIEncoding.GetChars] Expected no bLastATR in cLastCharForNextNukta mode");
+                        Debug.Assert(!bLastVirama, "[ISCIIEncoding.GetChars] Expected no bLastVirama in cLastCharForNextNukta mode");
+                        Debug.Assert(!bLastDevenagariStressAbbr, "[ISCIIEncoding.GetChars] Expected no bLastDevenagariStressAbbr in cLastCharForNextNukta mode");
                     }
                 }
 

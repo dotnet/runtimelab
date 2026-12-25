@@ -47,10 +47,7 @@ namespace System.Text.Json
         /// </remarks>
         public void WriteBase64String(string propertyName, ReadOnlySpan<byte> bytes)
         {
-            if (propertyName is null)
-            {
-                ThrowHelper.ThrowArgumentNullException(nameof(propertyName));
-            }
+            ArgumentNullException.ThrowIfNull(propertyName);
             WriteBase64String(propertyName.AsSpan(), bytes);
         }
 
@@ -151,7 +148,7 @@ namespace System.Text.Json
 
             WriteBase64ByOptions(escapedPropertyName.Slice(0, written), bytes);
 
-            if (propertyArray != null)
+            if (propertyArray is not null)
             {
                 ArrayPool<char>.Shared.Return(propertyArray);
             }
@@ -174,7 +171,7 @@ namespace System.Text.Json
 
             WriteBase64ByOptions(escapedPropertyName.Slice(0, written), bytes);
 
-            if (propertyArray != null)
+            if (propertyArray is not null)
             {
                 ArrayPool<byte>.Shared.Return(propertyArray);
             }

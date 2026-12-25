@@ -8,15 +8,20 @@ internal static partial class Interop
 {
     internal static partial class Ole32
     {
-        internal static unsafe int CoGetObjectContext(in Guid riid, out IntPtr ppv)
+        internal static int CoGetObjectContext(in Guid riid, out IntPtr ppv)
         {
-            fixed (Guid* riidPtr = &riid)
-            fixed (IntPtr* ppvPtr = &ppv)
+            // SAFETY: To be audited
+            unsafe
             {
-                return CoGetObjectContext(riidPtr, ppvPtr);
+                fixed (Guid* riidPtr = &riid)
+                fixed (IntPtr* ppvPtr = &ppv)
+                {
+                    return CoGetObjectContext(riidPtr, ppvPtr);
+                }
             }
         }
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Ole32)]
         internal static unsafe partial int CoGetObjectContext(Guid* riid, IntPtr* ppv);
     }

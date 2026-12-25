@@ -1,52 +1,18 @@
-set(EVENT_MANIFEST ${VM_DIR}/ClrEtwAll.man)
-set(EVENT_EXCLUSIONS ${VM_DIR}/ClrEtwAllMeta.lst)
+add_event_data_target(eventing_headers
+  FLAVOR coreclr
+  OUTPUT_DIR ${GENERATED_INCLUDE_DIR}
+  OUTPUTS CORECLR_EVENT_DATA_OUTPUTS)
 
-if (CLR_CMAKE_HOST_WIN32)
-  set(NONEXTERN_ARG "--nonextern")
-  set(NOXPLATHEADER_ARG "--noxplatheader")
-else()
-  set(NEED_XPLAT_HEADER ON)
+if(CLR_CMAKE_TARGET_BROWSER)
+  add_event_data_target(eventpipe_stub_sources
+    FLAVOR coreclr
+    OUTPUT_DIR ${GENERATED_INCLUDE_DIR}/stub
+    STUB_EVENTPIPE
+    OUTPUTS CORECLR_EVENTPIPE_STUB_OUTPUTS)
 endif()
-
-if (CLR_CMAKE_TARGET_LINUX)
-  set(USEREVENTS_ARG "--userevents")
-endif(CLR_CMAKE_TARGET_LINUX)
-
-include(FindPython)
-
-set (EventingHeaders
-  ${GENERATED_INCLUDE_DIR}/etmdummy.h
-  ${GENERATED_INCLUDE_DIR}/clretwallmain.h
-  ${GENERATED_INCLUDE_DIR}/clreventpipewriteevents.h
-  ${GENERATED_INCLUDE_DIR}/clrproviders.h
-)
-
-if (NEED_XPLAT_HEADER)
-  list(APPEND EventingHeaders
-    ${GENERATED_INCLUDE_DIR}/clrxplatevents.h)
-endif()
-
-set(GENEVENTING_SCRIPT ${CLR_DIR}/scripts/genEventing.py)
-
-add_custom_command(
-  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_CFG_INTDIR}/eventing_headers.timestamp
-  COMMAND ${Python_EXECUTABLE} ${GENEVENTING_SCRIPT} --man ${EVENT_MANIFEST} --incdir ${GENERATED_INCLUDE_DIR} --dummy ${GENERATED_INCLUDE_DIR}/etmdummy.h ${NONEXTERN_ARG} ${NOXPLATHEADER_ARG} ${USEREVENTS_ARG}
-  COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_CFG_INTDIR}/eventing_headers.timestamp
-  DEPENDS ${EVENT_MANIFEST} ${GENEVENTING_SCRIPT}
-  VERBATIM
-)
-
-set_source_files_properties(${EventingHeaders} PROPERTIES GENERATED TRUE)
-
-add_custom_target(eventing_headers DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_CFG_INTDIR}/eventing_headers.timestamp)
-add_dependencies(eventing_headers eventprovider)
 
 add_subdirectory(eventpipe)
 
-if(CLR_CMAKE_TARGET_LINUX)
-  add_subdirectory(userevents)
-endif(CLR_CMAKE_TARGET_LINUX)
-
-if(CLR_CMAKE_HOST_WIN32)
-  add_subdirectory(EtwProvider)
+if(CLR_CMAKE_HOST_UNIX AND FEATURE_EVENTSOURCE_XPLAT)
+  add_subdirectory(lttng)
 endif()

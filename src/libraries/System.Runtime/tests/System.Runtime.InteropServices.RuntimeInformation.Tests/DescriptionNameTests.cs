@@ -53,8 +53,12 @@ namespace System.Runtime.InteropServices.RuntimeInformationTests
 
             if (OperatingSystem.IsLinux())
             {
-                // needs to be in a separate method due to Mono issue: https://github.com/dotnet/runtime/issues/77513
-                DumpCGroupInformationToConsole();
+                Console.WriteLine($"### CGROUPS VERSION: {Interop.cgroups.s_cgroupVersion}");
+                string cgroupsLocation = Interop.cgroups.s_cgroupMemoryPath;
+                if (cgroupsLocation != null)
+                {
+                    Console.WriteLine($"### CGROUPS MEMORY: {cgroupsLocation}");
+                }
             }
 
             Console.WriteLine($"### ENVIRONMENT VARIABLES");
@@ -103,7 +107,9 @@ namespace System.Runtime.InteropServices.RuntimeInformationTests
                     sb.Append($"###\t{prop}: ");
                     try
                     {
+#pragma warning disable IL2075 // Not used for testing, just informational logging
                         sb.Append(p.GetType().GetProperty(prop).GetValue(p));
+#pragma warning restore IL2075
                     }
                     catch (Exception e)
                     {
@@ -159,16 +165,6 @@ namespace System.Runtime.InteropServices.RuntimeInformationTests
             }
         }
 
-        private static void DumpCGroupInformationToConsole()
-        {
-            Console.WriteLine($"### CGROUPS VERSION: {Interop.cgroups.s_cgroupVersion}");
-            string cgroupsLocation = Interop.cgroups.s_cgroupMemoryPath;
-            if (cgroupsLocation != null)
-            {
-                Console.WriteLine($"### CGROUPS MEMORY: {cgroupsLocation}");
-            }
-        }
-
         [Fact]
         [OuterLoop]
         [SkipOnPlatform(TestPlatforms.Browser, "throws PNSE when binariesLocation is not an empty string.")]
@@ -198,8 +194,9 @@ namespace System.Runtime.InteropServices.RuntimeInformationTests
             Assert.DoesNotContain("+", version); // no git hash
 
 #if STABILIZE_PACKAGE_VERSION
-            // a stabilized version looks like 8.0.0
-            Assert.DoesNotContain("-", version);
+            // a stabilized version looks like 8.0.0 or 8.0.0-preview.5.final
+            Assert.True((version.IndexOf("-", StringComparison.OrdinalIgnoreCase) == -1) ||
+                        (version.IndexOf("final", StringComparison.OrdinalIgnoreCase) != -1), version);
             Assert.True(Version.TryParse(version, out Version _));
 #else
             // a non-stabilized version looks like 8.0.0-preview.5.23280.8 or 8.0.0-dev
@@ -257,7 +254,31 @@ namespace System.Runtime.InteropServices.RuntimeInformationTests
         [Fact, PlatformSpecific(TestPlatforms.OSX)]  // Checks OSX name in RuntimeInformation
         public void VerifyOSXName()
         {
-            Assert.Contains("darwin", RuntimeInformation.OSDescription, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("macOS", RuntimeInformation.OSDescription, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact, PlatformSpecific(TestPlatforms.Android)]  // Checks Android name in RuntimeInformation
+        public void VerifyAndroidName()
+        {
+            Assert.Contains("Android", RuntimeInformation.OSDescription, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact, PlatformSpecific(TestPlatforms.iOS)]  // Checks iOS name in RuntimeInformation
+        public void VerifyIOSName()
+        {
+            Assert.Contains("iOS", RuntimeInformation.OSDescription, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact, PlatformSpecific(TestPlatforms.MacCatalyst)]  // Checks Mac Catalyst name in RuntimeInformation
+        public void VerifyMacCatalystName()
+        {
+            Assert.Contains("Mac Catalyst", RuntimeInformation.OSDescription, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact, PlatformSpecific(TestPlatforms.tvOS)]  // Checks tvOS name in RuntimeInformation
+        public void VerifyTvOSName()
+        {
+            Assert.Contains("tvOS", RuntimeInformation.OSDescription, StringComparison.OrdinalIgnoreCase);
         }
     }
 }

@@ -23,6 +23,10 @@ namespace System.Security.Cryptography.X509Certificates
         private const string PfxOrdinalWildcard = "." + PfxWildcard;
 
         private static string? s_userStoreRoot;
+        private static readonly PbeParameters s_storePbeParameters = new PbeParameters(
+            PbeEncryptionAlgorithm.Aes256Cbc,
+            HashAlgorithmName.SHA256,
+            iterationCount: 1);
 
         private readonly string _storePath;
 
@@ -132,7 +136,12 @@ namespace System.Security.Cryptography.X509Certificates
             // This may well be the first time that we've added something to this store.
             Directory.CreateDirectory(_storePath);
 
-            uint userId = Interop.Sys.GetEUid();
+            uint userId;
+            // SAFETY: To be audited
+            unsafe
+            {
+                userId = Interop.Sys.GetEUid();
+            }
             EnsureDirectoryPermissions(_storePath, userId);
 
             OpenSslX509CertificateReader cert = (OpenSslX509CertificateReader)certPal;
@@ -212,7 +221,7 @@ namespace System.Security.Cryptography.X509Certificates
                         throw new CryptographicException(SR.Format(SR.Cryptography_InvalidFilePermissions, stream.Name));
                     }
 
-                    byte[] pkcs12 = copy.Export(X509ContentType.Pkcs12)!;
+                    byte[] pkcs12 = copy.ExportPkcs12(s_storePbeParameters, null);
                     stream.Write(pkcs12, 0, pkcs12.Length);
                 }
             }
@@ -359,12 +368,16 @@ namespace System.Security.Cryptography.X509Certificates
         private static void EnsureDirectoryPermissions(string path, uint userId)
         {
             Interop.Sys.FileStatus dirStat;
-            if (Interop.Sys.Stat(path, out dirStat) != 0)
+            // SAFETY: To be audited
+            unsafe
             {
-                Interop.ErrorInfo error = Interop.Sys.GetLastErrorInfo();
-                throw new CryptographicException(
-                    SR.Cryptography_FileStatusError,
-                    new IOException(error.GetErrorMessage(), error.RawErrno));
+                if (Interop.Sys.Stat(path, out dirStat) != 0)
+                {
+                    Interop.ErrorInfo error = Interop.Sys.GetLastErrorInfo();
+                    throw new CryptographicException(
+                        SR.Cryptography_FileStatusError,
+                        new IOException(error.GetErrorMessage(), error.RawErrno));
+                }
             }
 
             if (dirStat.Uid != userId)

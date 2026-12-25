@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 
 using Internal.ReadyToRunConstants;
+using ILCompiler.DependencyAnalysisFramework;
 
 namespace ILCompiler.DependencyAnalysis.ReadyToRun
 {
@@ -12,11 +13,21 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
     {
         private class ImportTable : ArrayOfEmbeddedDataNode<Import>
         {
-            public ImportTable(string symbol) : base(symbol, nodeSorter: new EmbeddedObjectNodeComparer(CompilerComparer.Instance)) {}
+            private byte _alignment;
+
+            public ImportTable(string symbol, byte alignment) : base(symbol, nodeSorter: new EmbeddedObjectNodeComparer(CompilerComparer.Instance))
+            {
+                _alignment = alignment;
+            }
 
             public override bool ShouldSkipEmittingObjectNode(NodeFactory factory) => false;
 
             public override int ClassCode => (int)ObjectNodeOrder.ImportSectionNode;
+
+            protected override int GetAlignmentRequirement(NodeFactory factory)
+            {
+                return _alignment;
+            }
         }
 
         private readonly ImportTable _imports;
@@ -24,14 +35,12 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
         private readonly ArrayOfEmbeddedPointersNode<Signature> _signatures;
         // TODO: annoying - cannot enumerate the ArrayOfEmbeddedPointersNode so we must keep a copy.
         private readonly List<Signature> _signatureList;
-        private readonly GCRefMapNode _gcRefMap;
 
         private readonly ReadyToRunImportSectionType _type;
         private readonly ReadyToRunImportSectionFlags _flags;
         private readonly byte _entrySize;
         private readonly string _name;
         private readonly bool _emitPrecode;
-        private readonly bool _emitGCRefMap;
 
         private bool _materializedSignature;
 
@@ -39,25 +48,40 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
         {
             _name = name;
             _type = importType;
-            _flags = flags;
+            _flags = flags | (emitGCRefMap ? ReadyToRunImportSectionFlags.GCRefMap : ReadyToRunImportSectionFlags.None);
             _entrySize = entrySize;
             _emitPrecode = emitPrecode;
-            _emitGCRefMap = emitGCRefMap;
 
-            _imports = new ImportTable(_name + "_ImportBegin");
+            _imports = new ImportTable(_name + "_ImportBegin", entrySize);
             _signatures = new ArrayOfEmbeddedPointersNode<Signature>(_name + "_SigBegin", new EmbeddedObjectNodeComparer(CompilerComparer.Instance));
             _signatureList = new List<Signature>();
-            _gcRefMap = _emitGCRefMap ? new GCRefMapNode(this) : null;
         }
 
         public void MaterializeSignature(NodeFactory r2rFactory)
         {
             if (!_materializedSignature)
             {
+                bool requireCoreLibOnly = false;
+                if (IsEager)
+                {
+                    foreach (var module in r2rFactory.CompilationModuleGroup.CompilationModuleSet)
+                    {
+                        if (module == r2rFactory.TypeSystemContext.SystemModule)
+                        {
+                            requireCoreLibOnly = true;
+                            break;
+                        }
+                    }
+                }
+
                 _signatureList.MergeSortAllowDuplicates(new SortableDependencyNode.ObjectNodeComparer(CompilerComparer.Instance));
 
                 foreach (Signature signature in _signatureList)
                 {
+                    if (requireCoreLibOnly)
+                    {
+                        signature.RequireCoreLibOnly = true;
+                    }
                     signature.GetData(r2rFactory, relocsOnly: false);
                 }
                 _materializedSignature = true;
@@ -79,9 +103,9 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                 _signatureList.Add(import.ImportSignature.Target);
             }
 
-            if (_emitGCRefMap)
+            if (EmitGCRefMap)
             {
-                _gcRefMap.AddImport(import);
+                ((GCRefMapSignature)import.Signature).EmitGCRefMap = true;
             }
         }
 
@@ -89,7 +113,11 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
 
         public bool EmitPrecode => _emitPrecode;
 
+        public bool EmitGCRefMap => (_flags & ReadyToRunImportSectionFlags.GCRefMap) != 0;
+
         public bool IsEager => (_flags & ReadyToRunImportSectionFlags.Eager) != 0;
+
+        public bool IsEmpty => _signatureList.Count == 0;
 
         public override bool StaticDependenciesAreComputed => true;
 
@@ -125,24 +153,13 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                 dataBuilder.EmitUInt(0);
             }
 
-            if (_emitGCRefMap)
-            {
-                dataBuilder.EmitReloc(_gcRefMap, RelocType.IMAGE_REL_BASED_ADDR32NB, 0);
-            }
-            else
-            {
-                dataBuilder.EmitUInt(0);
-            }
+            dataBuilder.EmitUInt(0);
         }
 
-        public override IEnumerable<DependencyListEntry> GetStaticDependencies(NodeFactory context)
+        public override void AddStaticDependencies(DependencySink sink, NodeFactory context)
         {
-            yield return new DependencyListEntry(_imports, "Import section fixup data");
-            yield return new DependencyListEntry(_signatures, "Import section signatures");
-            if (_emitGCRefMap)
-            {
-                yield return new DependencyListEntry(_gcRefMap, "GC ref map");
-            }
+            sink.Add(_imports, "Import section fixup data");
+            sink.Add(_signatures, "Import section signatures");
         }
 
         protected override string GetName(NodeFactory context)
@@ -154,5 +171,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
         {
             return _name.CompareTo(((ImportSectionNode)other)._name);
         }
+
+        public int EntrySize => _entrySize;
     }
 }

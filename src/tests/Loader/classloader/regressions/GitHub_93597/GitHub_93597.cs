@@ -8,7 +8,7 @@ using Xunit;
 
 public class ReproGH93597 {
         [Fact]
-        [ActiveIssue("https://github.com/dotnet/runtimelab/issues/155", typeof(PlatformDetection), nameof(PlatformDetection.IsNonZeroLowerBoundArrayNotSupported))]
+        [ActiveIssue("https://github.com/dotnet/runtimelab/issues/155: Arrays with non-zero lower bounds", typeof(PlatformDetection), nameof(PlatformDetection.IsNonZeroLowerBoundArrayNotSupported))]
         public static int TestEntryPoint() {
                 var expected = new int[] {5,4,3,2,1};
 
@@ -28,7 +28,7 @@ public class ReproGH93597 {
                         Console.WriteLine ("caught ICE, good");
                         return 100;
                 }
-                ie.GetEnumerator(); // mono crashes here
+                ie.GetEnumerator();
                 return 101;
         }
 

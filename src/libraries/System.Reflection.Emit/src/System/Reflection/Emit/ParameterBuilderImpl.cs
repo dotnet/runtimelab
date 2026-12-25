@@ -68,8 +68,7 @@ namespace System.Reflection.Emit
     internal sealed class ParameterInfoWrapper : ParameterInfo
     {
         private readonly ParameterBuilderImpl _pb;
-        private readonly Type _type
-;
+        private readonly Type _type;
         public ParameterInfoWrapper(ParameterBuilderImpl pb, Type type)
         {
             _pb = pb;
@@ -80,12 +79,18 @@ namespace System.Reflection.Emit
 
         public override string? Name => _pb.Name;
 
-        public override int Position => _pb.Position;
+        // `ParameterBuilder.Position` is the metadata sequence number: 0 is the
+        // return parameter (which describes the return type, e.g. `[return: MarshalAs]`),
+        // and 1 is the first parameter. `ParameterInfo.Position` is zero-based instead,
+        // with -1 for the return parameter (`MethodInfo.ReturnParameter`).
+        public override int Position => _pb.Position - 1;
 
         public override Type ParameterType => _type;
 
         public override bool HasDefaultValue => _pb._defaultValue != DBNull.Value;
 
         public override object? DefaultValue => HasDefaultValue ? _pb._defaultValue : null;
+
+        public override Type GetModifiedParameterType() => ParameterType;
     }
 }

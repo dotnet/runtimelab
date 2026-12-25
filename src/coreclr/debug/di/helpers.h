@@ -13,7 +13,7 @@
 
 //-----------------------------------------------------------------------------
 // Smartpointer for internal Addref/Release
-// Using Wrapper / Holder infrastructure from src\inc\Holder.h
+// Using LifetimeHolder from src\coreclr\inc\holder.h
 //-----------------------------------------------------------------------------
 template <typename TYPE>
 inline void HolderRSRelease(TYPE *value)
@@ -72,7 +72,7 @@ class BaseSmartPtr
 public:
     BaseSmartPtr () {
         // Ensure that these smart-ptrs are really ptr-sized.
-        static_assert_no_msg(sizeof(*this) == sizeof(void*));
+        static_assert(sizeof(*this) == sizeof(void*));
         m_ptr = NULL;
     }
     explicit BaseSmartPtr (TYPE * ptr) : m_ptr(NULL) {

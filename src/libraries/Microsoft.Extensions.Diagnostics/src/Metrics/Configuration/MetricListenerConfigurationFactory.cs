@@ -13,12 +13,13 @@ namespace Microsoft.Extensions.Diagnostics.Metrics.Configuration
 
         public MetricListenerConfigurationFactory(IEnumerable<MetricsConfiguration> configurations)
         {
-            _configurations = configurations ?? throw new ArgumentNullException(nameof(configurations));
+            ArgumentNullException.ThrowIfNull(configurations);
+            _configurations = configurations;
         }
 
         public IConfiguration GetConfiguration(string listenerName)
         {
-            ThrowHelper.ThrowIfNull(listenerName);
+            ArgumentNullException.ThrowIfNull(listenerName);
 
             var configurationBuilder = new ConfigurationBuilder();
             foreach (MetricsConfiguration configuration in _configurations)

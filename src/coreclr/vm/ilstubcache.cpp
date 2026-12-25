@@ -22,6 +22,7 @@ ILStubCache::ILStubCache(LoaderAllocator *pAllocator)
     : m_crst(CrstStubCache, CRST_UNSAFE_ANYMODE)
     , m_pAllocator(pAllocator)
     , m_pStubMT(NULL)
+    , m_pCollectibleStubResolvers(NULL)
 {
     WRAPPER_NO_CONTRACT;
 }
@@ -70,15 +71,14 @@ void CreateModuleIndependentSignature(LoaderHeap* pCreationHeap,
 // static
 MethodDesc* ILStubCache::CreateAndLinkNewILStubMethodDesc(LoaderAllocator* pAllocator, MethodTable* pMT, DWORD dwStubFlags,
                                              Module* pSigModule, PCCOR_SIGNATURE pSig, DWORD cbSig, SigTypeContext *pTypeContext,
-                                             ILStubLinker* pStubLinker)
+                                             ILStubLinker* pStubLinker, BOOL isAsync /* = FALSE */)
 {
-    CONTRACT (MethodDesc*)
+    CONTRACTL
     {
         STANDARD_VM_CHECK;
         PRECONDITION(CheckPointer(pMT, NULL_NOT_OK));
-        POSTCONDITION(CheckPointer(RETVAL));
     }
-    CONTRACT_END;
+    CONTRACTL_END;
     AllocMemTracker amTracker;
 
     MethodDesc *pStubMD = ILStubCache::CreateNewMethodDesc(pAllocator->GetHighFrequencyHeap(),
@@ -86,6 +86,7 @@ MethodDesc* ILStubCache::CreateAndLinkNewILStubMethodDesc(LoaderAllocator* pAllo
                                                            dwStubFlags,
                                                            pSigModule,
                                                            pSig, cbSig,
+                                                           isAsync,
                                                            pTypeContext,
                                                            &amTracker);
 
@@ -97,33 +98,19 @@ MethodDesc* ILStubCache::CreateAndLinkNewILStubMethodDesc(LoaderAllocator* pAllo
 
     pResolver->SetStubMethodDesc(pStubMD);
 
+    pResolver->FinalizeILStub(pStubLinker);
 
+    if (pAllocator->IsCollectible())
     {
-        UINT   maxStack;
-        size_t cbCode = pStubLinker->Link(&maxStack);
-        DWORD cbSig = pStubLinker->GetLocalSigSize();
-
-        COR_ILMETHOD_DECODER * pILHeader = pResolver->AllocGeneratedIL(cbCode, cbSig, maxStack);
-        BYTE * pbBuffer   = (BYTE *)pILHeader->Code;
-        BYTE * pbLocalSig = (BYTE *)pILHeader->LocalVarSig;
-        _ASSERTE(cbSig == pILHeader->cbLocalVarSig);
-
-        size_t numEH = pStubLinker->GetNumEHClauses();
-        if (numEH > 0)
-        {
-            pStubLinker->WriteEHClauses(pResolver->AllocEHSect(numEH));
-        }
-
-        pStubLinker->GenerateCode(pbBuffer, cbCode);
-        pStubLinker->GetLocalSig(pbLocalSig, cbSig);
-
-        pResolver->SetJitFlags(CORJIT_FLAGS(CORJIT_FLAGS::CORJIT_FLAG_IL_STUB));
+        // The stub may never be compiled, so its compile-time state
+        // may need to be freed when the LoaderAllocator is unloaded.
+        ILStubCache* pCache = pAllocator->GetILStubCache();
+        CrstHolder ch(&pCache->m_crst);
+        pResolver->m_pNextCollectibleResolver = pCache->m_pCollectibleStubResolvers;
+        pCache->m_pCollectibleStubResolvers = pResolver;
     }
 
-    pResolver->SetTokenLookupMap(pStubLinker->GetTokenLookupMap());
-
-    RETURN pStubMD;
-
+    return pStubMD;
 }
 
 
@@ -141,22 +128,23 @@ namespace
 
         switch (type)
         {
-            case DynamicMethodDesc::StubCLRToNativeInterop: return "IL_STUB_PInvoke";
-            case DynamicMethodDesc::StubCLRToCOMInterop:    return "IL_STUB_CLRtoCOM";
-            case DynamicMethodDesc::StubNativeToCLRInterop: return "IL_STUB_ReversePInvoke";
+            case DynamicMethodDesc::StubPInvoke:
+            case DynamicMethodDesc::StubPInvokeDelegate:
+            case DynamicMethodDesc::StubPInvokeCalli:
+            case DynamicMethodDesc::StubPInvokeVarArg:      return "IL_STUB_PInvoke";
+            case DynamicMethodDesc::StubReversePInvoke:     return "IL_STUB_ReversePInvoke";
             case DynamicMethodDesc::StubCOMToCLRInterop:    return "IL_STUB_COMtoCLR";
             case DynamicMethodDesc::StubStructMarshalInterop: return "IL_STUB_StructMarshal";
             case DynamicMethodDesc::StubArrayOp:            return "IL_STUB_Array";
             case DynamicMethodDesc::StubMulticastDelegate:  return "IL_STUB_MulticastDelegate_Invoke";
             case DynamicMethodDesc::StubDelegateInvokeMethod:  return "IL_STUB_Delegate_Invoke";
-#ifdef FEATURE_INSTANTIATINGSTUB_AS_IL
             case DynamicMethodDesc::StubUnboxingIL:         return "IL_STUB_UnboxingStub";
             case DynamicMethodDesc::StubInstantiating:      return "IL_STUB_InstantiatingStub";
-#endif
-            case DynamicMethodDesc::StubWrapperDelegate:    return "IL_STUB_WrapperDelegate_Invoke";
             case DynamicMethodDesc::StubTailCallStoreArgs:  return "IL_STUB_StoreTailCallArgs";
             case DynamicMethodDesc::StubTailCallCallTarget: return "IL_STUB_CallTailCallTarget";
-            case DynamicMethodDesc::StubVirtualStaticMethodDispatch: return "IL_STUB_bVirtualStaticMethodDispatch";
+            case DynamicMethodDesc::StubVirtualStaticMethodDispatch: return "IL_STUB_VirtualStaticMethodDispatch";
+            case DynamicMethodDesc::StubDelegateShuffleThunk: return "IL_STUB_DelegateShuffleThunk";
+            case DynamicMethodDesc::StubAsyncResume:        return "IL_STUB_AsyncResume";
             default:
                 UNREACHABLE_MSG("Unknown stub type");
         }
@@ -165,16 +153,15 @@ namespace
 
 // static
 MethodDesc* ILStubCache::CreateNewMethodDesc(LoaderHeap* pCreationHeap, MethodTable* pMT, DWORD dwStubFlags,
-                                             Module* pSigModule, PCCOR_SIGNATURE pSig, DWORD cbSig, SigTypeContext *pTypeContext,
+                                             Module* pSigModule, PCCOR_SIGNATURE pSig, DWORD cbSig, BOOL isAsync, SigTypeContext *pTypeContext,
                                              AllocMemTracker* pamTracker)
 {
-    CONTRACT (MethodDesc*)
+    CONTRACTL
     {
         STANDARD_VM_CHECK;
         PRECONDITION(CheckPointer(pMT, NULL_NOT_OK));
-        POSTCONDITION(CheckPointer(RETVAL));
     }
-    CONTRACT_END;
+    CONTRACTL_END;
 
     // @TODO: reuse the same chunk for multiple methods
     MethodDescChunk* pChunk = MethodDescChunk::CreateChunk(pCreationHeap,
@@ -182,6 +169,7 @@ MethodDesc* ILStubCache::CreateNewMethodDesc(LoaderHeap* pCreationHeap, MethodTa
                                                            mcDynamic,
                                                            TRUE /* fNonVtableSlot */,
                                                            TRUE /* fNativeCodeSlot */,
+                                                           isAsync /* HasAsyncMethodData */,
                                                            pMT,
                                                            pamTracker);
 
@@ -194,7 +182,13 @@ MethodDesc* ILStubCache::CreateNewMethodDesc(LoaderHeap* pCreationHeap, MethodTa
     // the no metadata part of the method desc
     pMD->m_pszMethodName = (PTR_CUTF8)"IL_STUB";
     pMD->InitializeFlags(DynamicMethodDesc::FlagPublic | DynamicMethodDesc::FlagIsILStub);
-    pMD->SetTemporaryEntryPoint(pamTracker);
+
+    if (isAsync)
+    {
+        pMD->SetHasAsyncMethodData();
+        // Async stubs are standalone AsyncCall methods that do not form variant pairs.
+        pMD->GetAddrOfAsyncMethodData()->flags = AsyncMethodFlags::AsyncCall;
+    }
 
     //
     // convert signature to a compatible signature if needed
@@ -225,6 +219,7 @@ MethodDesc* ILStubCache::CreateNewMethodDesc(LoaderHeap* pCreationHeap, MethodTa
         pMD->SetFlags(DynamicMethodDesc::FlagStatic);
         pMD->SetStatic();
     }
+    pMD->SetTemporaryEntryPoint(pamTracker);
 
     pMD->m_pResolver = (ILStubResolver*)pamTracker->Track(pCreationHeap->AllocMem(S_SIZE_T(sizeof(ILStubResolver))));
 #ifdef _DEBUG
@@ -248,12 +243,6 @@ MethodDesc* ILStubCache::CreateNewMethodDesc(LoaderHeap* pCreationHeap, MethodTa
         pMD->SetILStubType(DynamicMethodDesc::StubDelegateInvokeMethod);
     }
     else
-    if (SF_IsWrapperDelegateStub(dwStubFlags))
-    {
-        pMD->SetILStubType(DynamicMethodDesc::StubWrapperDelegate);
-    }
-    else
-#ifdef FEATURE_INSTANTIATINGSTUB_AS_IL
     if (SF_IsUnboxingILStub(dwStubFlags))
     {
         pMD->SetILStubType(DynamicMethodDesc::StubUnboxingIL);
@@ -264,7 +253,6 @@ MethodDesc* ILStubCache::CreateNewMethodDesc(LoaderHeap* pCreationHeap, MethodTa
         pMD->SetILStubType(DynamicMethodDesc::StubInstantiating);
     }
     else
-#endif
     if (SF_IsTailCallStoreArgsStub(dwStubFlags))
     {
         pMD->SetILStubType(DynamicMethodDesc::StubTailCallStoreArgs);
@@ -275,26 +263,25 @@ MethodDesc* ILStubCache::CreateNewMethodDesc(LoaderHeap* pCreationHeap, MethodTa
         pMD->SetILStubType(DynamicMethodDesc::StubTailCallCallTarget);
     }
     else
+    if (SF_IsAsyncResumeStub(dwStubFlags))
+    {
+        pMD->SetILStubType(DynamicMethodDesc::StubAsyncResume);
+    }
+    else
 #ifdef FEATURE_COMINTEROP
     if (SF_IsCOMStub(dwStubFlags))
     {
+        // Forward CLR->COM calls are compiled as transient IL on the CLR->COM MethodDesc itself,
+        // so they never get an IL stub MethodDesc of their own.
+        _ASSERTE(SF_IsReverseStub(dwStubFlags));
+
         // mark certain types of stub MDs with random flags so ILStubManager recognizes them
-        if (SF_IsReverseStub(dwStubFlags))
-        {
-            pMD->SetILStubType(DynamicMethodDesc::StubCOMToCLRInterop);
-        }
-        else
-        {
-            pMD->SetILStubType(DynamicMethodDesc::StubCLRToCOMInterop);
-        }
+        pMD->SetILStubType(DynamicMethodDesc::StubCOMToCLRInterop);
     }
     else
 #endif
     if (SF_IsStructMarshalStub(dwStubFlags))
     {
-        // Struct marshal stub MethodDescs might be directly called from `call` IL instructions
-        // so we want to keep their compile time data alive as long as the LoaderAllocator in case they're used again.
-        pMD->GetILStubResolver()->SetLoaderHeap(pCreationHeap);
         pMD->SetILStubType(DynamicMethodDesc::StubStructMarshalInterop);
     }
     else
@@ -303,23 +290,35 @@ MethodDesc* ILStubCache::CreateNewMethodDesc(LoaderHeap* pCreationHeap, MethodTa
         pMD->SetILStubType(DynamicMethodDesc::StubVirtualStaticMethodDispatch);
     }
     else
+    if (SF_IsDelegateShuffleThunk(dwStubFlags))
+    {
+        pMD->SetILStubType(DynamicMethodDesc::StubDelegateShuffleThunk);
+    }
+    else
     {
         // mark certain types of stub MDs with random flags so ILStubManager recognizes them
         if (SF_IsReverseStub(dwStubFlags))
         {
-            pMD->SetILStubType(DynamicMethodDesc::StubNativeToCLRInterop);
+            pMD->SetILStubType(DynamicMethodDesc::StubReversePInvoke);
         }
         else
         {
             if (SF_IsDelegateStub(dwStubFlags))
             {
-                pMD->SetFlags(DynamicMethodDesc::FlagIsDelegate);
+                pMD->SetILStubType(DynamicMethodDesc::StubPInvokeDelegate);
             }
             else if (SF_IsCALLIStub(dwStubFlags))
             {
-                pMD->SetFlags(DynamicMethodDesc::FlagIsCALLI);
+                pMD->SetILStubType(DynamicMethodDesc::StubPInvokeCalli);
             }
-            pMD->SetILStubType(DynamicMethodDesc::StubCLRToNativeInterop);
+            else if (SF_IsVarArgStub(dwStubFlags))
+            {
+                pMD->SetILStubType(DynamicMethodDesc::StubPInvokeVarArg);
+            }
+            else
+            {
+                pMD->SetILStubType(DynamicMethodDesc::StubPInvoke);
+            }
         }
     }
 
@@ -350,7 +349,98 @@ MethodDesc* ILStubCache::CreateNewMethodDesc(LoaderHeap* pCreationHeap, MethodTa
     pMD->m_pDebugMethodTable = pMT;
 #endif // _DEBUG
 
-    RETURN pMD;
+    return pMD;
+}
+
+// Creates a DynamicMethodDesc that wraps pre-compiled R2R stub code.
+// Unlike regular IL stubs, this does not create a resolver or precode - it points
+// directly to the R2R native code.
+MethodDesc* ILStubCache::CreateR2RBackedILStub(
+    LoaderAllocator* pAllocator,
+    MethodTable* pMT,
+    PCODE r2rEntryPoint,
+    DWORD stubType, // DynamicMethodDesc::ILStubType
+    PCCOR_SIGNATURE pSig,
+    DWORD cbSig,
+    AllocMemTracker* pamTracker)
+{
+    CONTRACTL
+    {
+        STANDARD_VM_CHECK;
+        PRECONDITION(CheckPointer(pAllocator));
+        PRECONDITION(CheckPointer(pMT));
+        PRECONDITION(r2rEntryPoint != (PCODE)NULL);
+        PRECONDITION(stubType != DynamicMethodDesc::StubNotSet);
+        PRECONDITION(CheckPointer(pamTracker));
+    }
+    CONTRACTL_END;
+
+    DynamicMethodDesc::ILStubType ilStubType = (DynamicMethodDesc::ILStubType)stubType;
+
+    LoaderHeap* pCreationHeap = pAllocator->GetHighFrequencyHeap();
+
+    MethodDescChunk* pChunk = MethodDescChunk::CreateChunk(
+        pCreationHeap,
+        1,                      // count
+        mcDynamic,              // classification
+        TRUE,                   // fNonVtableSlot - Dynamic methods don't have vtable slots
+        TRUE,                   // fNativeCodeSlot - we will set the native code pointer directly to the R2R entry point
+        FALSE,                  // HasAsyncMethodData
+        pMT,
+        pamTracker);
+
+    DynamicMethodDesc* pMD = (DynamicMethodDesc*)pChunk->GetFirstMethodDesc();
+
+    pMD->SetMemberDef(0);
+    pMD->SetSlot(MethodTable::NO_SLOT);
+
+    // Determine static vs instance from the signature calling convention
+    SigPointer sigPtr(pSig, cbSig);
+    uint32_t callConvInfo;
+    IfFailThrow(sigPtr.GetCallingConvInfo(&callConvInfo));
+
+    if (callConvInfo & CORINFO_CALLCONV_HASTHIS)
+    {
+        pMD->InitializeFlags(DynamicMethodDesc::FlagPublic |
+                            DynamicMethodDesc::FlagIsILStub);
+    }
+    else
+    {
+        pMD->SetStatic();
+        pMD->InitializeFlags(DynamicMethodDesc::FlagPublic |
+                            DynamicMethodDesc::FlagStatic |
+                            DynamicMethodDesc::FlagIsILStub);
+    }
+
+    pMD->SetILStubType(ilStubType);
+
+    // No resolver needed - code already exists in R2R image
+    pMD->m_pResolver = nullptr;
+
+    pMD->m_pszMethodName = GetStubMethodName(ilStubType);
+
+    pMD->SetStoredMethodSig((PCCOR_SIGNATURE)pSig, cbSig);
+
+#ifdef TARGET_WASMARCH
+    PCODE pEntryPoint = pMD->GetTemporaryEntryPoint();
+    PortableEntryPoint::SetActualCode(pEntryPoint, (void*)PCODEToPINSTR(r2rEntryPoint));
+#else
+    // Set the native code directly - no precode needed since code already exists
+    pMD->SetNativeCodeInterlocked(r2rEntryPoint);
+#endif // TARGET_WASMARCH
+
+    pChunk->DetermineAndSetIsEligibleForTieredCompilation();
+
+#ifdef _DEBUG
+    pMD->m_pszDebugMethodName = pMD->m_pszMethodName;
+    pMD->m_pszDebugClassName = "ILStubClass";
+    pMD->m_pszDebugMethodSignature = FormatSig(pMD, pCreationHeap, pamTracker);
+    pMD->m_pDebugMethodTable = pMT;
+#endif // _DEBUG
+
+    LOG((LF_STUBS, LL_INFO1000, "ILSTUBCACHE: ILStubCache::CreateR2RBackedILStub StubMD: %p\n", pMD));
+
+    return pMD;
 }
 
 //
@@ -359,15 +449,13 @@ MethodDesc* ILStubCache::CreateNewMethodDesc(LoaderHeap* pCreationHeap, MethodTa
 //
 MethodTable* ILStubCache::GetOrCreateStubMethodTable(Module* pModule)
 {
-    CONTRACT (MethodTable*)
+    CONTRACTL
     {
         THROWS;
         GC_TRIGGERS;
         MODE_ANY;
-        INJECT_FAULT(COMPlusThrowOM());
-        POSTCONDITION(CheckPointer(RETVAL));
     }
-    CONTRACT_END;
+    CONTRACTL_END;
 
 #ifdef _DEBUG
     if (pModule->IsSystem())
@@ -396,7 +484,7 @@ MethodTable* ILStubCache::GetOrCreateStubMethodTable(Module* pModule)
         }
     }
 
-    RETURN m_pStubMT;
+    return m_pStubMT;
 }
 
 
@@ -494,12 +582,11 @@ MethodDesc* ILStubCache::GetStubMethodDesc(
     bool& bILStubCreator,
     MethodDesc *pLastMD)
 {
-    CONTRACT (MethodDesc*)
+    CONTRACTL
     {
         STANDARD_VM_CHECK;
-        POSTCONDITION(CheckPointer(RETVAL));
     }
-    CONTRACT_END;
+    CONTRACTL_END;
 
     MethodDesc*     pMD         = NULL;
 
@@ -542,7 +629,8 @@ MethodDesc* ILStubCache::GetStubMethodDesc(
         }
 
         MethodTable *pStubMT = GetOrCreateStubMethodTable(pSigLoaderModule);
-        pMD = ILStubCache::CreateNewMethodDesc(m_pAllocator->GetHighFrequencyHeap(), pStubMT, dwStubFlags, pSigModule, pSig, cbSig, pTypeContext, pamTracker);
+        BOOL isAsync = pTargetMD == NULL ? FALSE: pTargetMD->IsAsyncMethod();
+        pMD = ILStubCache::CreateNewMethodDesc(m_pAllocator->GetHighFrequencyHeap(), pStubMT, dwStubFlags, pSigModule, pSig, cbSig, isAsync, pTypeContext, pamTracker);
 
         if (SF_IsSharedStub(dwStubFlags))
         {
@@ -579,11 +667,11 @@ MethodDesc* ILStubCache::GetStubMethodDesc(
 #ifdef _DEBUG
     CQuickBytes qbManaged;
     PrettyPrintSig(pSig,  cbSig, "*",  &qbManaged, pSigModule->GetMDImport(), NULL);
-    LOG((LF_STUBS, LL_INFO1000, "ILSTUBCACHE: ILStubCache::GetStubMethodDesc %s StubMD: %p module: %p blob: %p sig: %s\n", pszResult, pMD, pSigModule, pBlob, qbManaged.Ptr()));
+    LOG((LF_STUBS, LL_INFO1000, "ILSTUBCACHE: ILStubCache::GetStubMethodDesc %s StubMD: %p module: %p blob: %p sig: %s\n", pszResult, pMD, pSigModule, pBlob, (char*)qbManaged.Ptr()));
 #endif // _DEBUG
 #endif // DACCESS_COMPILE
 
-    RETURN pMD;
+    return pMD;
 }
 
 void ILStubCache::DeleteEntry(ILStubHashBlob* pHashBlob)
@@ -625,6 +713,28 @@ void ILStubCache::AddMethodDescChunkWithLockTaken(MethodDesc *pMD)
 #endif // DACCESS_COMPILE
 }
 
+void ILStubCache::FreeCollectibleStubsCompileTimeState()
+{
+    CONTRACTL
+    {
+        NOTHROW;
+        GC_NOTRIGGER;
+        MODE_ANY;
+    }
+    CONTRACTL_END;
+
+#ifndef DACCESS_COMPILE
+    // This method doesn't take m_crst, because it's only called from LoaderAllocator::Terminate,
+    // when nothing can create or use the stubs anymore.
+    for (ILStubResolver* pResolver = m_pCollectibleStubResolvers;
+        pResolver != NULL;
+        pResolver = pResolver->m_pNextCollectibleResolver)
+    {
+        pResolver->FreeCompileTimeState();
+    }
+#endif // DACCESS_COMPILE
+}
+
 ILStubCache::ILStubCacheTraits::count_t ILStubCache::ILStubCacheTraits::Hash(_In_ key_t key)
 {
     LIMITED_METHOD_CONTRACT;
@@ -634,7 +744,7 @@ ILStubCache::ILStubCacheTraits::count_t ILStubCache::ILStubCacheTraits::Hash(_In
 
     for (size_t i = 0; i < cb; i++)
     {
-        hash = _rotl(hash, 1) + key->m_rgbBlobData[i];
+        hash = minipal_rotate_left32(hash, 1) + key->m_rgbBlobData[i];
     }
 
     return hash;

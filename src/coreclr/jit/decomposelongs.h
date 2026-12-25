@@ -14,19 +14,22 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 #define _DECOMPOSELONGS_H_
 
 #include "compiler.h"
+#include "lower.h"
 
 class DecomposeLongs
 {
 public:
-    DecomposeLongs(Compiler* compiler)
+    DecomposeLongs(Compiler* compiler, Lowering* lowering)
         : m_compiler(compiler)
+        , m_lowering(lowering)
+        , m_storeLclVarsTemps(compiler->getAllocator(CMK_Generic))
     {
     }
 
     void PrepareForDecomposition();
     void DecomposeBlock(BasicBlock* block);
 
-    static void DecomposeRange(Compiler* compiler, LIR::Range& range);
+    static void DecomposeRange(Compiler* compiler, Lowering* lowering, LIR::Range& range);
 
 private:
     inline LIR::Range& Range() const
@@ -46,6 +49,7 @@ private:
     GenTree* DecomposeLclFld(LIR::Use& use);
     GenTree* DecomposeStoreLclVar(LIR::Use& use);
     GenTree* DecomposeStoreLclFld(LIR::Use& use);
+    GenTree* DecomposeStoreLclVars(GenTreeStoreLclVars* store);
     GenTree* DecomposeCast(LIR::Use& use);
     GenTree* DecomposeCnsLng(LIR::Use& use);
     GenTree* DecomposeFieldList(GenTreeFieldList* fieldList, GenTreeOp* longNode);
@@ -57,13 +61,15 @@ private:
     GenTree* DecomposeArith(LIR::Use& use);
     GenTree* DecomposeShift(LIR::Use& use);
     GenTree* DecomposeRotate(LIR::Use& use);
-    GenTree* DecomposeMul(LIR::Use& use);
+    GenTree* DecomposeMulLong(LIR::Use& use);
     GenTree* DecomposeUMod(LIR::Use& use);
     GenTree* DecomposeSelect(LIR::Use& use);
 
 #ifdef FEATURE_HW_INTRINSICS
     GenTree* DecomposeHWIntrinsic(LIR::Use& use);
     GenTree* DecomposeHWIntrinsicGetElement(LIR::Use& use, GenTreeHWIntrinsic* node);
+    GenTree* DecomposeHWIntrinsicToScalar(LIR::Use& use, GenTreeHWIntrinsic* node);
+    GenTree* DecomposeHWIntrinsicMoveMask(LIR::Use& use, GenTreeHWIntrinsic* node);
 #endif // FEATURE_HW_INTRINSICS
 
     GenTree* OptimizeCastFromDecomposedLong(GenTreeCast* cast, GenTree* nextNode);
@@ -74,12 +80,17 @@ private:
     GenTree* EnsureIntSized(GenTree* node, bool signExtend);
 
     GenTree*          StoreNodeToVar(LIR::Use& use);
+    void              DecomposeMultiRegStore(GenTreeLclVar* store);
+    unsigned          GetStoreLclVarsTemp(unsigned index);
     static genTreeOps GetHiOper(genTreeOps oper);
     static genTreeOps GetLoOper(genTreeOps oper);
 
     // Data
     Compiler*   m_compiler;
+    Lowering*   m_lowering;
     LIR::Range* m_range;
+
+    jitstd::vector<unsigned> m_storeLclVarsTemps;
 };
 
 #endif // _DECOMPOSELONGS_H_

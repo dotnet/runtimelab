@@ -9,6 +9,7 @@ using System.Threading;
 using System.Runtime.InteropServices;
 using System.Runtime;
 using Xunit;
+using TestLibrary;
 
 namespace LOHPin
 {
@@ -23,6 +24,7 @@ namespace LOHPin
          *   - compact LOH then check the address of the objects
          * */
  
+        [SkipOnCoreClr("This test is not compatible with GC stress.", RuntimeTestModes.AnyGCStress)]
         [Fact]
         public static int TestEntryPoint()
         {

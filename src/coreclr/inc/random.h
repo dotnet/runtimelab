@@ -19,6 +19,8 @@
 #define _CLRRANDOM_H_
 
 #include <math.h>
+#include "minipal/time.h"
+#include "minipal/thread.h"
 
 //
 // Forbid the use of srand()/rand(), as these are globally shared facilities and our use of them would
@@ -73,10 +75,7 @@ public:
     void Init()
     {
         LIMITED_METHOD_CONTRACT;
-        LARGE_INTEGER time;
-        if (!QueryPerformanceCounter(&time))
-            time.QuadPart = GetTickCount();
-        Init((int)time.u.LowPart ^ GetCurrentThreadId() ^ GetCurrentProcessId());
+        Init((int)(minipal_hires_ticks() ^ minipal_get_current_thread_id() ^ minipal_get_current_process_id()));
     }
 
     void Init(int Seed)

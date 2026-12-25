@@ -63,10 +63,14 @@ namespace System.IO.Pipes.Tests
             const int LOGON32_PROVIDER_DEFAULT = 0;
             const int LOGON32_LOGON_INTERACTIVE = 2;
 
-            if (!LogonUser(TestAccountName, ".", testAccountPassword, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, out _testAccountTokenHandle))
+            // SAFETY: To be audited
+            unsafe
             {
-                _testAccountTokenHandle = null;
-                throw new Exception($"Failed to get SafeAccessTokenHandle for test account {TestAccountName}", new Win32Exception());
+                if (!LogonUser(TestAccountName, ".", testAccountPassword, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, out _testAccountTokenHandle))
+                {
+                    _testAccountTokenHandle = null;
+                    throw new Exception($"Failed to get SafeAccessTokenHandle for test account {TestAccountName}", new Win32Exception());
+                }
             }
         }
 
@@ -112,7 +116,7 @@ namespace System.IO.Pipes.Tests
         }
 
         [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern bool LogonUser(string userName, string domain, string password, int logonType, int logonProvider, out SafeAccessTokenHandle safeAccessTokenHandle);
+        private static extern unsafe bool LogonUser(string userName, string domain, string password, int logonType, int logonProvider, out SafeAccessTokenHandle safeAccessTokenHandle);
     }
 
     /// <summary>
@@ -123,7 +127,6 @@ namespace System.IO.Pipes.Tests
     {
         public static bool IsSupportedWindowsVersionAndPrivilegedProcess => PlatformDetection.IsPrivilegedProcess
             && PlatformDetection.IsWindows
-            && !PlatformDetection.IsWindows7
             && !PlatformDetection.IsWindowsNanoServer
             && !PlatformDetection.IsWindowsServerCore;
 
@@ -135,7 +138,7 @@ namespace System.IO.Pipes.Tests
         }
 
         [OuterLoop("Requires admin privileges")]
-        [ConditionalFact(nameof(IsSupportedWindowsVersionAndPrivilegedProcess))]
+        [ConditionalFact(typeof(NamedPipeTest_CurrentUserOnly_Windows), nameof(IsSupportedWindowsVersionAndPrivilegedProcess))]
         public async Task Connection_UnderDifferentUsers_CurrentUserOnlyOnServer_InvalidClientConnectionAttempts_DoNotBlockSuccessfulClient()
         {
             string name = PipeStreamConformanceTests.GetUniquePipeName();
@@ -169,7 +172,7 @@ namespace System.IO.Pipes.Tests
             Volatile.Write(ref invalidClientShouldStop, true);
         }
 
-        [ConditionalTheory(nameof(IsSupportedWindowsVersionAndPrivilegedProcess))]
+        [ConditionalTheory(typeof(NamedPipeTest_CurrentUserOnly_Windows), nameof(IsSupportedWindowsVersionAndPrivilegedProcess))]
         [InlineData(PipeOptions.None, PipeOptions.None, PipeDirection.InOut)] // Fails even without CurrentUserOnly, because under the default pipe ACL, other users are denied Write access, and client is requesting PipeDirection.InOut
         [InlineData(PipeOptions.None, PipeOptions.CurrentUserOnly, PipeDirection.In)]
         [InlineData(PipeOptions.None, PipeOptions.CurrentUserOnly, PipeDirection.InOut)]
@@ -211,7 +214,7 @@ namespace System.IO.Pipes.Tests
             }
         }
 
-        [ConditionalTheory(nameof(IsSupportedWindowsVersionAndPrivilegedProcess))]
+        [ConditionalTheory(typeof(NamedPipeTest_CurrentUserOnly_Windows), nameof(IsSupportedWindowsVersionAndPrivilegedProcess))]
         [InlineData(false)]
         [InlineData(true)]
         public void Allow_Connection_UnderDifferentUsers_ForClientReading(bool useTimeSpan)

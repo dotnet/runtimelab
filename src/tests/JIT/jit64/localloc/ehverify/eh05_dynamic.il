@@ -10,6 +10,7 @@
 
 .assembly extern mscorlib{}
 .assembly extern localloc_common{}
+.assembly extern Microsoft.DotNet.XUnitExtensions { .publickeytoken = (31 BF 38 56 AD 36 4E 35 ) }
 .assembly 'eh05_dynamic_il'{}
 
 .class public auto ansi beforefieldinit LocallocTest
@@ -26,7 +27,7 @@
       IL_0014:  throw
 
     }  // end .try
-    catch [mscorlib]System.Object 
+    catch [mscorlib]System.Object
     {
       IL_0015:  pop
       IL_0000:  ldc.i4.4
@@ -54,7 +55,7 @@
       IL_0005:  leave.s    IL_002d
 
     }  // end .try
-    catch [mscorlib]System.InvalidProgramException 
+    catch [mscorlib]System.InvalidProgramException
     {
       IL_0007:  pop
       IL_0008:  ldstr      "InvalidProgramException was caught."
@@ -62,7 +63,7 @@
       IL_0012:  leave.s    IL_003b
 
     }  // end handler
-    catch [mscorlib]System.Security.VerificationException 
+    catch [mscorlib]System.Security.VerificationException
     {
       IL_0014:  pop
       IL_0015:  ldstr      "Security.VerificationException was caught."
@@ -70,14 +71,14 @@
       IL_001f:  leave.s    IL_003b
 
     }  // end handler
-    catch [mscorlib]System.Exception 
+    catch [mscorlib]System.Exception
     {
       IL_0021:  callvirt   instance string [mscorlib]System.Exception::ToString()
       IL_0026:  call       void [System.Console]System.Console::WriteLine(string)
       IL_002b:  leave.s    IL_002d
 
     }  // end handler
-    
+
     IL_002d:  ldstr      "Failed"
     IL_0032:  call       void [System.Console]System.Console::WriteLine(string)
     IL_0037:  ldc.i4.1
@@ -94,7 +95,7 @@
     IL_004b:  ret
   } // end of method LocallocTest::Main
 
-  .method public hidebysig specialname rtspecialname 
+  .method public hidebysig specialname rtspecialname
           instance void  .ctor() cil managed
   {
     .maxstack  8

@@ -29,7 +29,7 @@ namespace System.Net
         public static void Associate(object? thisOrContextObject, object first, object second, [CallerMemberName] string? memberName = null) =>
             Log.Associate(IdOf(thisOrContextObject), memberName, IdOf(first), IdOf(second));
 
-        [Event(AssociateEventId, Level = EventLevel.Informational, Keywords = Keywords.Default, Message = "[{2}]<-->[{3}]")]
+        [Event(AssociateEventId, Level = EventLevel.Informational, Message = "[{2}]<-->[{3}]")]
         private void Associate(string thisOrContextObject, string? memberName, string first, string second)
         {
             Debug.Assert(IsEnabled());
@@ -39,7 +39,7 @@ namespace System.Net
         [UnconditionalSuppressMessage("ReflectionAnalysis", "IL2026:UnrecognizedReflectionPattern",
                    Justification = EventSourceSuppressMessage)]
         [NonEvent]
-        private unsafe void WriteEvent(int eventId, string? arg1, string? arg2, string? arg3, string? arg4)
+        private void WriteEvent(int eventId, string? arg1, string? arg2, string? arg3, string? arg4)
         {
             arg1 ??= "";
             arg2 ??= "";
@@ -54,28 +54,32 @@ namespace System.Net
                 const int NumEventDatas = 4;
                 EventData* descrs = stackalloc EventData[NumEventDatas];
 
-                descrs[0] = new EventData
+                // SAFETY: To be audited
+                unsafe
                 {
-                    DataPointer = (IntPtr)string1Bytes,
-                    Size = ((arg1.Length + 1) * 2)
-                };
-                descrs[1] = new EventData
-                {
-                    DataPointer = (IntPtr)string2Bytes,
-                    Size = ((arg2.Length + 1) * 2)
-                };
-                descrs[2] = new EventData
-                {
-                    DataPointer = (IntPtr)string3Bytes,
-                    Size = ((arg3.Length + 1) * 2)
-                };
-                descrs[3] = new EventData
-                {
-                    DataPointer = (IntPtr)string4Bytes,
-                    Size = ((arg4.Length + 1) * 2)
-                };
+                    descrs[0] = new EventData
+                    {
+                        DataPointer = (IntPtr)string1Bytes,
+                        Size = ((arg1.Length + 1) * 2)
+                    };
+                    descrs[1] = new EventData
+                    {
+                        DataPointer = (IntPtr)string2Bytes,
+                        Size = ((arg2.Length + 1) * 2)
+                    };
+                    descrs[2] = new EventData
+                    {
+                        DataPointer = (IntPtr)string3Bytes,
+                        Size = ((arg3.Length + 1) * 2)
+                    };
+                    descrs[3] = new EventData
+                    {
+                        DataPointer = (IntPtr)string4Bytes,
+                        Size = ((arg4.Length + 1) * 2)
+                    };
 
-                WriteEventCore(eventId, NumEventDatas, descrs);
+                    WriteEventCore(eventId, NumEventDatas, descrs);
+                }
             }
         }
     }

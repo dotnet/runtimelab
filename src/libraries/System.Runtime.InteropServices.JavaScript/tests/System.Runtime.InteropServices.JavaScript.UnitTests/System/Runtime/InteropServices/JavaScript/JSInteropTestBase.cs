@@ -113,10 +113,17 @@ namespace System.Runtime.InteropServices.JavaScript.Tests
             yield return new object[] { (IntPtr)42 };
             yield return new object[] { IntPtr.Zero };
             yield return new object[] { (IntPtr)1 };
-            yield return new object[] { (IntPtr)(-1) };
-            yield return new object[] { IntPtr.MaxValue };
-            yield return new object[] { IntPtr.MinValue };
+            foreach (IntPtr value in WideIntPtrCases())
+            {
+                yield return new object[] { value };
+            }
         }
+
+        // An IntPtr crosses to JavaScript as a number. On 64-bit targets that is exact only within +/-(2^53 - 1),
+        // so use values beyond 32 bits that a number represents exactly instead of the extremes.
+        private static IEnumerable<IntPtr> WideIntPtrCases() => IntPtr.Size == 8
+            ? [(IntPtr)(-1), unchecked((IntPtr)0x1_0000_0000L), unchecked((IntPtr)(-0x1_0000_0000L)), unchecked((IntPtr)((1L << 53) - 1)), unchecked((IntPtr)(-((1L << 53) - 1)))]
+            : [(IntPtr)(-1), IntPtr.MaxValue, IntPtr.MinValue];
 
         public static IEnumerable<object[]> MarshalDateTimeCases()
         {
@@ -150,6 +157,13 @@ namespace System.Runtime.InteropServices.JavaScript.Tests
         {
             yield return new object[] { new double[] { 1, 2, 3, double.MaxValue, double.MinValue, double.Pi, double.NegativeInfinity, double.PositiveInfinity, double.NaN } };
             yield return new object[] { new double[] { } };
+            yield return new object[] { null };
+        }
+
+        public static IEnumerable<object[]> MarshalSingleArrayCases()
+        {
+            yield return new object[] { new float[] { 1, 2, 3, float.MaxValue, float.MinValue, float.Pi, float.NegativeInfinity, float.PositiveInfinity, float.NaN } };
+            yield return new object[] { new float[] { } };
             yield return new object[] { null };
         }
 
@@ -255,9 +269,10 @@ namespace System.Runtime.InteropServices.JavaScript.Tests
             yield return new object[] { (IntPtr)42 };
             yield return new object[] { IntPtr.Zero };
             yield return new object[] { (IntPtr)1 };
-            yield return new object[] { (IntPtr)(-1) };
-            yield return new object[] { IntPtr.MaxValue };
-            yield return new object[] { IntPtr.MinValue };
+            foreach (IntPtr value in WideIntPtrCases())
+            {
+                yield return new object[] { value };
+            }
         }
 
         public static IEnumerable<object[]> MarshalNullableDoubleCases()

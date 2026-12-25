@@ -4,6 +4,7 @@
 using System;
 using System.Runtime.InteropServices;
 using Xunit;
+using TestLibrary;
 
 [StructLayout(LayoutKind.Explicit)]
 public struct FirstLevel
@@ -29,7 +30,6 @@ public class Test_NestedStructsWithExplicitLayout_Case05
         var x = new FirstLevel();
         x.ConflictingObjectField = new object();
     }
-
     [Fact]
     public static int TestEntryPoint()
     {

@@ -2,15 +2,18 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 
 namespace System.Diagnostics.Tracing
 {
     internal sealed class EventPipeEventProvider : EventProviderImpl
     {
+        private const int DisabledProviderHandle = -1;
+
         private readonly WeakReference<EventProvider> _eventProvider;
         private IntPtr _provHandle;
-        private GCHandle _gcHandle;
+        private GCHandle<EventPipeEventProvider> _gcHandle;
 
         internal EventPipeEventProvider(EventProvider eventProvider)
         {
@@ -62,25 +65,34 @@ namespace System.Diagnostics.Tracing
         private static unsafe void Callback(byte* sourceId, int isEnabled, byte level,
             long matchAnyKeywords, long matchAllKeywords, Interop.Advapi32.EVENT_FILTER_DESCRIPTOR* filterData, void* callbackContext)
         {
-            EventPipeEventProvider _this = (EventPipeEventProvider)GCHandle.FromIntPtr((IntPtr)callbackContext).Target!;
+            EventPipeEventProvider _this = GCHandle<EventPipeEventProvider>.FromIntPtr((IntPtr)callbackContext).Target;
             if (_this._eventProvider.TryGetTarget(out EventProvider? target))
             {
                 _this.ProviderCallback(target, sourceId, isEnabled, level, matchAnyKeywords, matchAllKeywords, filterData);
             }
         }
 
+        internal bool IsRegistered => _provHandle != IntPtr.Zero;
+
         // Register an event provider.
         internal override unsafe void Register(Guid id, string name)
         {
             Debug.Assert(!_gcHandle.IsAllocated);
-            _gcHandle = GCHandle.Alloc(this);
+            _gcHandle = new GCHandle<EventPipeEventProvider>(this);
 
-            _provHandle = EventPipeInternal.CreateProvider(name, &Callback, (void*)GCHandle.ToIntPtr(_gcHandle));
-            if (_provHandle == 0)
+            try
             {
-                // Unable to create the provider.
-                _gcHandle.Free();
-                throw new OutOfMemoryException();
+                IntPtr handle = EventPipeInternal.CreateProvider(name, &Callback, (void*)GCHandle<EventPipeEventProvider>.ToIntPtr(_gcHandle));
+                if (handle == IntPtr.Zero)
+                    throw new OutOfMemoryException();
+
+                if (handle != DisabledProviderHandle)
+                    _provHandle = handle;
+            }
+            finally
+            {
+                if (!IsRegistered)
+                    _gcHandle.Dispose();
             }
         }
 
@@ -95,10 +107,7 @@ namespace System.Diagnostics.Tracing
                 EventPipeInternal.DeleteProvider(_provHandle);
                 _provHandle = 0;
             }
-            if (_gcHandle.IsAllocated)
-            {
-                _gcHandle.Free();
-            }
+            _gcHandle.Dispose();
         }
 
         // Write an event.
@@ -133,17 +142,13 @@ namespace System.Diagnostics.Tracing
             return EventProvider.WriteEventErrorCode.NoError;
         }
 
-        // Get or set the per-thread activity ID.
-        internal override int ActivityIdControl(Interop.Advapi32.ActivityControl controlCode, ref Guid activityId)
-        {
-            return EventActivityIdControl(controlCode, ref activityId);
-        }
-
         // Define an EventPipeEvent handle.
         internal override unsafe IntPtr DefineEventHandle(uint eventID, string eventName, long keywords, uint eventVersion, uint level,
             byte* pMetadata, uint metadataLength)
         {
-            return EventPipeInternal.DefineEvent(_provHandle, eventID, keywords, eventVersion, level, pMetadata, metadataLength);
+            return IsRegistered
+                ? EventPipeInternal.DefineEvent(_provHandle, eventID, keywords, eventVersion, level, pMetadata, metadataLength)
+                : IntPtr.Zero;
         }
 
         // Get or set the per-thread activity ID.

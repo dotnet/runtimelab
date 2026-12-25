@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography.Asn1;
 using System.Security.Cryptography.X509Certificates.Asn1;
 using System.Text;
+using Internal.Cryptography;
 using Microsoft.Win32.SafeHandles;
 
 using SafeJObjectHandle = Interop.JObjectLifetime.SafeJObjectHandle;
@@ -30,14 +31,22 @@ namespace System.Security.Cryptography.X509Certificates
             if (handle == IntPtr.Zero)
                 throw new ArgumentException(SR.Arg_InvalidHandle, nameof(handle));
 
-            if (Interop.AndroidCrypto.IsKeyStorePrivateKeyEntry(handle))
+            // SAFETY: To be audited
+            unsafe
             {
-                SafeJObjectHandle newPrivateKeyEntryHandle = SafeJObjectHandle.CreateGlobalReferenceFromHandle(handle);
-                return new AndroidCertificatePal(newPrivateKeyEntryHandle);
+                if (Interop.AndroidCrypto.IsKeyStorePrivateKeyEntry(handle))
+                {
+                    SafeJObjectHandle newPrivateKeyEntryHandle = SafeJObjectHandle.CreateGlobalReferenceFromHandle(handle);
+                    return new AndroidCertificatePal(newPrivateKeyEntryHandle);
+                }
             }
 
             var newHandle = new SafeX509Handle();
-            Marshal.InitHandle(newHandle, Interop.JObjectLifetime.NewGlobalReference(handle));
+            // SAFETY: To be audited
+            unsafe
+            {
+                Marshal.InitHandle(newHandle, Interop.JObjectLifetime.NewGlobalReference(handle));
+            }
             return new AndroidCertificatePal(newHandle);
         }
 
@@ -72,7 +81,11 @@ namespace System.Security.Cryptography.X509Certificates
             }
 
             var handle = new SafeX509Handle();
-            Marshal.InitHandle(handle, Interop.JObjectLifetime.NewGlobalReference(certPal.Handle));
+            // SAFETY: To be audited
+            unsafe
+            {
+                Marshal.InitHandle(handle, Interop.JObjectLifetime.NewGlobalReference(certPal.Handle));
+            }
             return new AndroidCertificatePal(handle);
         }
 
@@ -133,7 +146,7 @@ namespace System.Security.Cryptography.X509Certificates
         }
 
         // Handles both DER and PEM
-        internal static unsafe bool TryReadX509(ReadOnlySpan<byte> rawData, [NotNullWhen(true)] out ICertificatePal? handle)
+        internal static bool TryReadX509(ReadOnlySpan<byte> rawData, [NotNullWhen(true)] out ICertificatePal? handle)
         {
             if (rawData.IsEmpty)
             {
@@ -145,18 +158,27 @@ namespace System.Security.Cryptography.X509Certificates
             {
                 fixed (byte* rawDataPtr = rawData)
                 {
-                    using (PointerMemoryManager<byte> manager = new(rawDataPtr, rawData.Length))
+                    // SAFETY: To be audited
+                    unsafe
                     {
-                        AsnValueReader reader = new AsnValueReader(rawData, AsnEncodingRules.DER);
-                        CertificateAsn.Decode(ref reader, manager.Memory, out _);
+                        using (PointerMemoryManager<byte> manager = new(rawDataPtr, rawData.Length))
+                        {
+                            ValueAsnReader reader = new ValueAsnReader(rawData, AsnEncodingRules.DER);
+                            CertificateAsn.Decode(ref reader, manager.Memory, out _);
+                        }
                     }
                 }
             }
 
             handle = null;
-            SafeX509Handle certHandle = Interop.AndroidCrypto.X509Decode(
-                ref MemoryMarshal.GetReference(rawData),
-                rawData.Length);
+            SafeX509Handle certHandle;
+            // SAFETY: To be audited
+            unsafe
+            {
+                certHandle = Interop.AndroidCrypto.X509Decode(
+                    ref MemoryMarshal.GetReference(rawData),
+                    rawData.Length);
+            }
 
             if (certHandle.IsInvalid)
             {
@@ -234,7 +256,7 @@ namespace System.Security.Cryptography.X509Certificates
             }
         }
 
-        public byte[] KeyAlgorithmParameters
+        public byte[]? KeyAlgorithmParameters
         {
             get
             {
@@ -446,6 +468,24 @@ namespace System.Security.Cryptography.X509Certificates
             return new ECDiffieHellmanImplementation.ECDiffieHellmanAndroid(ecKey);
         }
 
+        public MLDsa? GetMLDsaPrivateKey()
+        {
+            // MLDsa is not supported on Android
+            return null;
+        }
+
+        public MLKem? GetMLKemPrivateKey()
+        {
+            // MLKem is not supported on Android
+            return null;
+        }
+
+        public SlhDsa? GetSlhDsaPrivateKey()
+        {
+            // SlhDsa is not supported on Android
+            return null;
+        }
+
         public ICertificatePal CopyWithPrivateKey(DSA privateKey)
         {
             DSAImplementation.DSAAndroid? typedKey = privateKey as DSAImplementation.DSAAndroid;
@@ -497,6 +537,22 @@ namespace System.Security.Cryptography.X509Certificates
             }
         }
 
+        public ICertificatePal CopyWithPrivateKey(MLDsa privateKey)
+        {
+            throw new PlatformNotSupportedException(
+                SR.Format(SR.Cryptography_AlgorithmNotSupported, nameof(MLDsa)));
+        }
+
+        public ICertificatePal CopyWithPrivateKey(MLKem privateKey)
+        {
+            throw new PlatformNotSupportedException(SR.Format(SR.Cryptography_AlgorithmNotSupported, nameof(MLKem)));
+        }
+
+        public ICertificatePal CopyWithPrivateKey(SlhDsa privateKey)
+        {
+            throw new PlatformNotSupportedException(SR.Format(SR.Cryptography_AlgorithmNotSupported, nameof(SlhDsa)));
+        }
+
         public ICertificatePal CopyWithPrivateKey(RSA privateKey)
         {
             RSAImplementation.RSAAndroid? typedKey = privateKey as RSAImplementation.RSAAndroid;
@@ -540,17 +596,14 @@ namespace System.Security.Cryptography.X509Certificates
 
         public void Dispose()
         {
-            if (_privateKey != null)
-            {
-                _privateKey.Dispose();
-                _privateKey = null;
-            }
+            _privateKey?.Dispose();
+            _privateKey = null;
 
-            if (_cert != null)
-            {
-                _cert.Dispose();
-                _cert = null!;
-            }
+            _keyStorePrivateKeyEntry?.Dispose();
+            _keyStorePrivateKeyEntry = null;
+
+            _cert?.Dispose();
+            _cert = null!;
         }
 
         public byte[] Export(X509ContentType contentType, SafePasswordHandle password)
@@ -560,6 +613,22 @@ namespace System.Security.Cryptography.X509Certificates
                 byte[]? exported = storePal.Export(contentType, password);
                 Debug.Assert(exported != null);
                 return exported;
+            }
+        }
+
+        public byte[] ExportPkcs12(Pkcs12ExportPbeParameters exportParameters, SafePasswordHandle password)
+        {
+            using (IExportPal storePal = StorePal.FromCertificate(this))
+            {
+                return storePal.ExportPkcs12(exportParameters, password);
+            }
+        }
+
+        public byte[] ExportPkcs12(PbeParameters exportParameters, SafePasswordHandle password)
+        {
+            using (IExportPal storePal = StorePal.FromCertificate(this))
+            {
+                return storePal.ExportPkcs12(exportParameters, password);
             }
         }
 
@@ -576,7 +645,11 @@ namespace System.Security.Cryptography.X509Certificates
         {
             // Add a global reference to the underlying cert object.
             var handle = new SafeX509Handle();
-            Marshal.InitHandle(handle, Interop.JObjectLifetime.NewGlobalReference(Handle));
+            // SAFETY: To be audited
+            unsafe
+            {
+                Marshal.InitHandle(handle, Interop.JObjectLifetime.NewGlobalReference(Handle));
+            }
             return new AndroidCertificatePal(handle, privateKey);
         }
     }

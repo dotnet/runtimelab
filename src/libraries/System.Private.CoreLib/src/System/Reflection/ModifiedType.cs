@@ -15,6 +15,33 @@ namespace System.Reflection
         private readonly TypeSignature _typeSignature;
         private readonly Type _unmodifiedType;
 
+        internal struct TypeSignature
+        {
+            internal Signature? _signature;
+            internal int _offset;
+        }
+
+        internal Type GetTypeParameter(Type unmodifiedType, int index) =>
+            Create(unmodifiedType, new TypeSignature()
+            {
+                _signature = _typeSignature._signature,
+                _offset = _typeSignature._signature?.GetTypeParameterOffset(_typeSignature._offset, index) ?? 0
+            });
+
+        internal SignatureCallingConvention GetCallingConventionFromFunctionPointer() =>
+            _typeSignature._signature?.GetCallingConventionFromFunctionPointerAtOffset(_typeSignature._offset) ?? default;
+
+        internal static Type Create(Type unmodifiedType, Signature? signature, int parameterIndex = 0) =>
+            Create(unmodifiedType, new TypeSignature()
+            {
+                _signature = signature,
+                _offset = signature?.GetParameterOffset(parameterIndex) ?? 0
+            });
+
+        private Type[] GetCustomModifiers(bool isOptional) =>
+            (_typeSignature._signature is not null && _typeSignature._offset >= 0) ?
+                _typeSignature._signature.GetCustomModifiersAtOffset(_typeSignature._offset, isOptional) : [];
+
         internal ModifiedType(Type unmodifiedType, TypeSignature typeSignature)
         {
             _unmodifiedType = unmodifiedType;
@@ -56,13 +83,13 @@ namespace System.Reflection
         public override Type[] GetRequiredCustomModifiers()
         {
             // No caching is performed; as is the case with FieldInfo.GetCustomModifiers and friends.
-            return GetCustomModifiers(required: true);
+            return GetCustomModifiers(isOptional: false);
         }
 
         public override Type[] GetOptionalCustomModifiers()
         {
             // No caching is performed; as is the case with FieldInfo.GetCustomModifiers and friends.
-            return GetCustomModifiers(required: false);
+            return GetCustomModifiers(isOptional: true);
         }
 
         // Modified types do not support Equals. That would need to include custom modifiers and any parameterized types recursively.
@@ -78,8 +105,9 @@ namespace System.Reflection
         public override bool ContainsGenericParameters => _unmodifiedType.ContainsGenericParameters;
         public override Type GetGenericTypeDefinition() => _unmodifiedType.GetGenericTypeDefinition();
         public override bool IsGenericType => _unmodifiedType.IsGenericType;
+        public override Type? GetNullableUnderlyingType() => _unmodifiedType.GetNullableUnderlyingType() is not null ? GetGenericArguments()[0] : null;
 
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
+        [DynamicallyAccessedMembers(InvokeMemberMembers)]
         public override object? InvokeMember(string name, BindingFlags invokeAttr, Binder? binder, object? target,
             object?[]? args, ParameterModifier[]? modifiers, CultureInfo? culture, string[]? namedParameters)
             => throw new NotSupportedException(SR.NotSupported_ModifiedType);
@@ -172,8 +200,10 @@ namespace System.Reflection
         public override bool IsEnum => _unmodifiedType.IsEnum;
         protected override bool IsPrimitiveImpl() => _unmodifiedType.IsPrimitive;
         protected override bool IsByRefImpl() => _unmodifiedType.IsByRef;
+        public override bool IsGenericParameter => _unmodifiedType.IsGenericParameter;
         public override bool IsGenericTypeParameter => _unmodifiedType.IsGenericTypeParameter;
         public override bool IsGenericMethodParameter => _unmodifiedType.IsGenericMethodParameter;
+        public override int GenericParameterPosition => _unmodifiedType.GenericParameterPosition;
         protected override bool IsPointerImpl() => _unmodifiedType.IsPointer;
         protected override bool IsValueTypeImpl() => _unmodifiedType.IsValueType;
         protected override bool IsCOMObjectImpl() => _unmodifiedType.IsCOMObject;

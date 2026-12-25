@@ -2,16 +2,63 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTrimming.Universe>("Foo", typeof(DeadCodeElimination.TestInteropMapTrimming.ConditionalTypeMapEntry), typeof(DeadCodeElimination.TestInteropMapTrimming.TypeMapTrimTarget))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTrimming.Universe>("Bar", typeof(DeadCodeElimination.TestInteropMapTrimming.UnconditionalTypeMapEntry))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTrimming.Universe>("GenUsedForExternal", typeof(DeadCodeElimination.TestInteropMapTrimming.ExternalEntryFromGenUsed), typeof(DeadCodeElimination.TestInteropMapTrimming.GenUsedForExternal<object>))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTrimming.Universe>("GenUnused", typeof(DeadCodeElimination.TestInteropMapTrimming.ExternalEntryFromGenUnused), typeof(DeadCodeElimination.TestInteropMapTrimming.GenUnused<object>))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTrimming.Universe>(typeof(DeadCodeElimination.TestInteropMapTrimming.SourceType), typeof(DeadCodeElimination.TestInteropMapTrimming.ProxyType))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTrimming.Universe>(typeof(DeadCodeElimination.TestInteropMapTrimming.GenUsedForProxy<object>), typeof(DeadCodeElimination.TestInteropMapTrimming.ProxyFromGenUsed))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTrimming.Universe>(typeof(DeadCodeElimination.TestInteropMapTrimming.GenUnused<object>), typeof(DeadCodeElimination.TestInteropMapTrimming.ProxyFromGenUnused))]
+
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>(typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.KeyOfPresent<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Atom>), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ProxyFromPresent))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>(typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.KeyOfMissing<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Missing>), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ProxyFromMissing))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>(typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.KeyOfGeneric<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Wrapper<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Atom>>), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ProxyFromGeneric))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>(typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.KeyOfArray<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Atom[]>), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ProxyFromArray))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>("ExternalPresent", typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalFromPresent), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalKeyOfPresent<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Atom>))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>("ExternalMissing", typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalFromMissing), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalKeyOfMissing<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Missing>))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>("ExternalGeneric", typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalFromGeneric), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalKeyOfGeneric<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Wrapper2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Atom>>))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>(typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.KeyOfValueArray<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Struct[]>), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ProxyFromValueArray))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>("ExternalValueArray", typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalFromValueArray), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalKeyOfValueArray<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Struct[]>))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>(typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.KeyOfUsedValueArray<DeadCodeElimination.TestInteropMapTypeLoaderKeys.UsedStruct[]>), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ProxyFromUsedValueArray))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>("ExternalUsedValueArray", typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalFromUsedValueArray), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalKeyOfUsedValueArray<DeadCodeElimination.TestInteropMapTypeLoaderKeys.UsedStruct[]>))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>(typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.KeyOfGenericStructArray<DeadCodeElimination.TestInteropMapTypeLoaderKeys.GenericStruct<DeadCodeElimination.TestInteropMapTypeLoaderKeys.MissingInArray>[]>), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ProxyFromGenericStructArray))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>("ExternalGenericStructArray", typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalFromGenericStructArray), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalKeyOfGenericStructArray<DeadCodeElimination.TestInteropMapTypeLoaderKeys.GenericStruct<DeadCodeElimination.TestInteropMapTypeLoaderKeys.MissingInArray>[]>))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>(typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.KeyOfUsedGenericStructArray<DeadCodeElimination.TestInteropMapTypeLoaderKeys.GenericStruct<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Atom>[]>), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ProxyFromUsedGenericStructArray))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>("ExternalUsedGenericStructArray", typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalFromUsedGenericStructArray), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalKeyOfUsedGenericStructArray<DeadCodeElimination.TestInteropMapTypeLoaderKeys.GenericStruct<DeadCodeElimination.TestInteropMapTypeLoaderKeys.AtomB>[]>))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>(typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.KeyOf2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Atom, DeadCodeElimination.TestInteropMapTypeLoaderKeys.AtomB>), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ProxyFromPair))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>(typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.KeyOf2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Atom, DeadCodeElimination.TestInteropMapTypeLoaderKeys.MissingA>), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ProxyFromPairFirstOnly))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>(typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.KeyOf2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.MissingB, DeadCodeElimination.TestInteropMapTypeLoaderKeys.AtomB>), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ProxyFromPairSecondOnly))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>(typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.KeyOf2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Wrapper<DeadCodeElimination.TestInteropMapTypeLoaderKeys.AtomB>, DeadCodeElimination.TestInteropMapTypeLoaderKeys.Wrapper<DeadCodeElimination.TestInteropMapTypeLoaderKeys.AtomC>>), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ProxyFromPairLoadable))]
+[assembly: TypeMapAssociation<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>(typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.KeyOf2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Wrapper<DeadCodeElimination.TestInteropMapTypeLoaderKeys.AtomD>, DeadCodeElimination.TestInteropMapTypeLoaderKeys.MissingC>), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ProxyFromPairLoadableAndMissing))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>("ExternalPair", typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalFromPair), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalKeyOf2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Atom, DeadCodeElimination.TestInteropMapTypeLoaderKeys.AtomB>))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>("ExternalPairFirstOnly", typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalFromPairFirstOnly), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalKeyOf2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Atom, DeadCodeElimination.TestInteropMapTypeLoaderKeys.MissingD>))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>("ExternalPairSecondOnly", typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalFromPairSecondOnly), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalKeyOf2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.MissingE, DeadCodeElimination.TestInteropMapTypeLoaderKeys.AtomB>))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>("ExternalPairLoadable", typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalFromPairLoadable), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalKeyOf2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Wrapper2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.AtomB>, DeadCodeElimination.TestInteropMapTypeLoaderKeys.Wrapper2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.AtomC>>))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>("ExternalPairLoadableAndMissing", typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalFromPairLoadableAndMissing), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalKeyOf2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Wrapper2<DeadCodeElimination.TestInteropMapTypeLoaderKeys.AtomD>, DeadCodeElimination.TestInteropMapTypeLoaderKeys.MissingF>))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapTypeLoaderKeys.Universe>("ExternalArray", typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalFromArray), typeof(DeadCodeElimination.TestInteropMapTypeLoaderKeys.ExternalKeyOfArray<DeadCodeElimination.TestInteropMapTypeLoaderKeys.AtomB[]>))]
+
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapArrayTrimming>("A", typeof(DeadCodeElimination.TestInteropMapArrayTrimming.Target1), typeof(DeadCodeElimination.TestInteropMapArrayTrimming.TrimTarget1<DeadCodeElimination.TestInteropMapArrayTrimming.Atom>[]))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapArrayTrimming>("B", typeof(DeadCodeElimination.TestInteropMapArrayTrimming.Target2), typeof(DeadCodeElimination.TestInteropMapArrayTrimming.TrimTarget2<DeadCodeElimination.TestInteropMapArrayTrimming.Atom>[,]))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapArrayTrimming>("C", typeof(DeadCodeElimination.TestInteropMapArrayTrimming.Target3), typeof(DeadCodeElimination.TestInteropMapArrayTrimming.TrimTarget3<DeadCodeElimination.TestInteropMapArrayTrimming.Atom>*[]))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapArrayTrimming>("D", typeof(DeadCodeElimination.TestInteropMapArrayTrimming.Target4), typeof(DeadCodeElimination.TestInteropMapArrayTrimming.TrimTarget4<DeadCodeElimination.TestInteropMapArrayTrimming.Atom>[]))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapArrayTrimming>("E", typeof(DeadCodeElimination.TestInteropMapArrayTrimming.Target5), typeof(DeadCodeElimination.TestInteropMapArrayTrimming.TrimTarget5[]))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapArrayTrimming>("F", typeof(DeadCodeElimination.TestInteropMapArrayTrimming.Target6), typeof(DeadCodeElimination.TestInteropMapArrayTrimming.TrimTarget6[]))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapArrayTrimming>("G", typeof(DeadCodeElimination.TestInteropMapArrayTrimming.Target7), typeof(DeadCodeElimination.TestInteropMapArrayTrimming.TrimTarget7[]))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapArrayTrimming>("H", typeof(DeadCodeElimination.TestInteropMapArrayTrimming.Target8), typeof(DeadCodeElimination.TestInteropMapArrayTrimming.TrimTarget8[]))]
+[assembly: TypeMap<DeadCodeElimination.TestInteropMapArrayTrimming>("I", typeof(DeadCodeElimination.TestInteropMapArrayTrimming.Target9), typeof(DeadCodeElimination.TestInteropMapArrayTrimming.TrimTarget9[,]))]
 
 class DeadCodeElimination
 {
     public static int Run()
     {
         SanityTest.Run();
+        Test110932Regression.Run();
         TestInstanceMethodOptimization.Run();
         TestReflectionInvokeSignatures.Run();
         TestAbstractTypeNeverDerivedVirtualsOptimization.Run();
@@ -19,6 +66,7 @@ class DeadCodeElimination
         TestAbstractDerivedByUnrelatedTypeWithDevirtualizedCall.Run();
         TestUnusedDefaultInterfaceMethod.Run();
         TestInlinedDeadBranchElimination.Run();
+        TestComplexInlinedDeadBranchElimination.Run();
         TestArrayElementTypeOperations.Run();
         TestStaticVirtualMethodOptimizations.Run();
         TestTypeIs.Run();
@@ -31,6 +79,12 @@ class DeadCodeElimination
         TestUnmodifiableInstanceFieldOptimization.Run();
         TestGetMethodOptimization.Run();
         TestTypeOfCodegenBranchElimination.Run();
+        TestInvisibleGenericsTrimming.Run();
+        TestTypeHandlesInGenericDictionaries.Run();
+        TestMetadataMethodTables.Run();
+        TestInteropMapTrimming.Run();
+        TestInteropMapArrayTrimming.Run();
+        TestInteropMapTypeLoaderKeys.Run();
 
         return 100;
     }
@@ -49,6 +103,34 @@ class DeadCodeElimination
                 throw new Exception();
 
             ThrowIfPresent(typeof(SanityTest), nameof(NotPresentType));
+        }
+    }
+
+    class Test110932Regression
+    {
+        static bool s_trueConst = true;
+        static bool s_falseConst = false;
+
+        interface I
+        {
+            static virtual bool GetValue() => false;
+        }
+
+        class C : I
+        {
+            static bool I.GetValue() => true;
+        }
+
+        public static void Run()
+        {
+            if (!Call<C>())
+                throw new Exception();
+        }
+        static bool Call<T>() where T : I
+        {
+            if (T.GetValue())
+                return s_trueConst;
+            return s_falseConst;
         }
     }
 
@@ -103,8 +185,13 @@ class DeadCodeElimination
 
             {
                 MethodInfo mi = typeof(TestReflectionInvokeSignatures).GetMethod(nameof(Invoke2));
-                mi.Invoke(null, new object[1]);
+                var args = new object[1];
+                mi.Invoke(null, args);
                 ThrowIfNotPresent(typeof(TestReflectionInvokeSignatures), nameof(Allocated1));
+                if (args[0].GetType().Name != nameof(Allocated1))
+                    throw new Exception();
+                if (!args[0].ToString().Contains(nameof(Allocated1)))
+                    throw new Exception();
             }
         }
     }
@@ -281,6 +368,49 @@ class DeadCodeElimination
             }
 
             ThrowIfPresent(typeof(TestInlinedDeadBranchElimination), nameof(NeverReferenced2));
+        }
+    }
+
+    class TestComplexInlinedDeadBranchElimination
+    {
+        class Log
+        {
+            public static Log Instance;
+
+            public bool IsEnabled => false;
+        }
+
+        class OperatingSystem
+        {
+            public static bool IsInterix => false;
+        }
+
+        public static bool CombinedCheck() => Log.Instance.IsEnabled || OperatingSystem.IsInterix;
+
+        class NeverReferenced1 { }
+
+        public static void Run()
+        {
+            bool didThrow = false;
+
+            // CombinedCheck is going to throw a NullRef but we still should have been able to deadcode
+            // the Log.Instance.IsEnabled call (this pattern is common in EventSources).
+            try
+            {
+                if (CombinedCheck())
+                {
+                    Activator.CreateInstance(typeof(NeverReferenced1));
+                }
+            }
+            catch (NullReferenceException)
+            {
+                didThrow = true;
+            }
+
+            if (!didThrow)
+                throw new Exception();
+
+            ThrowIfPresent(typeof(TestComplexInlinedDeadBranchElimination), nameof(NeverReferenced1));
         }
     }
 
@@ -1018,6 +1148,588 @@ class DeadCodeElimination
         }
     }
 
+    class TestInvisibleGenericsTrimming
+    {
+        class NotPresentType1<T>;
+        class NotPresentType2<T>;
+
+        class PresentType<T>;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static bool IsNotPresentType1(object o) => o is NotPresentType1<object>;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static bool IsNotPresentType2(object o) => o.GetType() == typeof(NotPresentType2<object>);
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static bool IsPresentType(object o) => o.GetType() == typeof(PresentType<object>);
+
+        public static void Run()
+        {
+            IsNotPresentType1(new object());
+#if !DEBUG
+            ThrowIfPresent(typeof(TestInvisibleGenericsTrimming), "NotPresentType1`1");
+#endif
+
+            IsNotPresentType2(new object());
+#if !DEBUG
+            ThrowIfPresent(typeof(TestInvisibleGenericsTrimming), "NotPresentType2`1");
+#endif
+
+            IsPresentType(new PresentType<object>());
+            ThrowIfNotPresent(typeof(TestInvisibleGenericsTrimming), "PresentType`1");
+        }
+    }
+
+    class TestTypeHandlesInGenericDictionaries
+    {
+        class InvisibleType1;
+        class InvisibleType2;
+        class VisibleType1;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void GenericMethod<T, U, V>(object o, string expectedNameOfV)
+        {
+            if (o is T)
+                Console.WriteLine("Yes");
+
+            if (o.GetType() == typeof(U))
+                Console.WriteLine("Yes");
+
+            if (typeof(V).Name != expectedNameOfV)
+                throw new Exception();
+        }
+
+        public static void Run()
+        {
+            GenericMethod<InvisibleType1, InvisibleType2, VisibleType1>(new object(), nameof(VisibleType1));
+
+            ThrowIfPresent(typeof(TestTypeHandlesInGenericDictionaries), nameof(InvisibleType1));
+#if !DEBUG
+            ThrowIfPresent(typeof(TestTypeHandlesInGenericDictionaries), nameof(InvisibleType2));
+#endif
+        }
+    }
+
+    class TestMetadataMethodTables
+    {
+        class NotReferenced1;
+
+        class UnallocatedClass
+        {
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            private NotReferenced1 GetNotReferenced() => new NotReferenced1();
+            public override string ToString() => GetNotReferenced().ToString();
+        }
+
+        struct ImplicitlyAllocatedStruct
+        {
+            public override string ToString() => nameof(ImplicitlyAllocatedStruct);
+        }
+
+        class NotReferenced2;
+
+        class UnallocatedClassInGenericDictionary
+        {
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            private NotReferenced2 GetNotReferenced() => new NotReferenced2();
+            public override string ToString() => GetNotReferenced().ToString();
+        }
+
+        struct ImplicitlyAllocatedStructInGenericDictionary<T>
+        {
+            public override string ToString() => nameof(ImplicitlyAllocatedStructInGenericDictionary<>);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static Type GetTheT<T>() => typeof(T);
+
+        public static void Run()
+        {
+#if !DEBUG
+            // typeof of a class shouldn't be considered allocation
+            {
+                [MethodImpl(MethodImplOptions.NoInlining)]
+                static Type GetUnallocatedClass() => typeof(UnallocatedClass);
+
+                bool didThrow = false;
+                try
+                {
+                    RuntimeHelpers.GetUninitializedObject(GetUnallocatedClass());
+                }
+                catch (NotSupportedException)
+                {
+                    didThrow = true;
+                }
+
+                if (!didThrow)
+                    throw new Exception();
+
+                ThrowIfPresent(typeof(TestMetadataMethodTables), nameof(NotReferenced1));
+                if (GetUnallocatedClass().Name != nameof(UnallocatedClass))
+                    throw new Exception();
+            }
+
+            // same if it's in a generic dictionary
+            {
+                bool didThrow = false;
+                try
+                {
+                    RuntimeHelpers.GetUninitializedObject(GetTheT<UnallocatedClassInGenericDictionary>());
+                }
+                catch (NotSupportedException)
+                {
+                    didThrow = true;
+                }
+
+                if (!didThrow)
+                    throw new Exception();
+
+                ThrowIfPresent(typeof(TestMetadataMethodTables), nameof(NotReferenced2));
+                if (GetTheT<UnallocatedClassInGenericDictionary>().Name != nameof(UnallocatedClassInGenericDictionary))
+                    throw new Exception();
+            }
+
+            // typeof of a valuetype unfortunately needs to be (e.g. due to RuntimeHelpers.Box)
+            {
+                [MethodImpl(MethodImplOptions.NoInlining)]
+                static Type GetImplicitlyAllocatedStruct() => typeof(ImplicitlyAllocatedStruct);
+
+                object o = RuntimeHelpers.GetUninitializedObject(GetImplicitlyAllocatedStruct());
+                if (o.ToString() != nameof(ImplicitlyAllocatedStruct))
+                    throw new Exception();
+
+                if (GetImplicitlyAllocatedStruct().Name != nameof(ImplicitlyAllocatedStruct))
+                    throw new Exception();
+            }
+
+            // same in a generic dictionary
+            {
+                object o = RuntimeHelpers.GetUninitializedObject(GetTheT<ImplicitlyAllocatedStructInGenericDictionary<object>>());
+                if (o.ToString() != nameof(ImplicitlyAllocatedStructInGenericDictionary<>))
+                    throw new Exception();
+
+                if (GetTheT<ImplicitlyAllocatedStructInGenericDictionary<object>>().Name != nameof(ImplicitlyAllocatedStructInGenericDictionary<>) + "`1")
+                    throw new Exception();
+            }
+#endif
+        }
+    }
+
+    internal class TestInteropMapTrimming
+    {
+        internal class Universe;
+
+        internal class ConditionalTypeMapEntry;
+        internal class UnconditionalTypeMapEntry;
+        internal class TypeMapTrimTarget;
+        internal class GenUsedForExternal<T> where T : class;
+        internal class ExternalEntryFromGenUsed;
+
+        internal class SourceType;
+        internal class ProxyType;
+
+        internal class GenUsedForProxy<T> where T : class;
+        internal class ProxyFromGenUsed;
+        internal class GenUnused<T> where T : class;
+        internal class ProxyFromGenUnused;
+        internal class ExternalEntryFromGenUnused;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static object GetUnknown() => null;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void Consume(object o) { }
+
+        public static void Run()
+        {
+            var map = TypeMapping.GetOrCreateExternalTypeMapping<Universe>();
+
+            {
+                if (GetUnknown() is TypeMapTrimTarget)
+                {
+                    Console.WriteLine("Unexpected!");
+                }
+
+                var mappedType = map["Foo"];
+                ThrowIfUsableMethodTable(mappedType);
+                if (mappedType.Name != nameof(ConditionalTypeMapEntry))
+                    throw new Exception();
+
+                if ((bool)typeof(TestInteropMapTrimming).GetMethod(nameof(TypeCheckUnknown)).MakeGenericMethod(GetObjectType()).Invoke(null, null))
+                {
+                    Console.WriteLine("Unexpected!");
+                }
+
+                var mappedTypeConstructed = map["GenUsedForExternal"];
+                ThrowIfUsableMethodTable(mappedTypeConstructed);
+                if (mappedTypeConstructed.Name != nameof(ExternalEntryFromGenUsed))
+                    throw new Exception();
+            }
+
+            {
+                var mappedType = map["Bar"];
+                ThrowIfUsableMethodTable(mappedType);
+                if (mappedType.Name != nameof(UnconditionalTypeMapEntry))
+                    throw new Exception();
+            }
+
+            var proxyMap = TypeMapping.GetOrCreateProxyTypeMapping<Universe>();
+
+            {
+                Consume(new SourceType());
+
+                var mappedType = proxyMap[typeof(SourceType)];
+                ThrowIfUsableMethodTable(mappedType);
+                if (mappedType.Name != nameof(ProxyType))
+                    throw new Exception();
+            }
+
+            {
+                var mappedType = (Type)typeof(TestInteropMapTrimming).GetMethod(nameof(GetProxyGeneric)).MakeGenericMethod(GetObjectType()).Invoke(null, [ proxyMap ]);
+                ThrowIfUsableMethodTable(mappedType);
+                if (mappedType.Name != nameof(ProxyFromGenUsed))
+                    throw new Exception();
+
+                ThrowIfNotPresent(typeof(TestInteropMapTrimming), nameof(ProxyFromGenUsed));
+                ThrowIfPresent(typeof(TestInteropMapTrimming), nameof(ProxyFromGenUnused));
+            }
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static Type GetObjectType() => typeof(object);
+        }
+
+        public static Type GetProxyGeneric<T>(IReadOnlyDictionary<Type, Type> map) where T : class
+        {
+            return map.GetValueOrDefault(new GenUsedForProxy<T>().GetType());
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static bool TypeCheckUnknown<T>() where T : class => GetUnknown() is GenUsedForExternal<T>;
+    }
+
+    internal class TestInteropMapTypeLoaderKeys
+    {
+        internal class Universe;
+
+        // Types that are present because the test uses typeof on them.
+        internal class Atom;
+        internal class AtomB;
+        internal class AtomC;
+        internal class AtomD;
+
+        // Types that are never used.
+        internal class Missing;
+        internal class MissingInArray;
+        internal class MissingA;
+        internal class MissingB;
+        internal class MissingC;
+        internal class MissingD;
+        internal class MissingE;
+        internal class MissingF;
+
+        // Wrapper and Wrapper2 are the generic types that the type loader can create. A key that is kept references its
+        // generic arguments, which makes them present. So each case that expects a key to be kept uses its own
+        // type loader creatable arguments (instantiations of Wrapper or Wrapper2, and the arrays of GenericStruct), and the
+        // proxy and external cases use different ones, so that one of the rules keeping its key can't make the other one pass.
+        internal class Wrapper<T> where T : class;
+        internal class Wrapper2<T> where T : class;
+        internal struct Struct;
+        internal struct UsedStruct;
+        internal struct GenericStruct<T>;
+
+        internal class KeyOfPresent<T> where T : class;
+        internal class KeyOfMissing<T> where T : class;
+        internal class KeyOfGeneric<T> where T : class;
+        internal class KeyOfArray<T> where T : class;
+        internal class KeyOfValueArray<T> where T : class;
+        internal class KeyOfUsedValueArray<T> where T : class;
+        internal class KeyOfGenericStructArray<T> where T : class;
+        internal class KeyOfUsedGenericStructArray<T> where T : class;
+        internal class KeyOf2<T1, T2> where T1 : class where T2 : class;
+        internal class ProxyFromPresent;
+        internal class ProxyFromMissing;
+        internal class ProxyFromGeneric;
+        internal class ProxyFromArray;
+        internal class ProxyFromValueArray;
+        internal class ProxyFromUsedValueArray;
+        internal class ProxyFromGenericStructArray;
+        internal class ProxyFromUsedGenericStructArray;
+        internal class ProxyFromPair;
+        internal class ProxyFromPairFirstOnly;
+        internal class ProxyFromPairSecondOnly;
+        internal class ProxyFromPairLoadable;
+        internal class ProxyFromPairLoadableAndMissing;
+
+        internal class ExternalKeyOfPresent<T> where T : class;
+        internal class ExternalKeyOfMissing<T> where T : class;
+        internal class ExternalKeyOfGeneric<T> where T : class;
+        internal class ExternalKeyOfArray<T> where T : class;
+        internal class ExternalKeyOfValueArray<T> where T : class;
+        internal class ExternalKeyOfUsedValueArray<T> where T : class;
+        internal class ExternalKeyOfGenericStructArray<T> where T : class;
+        internal class ExternalKeyOfUsedGenericStructArray<T> where T : class;
+        internal class ExternalKeyOf2<T1, T2> where T1 : class where T2 : class;
+        internal class ExternalFromPresent;
+        internal class ExternalFromMissing;
+        internal class ExternalFromGeneric;
+        internal class ExternalFromArray;
+        internal class ExternalFromValueArray;
+        internal class ExternalFromUsedValueArray;
+        internal class ExternalFromGenericStructArray;
+        internal class ExternalFromUsedGenericStructArray;
+        internal class ExternalFromPair;
+        internal class ExternalFromPairFirstOnly;
+        internal class ExternalFromPairSecondOnly;
+        internal class ExternalFromPairLoadable;
+        internal class ExternalFromPairLoadableAndMissing;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static Type Hide(Type t) => t;
+
+        [UnconditionalSuppressMessage("ReflectionAnalysis", "IL2055", Justification = "That's the point")]
+        [UnconditionalSuppressMessage("AotAnalysis", "IL3050", Justification = "That's the point")]
+        static Type MakeGeneric(Type definition, Type argument) => Hide(definition).MakeGenericType(argument);
+
+        [UnconditionalSuppressMessage("ReflectionAnalysis", "IL2055", Justification = "That's the point")]
+        [UnconditionalSuppressMessage("AotAnalysis", "IL3050", Justification = "That's the point")]
+        static Type MakeGeneric(Type definition, Type argument1, Type argument2) => Hide(definition).MakeGenericType(argument1, argument2);
+
+        // Makes sure there are type loader templates for all the generic types used as keys,
+        // for Wrapper<__Canon> and Wrapper2<__Canon>, and for arrays of GenericStruct<__Canon>. Nothing instantiates the keys
+        // over the arguments used in the maps.
+        public static object[] MakeTemplates<T>() where T : class
+        {
+            return [
+                new KeyOfPresent<T>(), new KeyOfMissing<T>(), new KeyOfGeneric<T>(), new KeyOfArray<T>(), new KeyOfValueArray<T>(), new KeyOfUsedValueArray<T>(), new KeyOfGenericStructArray<T>(), new KeyOfUsedGenericStructArray<T>(), new KeyOf2<T, T>(),
+                new ExternalKeyOfPresent<T>(), new ExternalKeyOfMissing<T>(), new ExternalKeyOfGeneric<T>(), new ExternalKeyOfArray<T>(), new ExternalKeyOfValueArray<T>(), new ExternalKeyOfUsedValueArray<T>(), new ExternalKeyOfGenericStructArray<T>(), new ExternalKeyOfUsedGenericStructArray<T>(), new ExternalKeyOf2<T, T>(),
+                new Wrapper<T>(), new Wrapper2<T>(), new GenericStruct<T>[1],
+            ];
+        }
+
+        public static void Run()
+        {
+            typeof(TestInteropMapTypeLoaderKeys).GetMethod(nameof(MakeTemplates)).MakeGenericMethod(Hide(typeof(Atom))).Invoke(null, []);
+
+            var proxyMap = TypeMapping.GetOrCreateProxyTypeMapping<Universe>();
+            var externalMap = TypeMapping.GetOrCreateExternalTypeMapping<Universe>();
+
+            Type atom = Hide(typeof(Atom));
+            Type atomB = Hide(typeof(AtomB));
+            Type atomC = Hide(typeof(AtomC));
+            _ = Hide(typeof(AtomD));
+
+            // The struct is present, but there is no array of it. Single-dimensional arrays need a template and there
+            // is no shared template for arrays of a non-generic struct, so the type loader can't create the array.
+            _ = Hide(typeof(Struct));
+
+            // The array of this struct is present, so the type loader can create the key.
+            Type arrayOfUsedStruct = Hide(typeof(UsedStruct[]));
+
+            // The element of this array is a generic type over a type that is present, so the type loader can create it.
+            Type arrayOfGenericStructOfAtom = MakeGeneric(typeof(GenericStruct<>), Hide(typeof(Atom))).MakeArrayType();
+
+            // Keys with two generic arguments. Each argument is either present or can be created by the type loader.
+            Type pairBothPresent = MakeGeneric(typeof(KeyOf2<,>), atom, atomB);
+            Type pairBothLoadable = MakeGeneric(typeof(KeyOf2<,>), MakeGeneric(typeof(Wrapper<>), atomB), MakeGeneric(typeof(Wrapper<>), atomC));
+
+            // The generic argument is a type that doesn't exist in the compilation, but the type loader can create it.
+            Type wrapperOfAtom = MakeGeneric(typeof(Wrapper<>), atom);
+            Type arrayOfAtom = atom.MakeArrayType();
+
+            List<string> failures = [];
+
+            // The argument is present for another reason, the entries are expected.
+            CheckProxy(failures, proxyMap, MakeGeneric(typeof(KeyOfPresent<>), atom), nameof(ProxyFromPresent));
+            CheckExternal(failures, externalMap, "ExternalPresent", nameof(ExternalFromPresent));
+
+            // All the arguments are present, or can be created by the type loader, the entries are expected.
+            CheckProxy(failures, proxyMap, pairBothPresent, nameof(ProxyFromPair));
+            CheckExternal(failures, externalMap, "ExternalPair", nameof(ExternalFromPair));
+
+            CheckProxy(failures, proxyMap, pairBothLoadable, nameof(ProxyFromPairLoadable));
+            CheckExternal(failures, externalMap, "ExternalPairLoadable", nameof(ExternalFromPairLoadable));
+
+            CheckProxy(failures, proxyMap, MakeGeneric(typeof(KeyOfUsedGenericStructArray<>), arrayOfGenericStructOfAtom), nameof(ProxyFromUsedGenericStructArray));
+            CheckExternal(failures, externalMap, "ExternalUsedGenericStructArray", nameof(ExternalFromUsedGenericStructArray));
+
+            CheckProxy(failures, proxyMap, MakeGeneric(typeof(KeyOfUsedValueArray<>), arrayOfUsedStruct), nameof(ProxyFromUsedValueArray));
+            CheckExternal(failures, externalMap, "ExternalUsedValueArray", nameof(ExternalFromUsedValueArray));
+
+            // The type loader can create the key at runtime out of types it can itself create, the entries are expected.
+            CheckProxy(failures, proxyMap, MakeGeneric(typeof(KeyOfGeneric<>), wrapperOfAtom), nameof(ProxyFromGeneric));
+            CheckExternal(failures, externalMap, "ExternalGeneric", nameof(ExternalFromGeneric));
+
+            CheckProxy(failures, proxyMap, MakeGeneric(typeof(KeyOfArray<>), arrayOfAtom), nameof(ProxyFromArray));
+            CheckExternal(failures, externalMap, "ExternalArray", nameof(ExternalFromArray));
+
+            // The argument was never used, so the key can't be created at runtime. The entries should be trimmed.
+            if (GetTypeSecretly(typeof(TestInteropMapTypeLoaderKeys), nameof(ProxyFromMissing)) != null)
+                failures.Add(nameof(ProxyFromMissing) + " is present");
+            if (GetTypeSecretly(typeof(TestInteropMapTypeLoaderKeys), nameof(ExternalFromMissing)) != null)
+                failures.Add(nameof(ExternalFromMissing) + " is present");
+            if (externalMap.TryGetValue("ExternalMissing", out _))
+                failures.Add("ExternalMissing is present");
+
+            // There is a template for arrays of GenericStruct<__Canon>, but the argument of the element was never used.
+            if (GetTypeSecretly(typeof(TestInteropMapTypeLoaderKeys), nameof(ProxyFromGenericStructArray)) != null)
+                failures.Add(nameof(ProxyFromGenericStructArray) + " is present");
+            if (GetTypeSecretly(typeof(TestInteropMapTypeLoaderKeys), nameof(ExternalFromGenericStructArray)) != null)
+                failures.Add(nameof(ExternalFromGenericStructArray) + " is present");
+            if (externalMap.TryGetValue("ExternalGenericStructArray", out _))
+                failures.Add("ExternalGenericStructArray is present");
+
+            if (GetTypeSecretly(typeof(TestInteropMapTypeLoaderKeys), nameof(ProxyFromValueArray)) != null)
+                failures.Add(nameof(ProxyFromValueArray) + " is present");
+            if (GetTypeSecretly(typeof(TestInteropMapTypeLoaderKeys), nameof(ExternalFromValueArray)) != null)
+                failures.Add(nameof(ExternalFromValueArray) + " is present");
+            if (externalMap.TryGetValue("ExternalValueArray", out _))
+                failures.Add("ExternalValueArray is present");
+
+            // Only some of the arguments are present, or can be created by the type loader, so the key can't be
+            // created at runtime. The entries should be trimmed, whichever argument is the missing one.
+            CheckProxyTrimmed(failures, nameof(ProxyFromPairFirstOnly));
+            CheckProxyTrimmed(failures, nameof(ProxyFromPairSecondOnly));
+            CheckProxyTrimmed(failures, nameof(ProxyFromPairLoadableAndMissing));
+            CheckExternalTrimmed(failures, externalMap, "ExternalPairFirstOnly", nameof(ExternalFromPairFirstOnly));
+            CheckExternalTrimmed(failures, externalMap, "ExternalPairSecondOnly", nameof(ExternalFromPairSecondOnly));
+            CheckExternalTrimmed(failures, externalMap, "ExternalPairLoadableAndMissing", nameof(ExternalFromPairLoadableAndMissing));
+
+            if (failures.Count > 0)
+                throw new Exception(string.Join(", ", failures));
+        }
+
+        static void CheckProxy(List<string> failures, IReadOnlyDictionary<Type, Type> map, Type key, string expectedProxy)
+        {
+            if (!map.TryGetValue(key, out Type proxy) || proxy.Name != expectedProxy)
+                failures.Add(expectedProxy + " is missing");
+        }
+
+        static void CheckProxyTrimmed(List<string> failures, string proxy)
+        {
+            if (GetTypeSecretly(typeof(TestInteropMapTypeLoaderKeys), proxy) != null)
+                failures.Add(proxy + " is present");
+        }
+
+        static void CheckExternalTrimmed(List<string> failures, IReadOnlyDictionary<string, Type> map, string name, string target)
+        {
+            if (GetTypeSecretly(typeof(TestInteropMapTypeLoaderKeys), target) != null)
+                failures.Add(target + " is present");
+            if (map.TryGetValue(name, out _))
+                failures.Add(name + " is present");
+        }
+
+        static void CheckExternal(List<string> failures, IReadOnlyDictionary<string, Type> map, string name, string expectedTarget)
+        {
+            if (!map.TryGetValue(name, out Type target) || target.Name != expectedTarget)
+                failures.Add(expectedTarget + " is missing");
+        }
+    }
+
+    internal class TestInteropMapArrayTrimming
+    {
+        public struct TrimTarget1<T>;
+        public struct TrimTarget2<T>;
+        public struct TrimTarget3<T>;
+        public struct TrimTarget4<T>;
+        public struct TrimTarget5;
+        public struct TrimTarget6;
+        public struct TrimTarget7;
+        public struct TrimTarget8;
+        public class TrimTarget9;
+        public class Target1;
+        public class Target2;
+        public class Target3;
+        public class Target4;
+        public class Target5;
+        public class Target6;
+        public class Target7;
+        public class Target8;
+        public class Target9;
+        public class Atom;
+
+        public static unsafe object[] MakeGenerics<T>()
+        {
+            return [
+                new TrimTarget1<T>[1],
+                new TrimTarget2<T>[1,1],
+                new TrimTarget3<T>*[1],
+                // Skipping TrimTarget4
+                // Skipping TrimTarget5
+                new TrimTarget6[1]
+                ];
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static Type GetAtom() => typeof(Atom);
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static object GetUnknown() => null;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static object MakeSharedGeneric<T>()
+            => new T[1,1];
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static bool TestSharedGeneric<T>()
+            => MakeSharedGeneric<T>() is T[,];
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static Type GetTrimTarget9() => typeof(TrimTarget9);
+
+        public static void Run()
+        {
+            if (GetUnknown() is TrimTarget7[])
+            {
+                Console.WriteLine("Unexpected");
+            }
+            if (GetUnknown() is TrimTarget8)
+            {
+                Console.WriteLine("Unexpected");
+            }
+
+            typeof(TestInteropMapArrayTrimming).GetMethod(nameof(MakeGenerics)).MakeGenericMethod([GetAtom()]).Invoke(null, []);
+
+            typeof(TestInteropMapArrayTrimming).GetMethod(nameof(TestSharedGeneric)).MakeGenericMethod([GetTrimTarget9()]).Invoke(null, []);
+
+            var map = TypeMapping.GetOrCreateExternalTypeMapping<TestInteropMapArrayTrimming>();
+
+            // A, B, C, F, G: trim target element type is reachable — entries must be present
+            // I: trim target can be constructed at runtime using type loader
+            if (!map.TryGetValue("A", out Type typeA) || typeA.Name != nameof(Target1))
+                throw new Exception("Expected entry A");
+            ThrowIfUsableMethodTable(typeA);
+
+            if (!map.TryGetValue("B", out Type typeB) || typeB.Name != nameof(Target2))
+                throw new Exception("Expected entry B");
+            ThrowIfUsableMethodTable(typeB);
+
+            if (!map.TryGetValue("C", out Type typeC) || typeC.Name != nameof(Target3))
+                throw new Exception("Expected entry C");
+            ThrowIfUsableMethodTable(typeC);
+
+            if (!map.TryGetValue("F", out Type typeF) || typeF.Name != nameof(Target6))
+                throw new Exception("Expected entry F");
+            ThrowIfUsableMethodTable(typeF);
+
+            if (!map.TryGetValue("G", out Type typeG) || typeG.Name != nameof(Target7))
+                throw new Exception("Expected entry G");
+            ThrowIfUsableMethodTable(typeG);
+
+            if (!map.TryGetValue("I", out Type typeI) || typeI.Name != nameof(Target9))
+                throw new Exception("Expected entry I");
+            ThrowIfUsableMethodTable(typeI);
+
+            // D, E: trim target element type is unreachable. H: element is reachable, but TrimTarget8[] is unreachable.
+            if (map.TryGetValue("D", out _))
+                throw new Exception("Unexpected entry D");
+            if (map.TryGetValue("E", out _))
+                throw new Exception("Unexpected entry E");
+            if (map.TryGetValue("H", out _))
+                throw new Exception("Unexpected entry H");
+        }
+    }
+
     [UnconditionalSuppressMessage("ReflectionAnalysis", "IL2070:UnrecognizedReflectionPattern",
         Justification = "That's the point")]
     private static Type GetTypeSecretly(Type testType, string typeName) => testType.GetNestedType(typeName, BindingFlags.NonPublic | BindingFlags.Public);
@@ -1030,14 +1742,19 @@ class DeadCodeElimination
         }
     }
 
-    [UnconditionalSuppressMessage("ReflectionAnalysis", "IL2072:UnrecognizedReflectionPattern",
-        Justification = "That's the point")]
     private static void ThrowIfPresentWithUsableMethodTable(Type testType, string typeName)
     {
         Type t = GetTypeSecretly(testType, typeName);
         if (t == null)
             return;
 
+        ThrowIfUsableMethodTable(t);
+    }
+
+    [UnconditionalSuppressMessage("ReflectionAnalysis", "IL2067:UnrecognizedReflectionPattern",
+        Justification = "That's the point")]
+    private static void ThrowIfUsableMethodTable(Type t)
+    {
         try
         {
             RuntimeHelpers.GetUninitializedObject(t);

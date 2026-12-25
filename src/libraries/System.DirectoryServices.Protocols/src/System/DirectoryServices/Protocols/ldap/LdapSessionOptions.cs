@@ -21,10 +21,10 @@ namespace System.DirectoryServices.Protocols
     public delegate bool VerifyServerCertificateCallback(LdapConnection connection, X509Certificate certificate);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal unsafe delegate int QUERYFORCONNECTIONInternal(IntPtr Connection, IntPtr ReferralFromConnection, IntPtr NewDNPtr, IntPtr HostName, int PortNumber, SEC_WINNT_AUTH_IDENTITY_EX.Native* SecAuthIdentity, Luid* CurrentUserToken, IntPtr* ConnectionToUse);
+    internal delegate int QUERYFORCONNECTIONInternal(IntPtr Connection, IntPtr ReferralFromConnection, IntPtr NewDNPtr, IntPtr HostName, int PortNumber, SEC_WINNT_AUTH_IDENTITY_EX.Native* SecAuthIdentity, Luid* CurrentUserToken, IntPtr* ConnectionToUse);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal unsafe delegate Interop.BOOL NOTIFYOFNEWCONNECTIONInternal(IntPtr Connection, IntPtr ReferralFromConnection, IntPtr NewDNPtr, IntPtr HostName, IntPtr NewConnection, int PortNumber, SEC_WINNT_AUTH_IDENTITY_EX.Native* SecAuthIdentity, Luid* CurrentUser, int ErrorCodeFromBind);
+    internal delegate Interop.BOOL NOTIFYOFNEWCONNECTIONInternal(IntPtr Connection, IntPtr ReferralFromConnection, IntPtr NewDNPtr, IntPtr HostName, IntPtr NewConnection, int PortNumber, SEC_WINNT_AUTH_IDENTITY_EX.Native* SecAuthIdentity, Luid* CurrentUser, int ErrorCodeFromBind);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate int DEREFERENCECONNECTIONInternal(IntPtr Connection, IntPtr ConnectionToDereference);
@@ -71,9 +71,11 @@ namespace System.DirectoryServices.Protocols
     {
         // Not marked as readonly to enable passing to Unsafe.As in GetPinnableReference.
         private SecurityProtocol _securityProtocol;
+#pragma warning disable SYSLIB0058 // Use NegotiatedCipherSuite.
         private readonly CipherAlgorithmType _identifier;
         private readonly int _strength;
         private readonly HashAlgorithmType _hashAlgorithm;
+#pragma warning restore SYSLIB0058 // Use NegotiatedCipherSuite.
         private readonly int _hashStrength;
         private readonly int _keyExchangeAlgorithm;
         private readonly int _exchangeStrength;
@@ -83,20 +85,44 @@ namespace System.DirectoryServices.Protocols
         }
 
         public SecurityProtocol Protocol => _securityProtocol;
-
+#if NET
+        [Obsolete(Obsoletions.TlsCipherAlgorithmEnumsMessage, DiagnosticId = Obsoletions.TlsCipherAlgorithmEnumsDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
+#endif
         public CipherAlgorithmType AlgorithmIdentifier => _identifier;
 
+#if NET
+        [Obsolete(Obsoletions.TlsCipherAlgorithmEnumsMessage, DiagnosticId = Obsoletions.TlsCipherAlgorithmEnumsDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
+#endif
         public int CipherStrength => _strength;
 
+#if NET
+        [Obsolete(Obsoletions.TlsCipherAlgorithmEnumsMessage, DiagnosticId = Obsoletions.TlsCipherAlgorithmEnumsDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
+#endif
         public HashAlgorithmType Hash => _hashAlgorithm;
 
+#if NET
+        [Obsolete(Obsoletions.TlsCipherAlgorithmEnumsMessage, DiagnosticId = Obsoletions.TlsCipherAlgorithmEnumsDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
+#endif
         public int HashStrength => _hashStrength;
 
+#if NET
+        [Obsolete(Obsoletions.TlsCipherAlgorithmEnumsMessage, DiagnosticId = Obsoletions.TlsCipherAlgorithmEnumsDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
+#endif
         public int KeyExchangeAlgorithm => _keyExchangeAlgorithm;
 
+#if NET
+        [Obsolete(Obsoletions.TlsCipherAlgorithmEnumsMessage, DiagnosticId = Obsoletions.TlsCipherAlgorithmEnumsDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
+#endif
         public int ExchangeStrength => _exchangeStrength;
 
-        internal ref readonly byte GetPinnableReference() => ref Unsafe.As<SecurityProtocol, byte>(ref _securityProtocol);
+        internal ref readonly byte GetPinnableReference()
+        {
+            // SAFETY: To be audited
+            unsafe
+            {
+                return ref Unsafe.As<SecurityProtocol, byte>(ref _securityProtocol);
+            }
+        }
     }
 
     public sealed class ReferralCallback
@@ -130,11 +156,15 @@ namespace System.DirectoryServices.Protocols
         private readonly DEREFERENCECONNECTIONInternal _dereferenceDelegate;
         private readonly VERIFYSERVERCERT _serverCertificateRoutine;
 
-        internal unsafe LdapSessionOptions(LdapConnection connection)
+        internal LdapSessionOptions(LdapConnection connection)
         {
             _connection = connection;
-            _queryDelegate = new QUERYFORCONNECTIONInternal(ProcessQueryConnection);
-            _notifiyDelegate = new NOTIFYOFNEWCONNECTIONInternal(ProcessNotifyConnection);
+            // SAFETY: To be audited
+            unsafe
+            {
+                _queryDelegate = new QUERYFORCONNECTIONInternal(ProcessQueryConnection);
+                _notifiyDelegate = new NOTIFYOFNEWCONNECTIONInternal(ProcessNotifyConnection);
+            }
             _dereferenceDelegate = new DEREFERENCECONNECTIONInternal(ProcessDereferenceConnection);
             _serverCertificateRoutine = new VERIFYSERVERCERT(ProcessServerCertificate);
         }
@@ -503,9 +533,6 @@ namespace System.DirectoryServices.Protocols
             }
         }
 
-        // In practice, this apparently rarely if ever contains useful text
-        internal string ServerErrorMessage => GetStringValueHelper(LdapOption.LDAP_OPT_SERVER_ERROR, true);
-
         internal DereferenceAlias DerefAlias
         {
             get => (DereferenceAlias)GetIntValueHelper(LdapOption.LDAP_OPT_DEREF);
@@ -534,7 +561,7 @@ namespace System.DirectoryServices.Protocols
             ErrorChecking.CheckAndSetLdapError(error);
         }
 
-        public unsafe void StartTransportLayerSecurity(DirectoryControlCollection controls)
+        public void StartTransportLayerSecurity(DirectoryControlCollection controls)
         {
             IntPtr serverControlArray = IntPtr.Zero;
             LdapControl[] managedServerControls = null;
@@ -563,11 +590,19 @@ namespace System.DirectoryServices.Protocols
                     for (int i = 0; i < managedServerControls.Length; i++)
                     {
                         IntPtr controlPtr = Marshal.AllocHGlobal(structSize);
-                        Marshal.StructureToPtr(managedServerControls[i], controlPtr, false);
-                        pServerControlArray[i] = (void*)controlPtr;
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.StructureToPtr(managedServerControls[i], controlPtr, false);
+                            pServerControlArray[i] = (void*)controlPtr;
+                        }
                     }
 
-                    pServerControlArray[managedServerControls.Length] = null;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        pServerControlArray[managedServerControls.Length] = null;
+                    }
                 }
 
                 // Build client control.
@@ -579,11 +614,19 @@ namespace System.DirectoryServices.Protocols
                     for (int i = 0; i < managedClientControls.Length; i++)
                     {
                         IntPtr controlPtr = Marshal.AllocHGlobal(structSize);
-                        Marshal.StructureToPtr(managedClientControls[i], controlPtr, false);
-                        pClientControlArray[i] = (void*)controlPtr;
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.StructureToPtr(managedClientControls[i], controlPtr, false);
+                            pClientControlArray[i] = (void*)controlPtr;
+                        }
                     }
 
-                    pClientControlArray[managedClientControls.Length] = null;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        pClientControlArray[managedClientControls.Length] = null;
+                    }
                 }
 
                 int error = LdapPal.StartTls(_connection._ldapHandle, ref serverError, ref ldapResult, serverControlArray, clientControlArray);
@@ -594,7 +637,12 @@ namespace System.DirectoryServices.Protocols
                     if (resultError == 0 && referral != IntPtr.Zero)
                     {
                         char** referralPtr = (char**)referral;
-                        char* singleReferral = referralPtr[0];
+                        char* singleReferral;
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            singleReferral = referralPtr[0];
+                        }
                         int i = 0;
                         ArrayList referralList = new ArrayList();
                         while (singleReferral != null)
@@ -603,7 +651,11 @@ namespace System.DirectoryServices.Protocols
                             referralList.Add(s);
 
                             i++;
-                            singleReferral = referralPtr[i];
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                singleReferral = referralPtr[i];
+                            }
                         }
 
                         // Free heap memory.
@@ -657,13 +709,26 @@ namespace System.DirectoryServices.Protocols
                     // Release the memory from the heap.
                     for (int i = 0; i < managedServerControls.Length; i++)
                     {
-                        IntPtr tempPtr = Marshal.ReadIntPtr(serverControlArray, IntPtr.Size * i);
+                        IntPtr tempPtr;
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            tempPtr = Marshal.ReadIntPtr(serverControlArray, IntPtr.Size * i);
+                        }
                         if (tempPtr != IntPtr.Zero)
                         {
-                            Marshal.FreeHGlobal(tempPtr);
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                Marshal.FreeHGlobal(tempPtr);
+                            }
                         }
                     }
-                    Marshal.FreeHGlobal(serverControlArray);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.FreeHGlobal(serverControlArray);
+                    }
                 }
 
                 if (managedServerControls != null)
@@ -672,14 +737,22 @@ namespace System.DirectoryServices.Protocols
                     {
                         if (managedServerControls[i].ldctl_oid != IntPtr.Zero)
                         {
-                            Marshal.FreeHGlobal(managedServerControls[i].ldctl_oid);
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                Marshal.FreeHGlobal(managedServerControls[i].ldctl_oid);
+                            }
                         }
 
                         if (managedServerControls[i].ldctl_value != null)
                         {
                             if (managedServerControls[i].ldctl_value.bv_val != IntPtr.Zero)
                             {
-                                Marshal.FreeHGlobal(managedServerControls[i].ldctl_value.bv_val);
+                                // SAFETY: To be audited
+                                unsafe
+                                {
+                                    Marshal.FreeHGlobal(managedServerControls[i].ldctl_value.bv_val);
+                                }
                             }
                         }
                     }
@@ -690,14 +763,27 @@ namespace System.DirectoryServices.Protocols
                     // Release the memor from the heap.
                     for (int i = 0; i < managedClientControls.Length; i++)
                     {
-                        IntPtr tempPtr = Marshal.ReadIntPtr(clientControlArray, IntPtr.Size * i);
+                        IntPtr tempPtr;
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            tempPtr = Marshal.ReadIntPtr(clientControlArray, IntPtr.Size * i);
+                        }
                         if (tempPtr != IntPtr.Zero)
                         {
-                            Marshal.FreeHGlobal(tempPtr);
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                Marshal.FreeHGlobal(tempPtr);
+                            }
                         }
                     }
 
-                    Marshal.FreeHGlobal(clientControlArray);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.FreeHGlobal(clientControlArray);
+                    }
                 }
 
                 if (managedClientControls != null)
@@ -706,13 +792,23 @@ namespace System.DirectoryServices.Protocols
                     {
                         if (managedClientControls[i].ldctl_oid != IntPtr.Zero)
                         {
-                            Marshal.FreeHGlobal(managedClientControls[i].ldctl_oid);
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                Marshal.FreeHGlobal(managedClientControls[i].ldctl_oid);
+                            }
                         }
 
                         if (managedClientControls[i].ldctl_value != null)
                         {
                             if (managedClientControls[i].ldctl_value.bv_val != IntPtr.Zero)
-                                Marshal.FreeHGlobal(managedClientControls[i].ldctl_value.bv_val);
+                            {
+                                // SAFETY: To be audited
+                                unsafe
+                                {
+                                    Marshal.FreeHGlobal(managedClientControls[i].ldctl_value.bv_val);
+                                }
+                            }
                         }
                     }
                 }
@@ -736,6 +832,12 @@ namespace System.DirectoryServices.Protocols
             {
                 throw new TlsOperationException(null, SR.TLSStopFailure);
             }
+        }
+
+        public int ProtocolVersion
+        {
+            get => GetIntValueHelper(LdapOption.LDAP_OPT_VERSION);
+            set => SetIntValueHelper(LdapOption.LDAP_OPT_VERSION, value);
         }
 
         private int GetIntValueHelper(LdapOption option)
@@ -839,7 +941,11 @@ namespace System.DirectoryServices.Protocols
             {
                 if (inValue != IntPtr.Zero)
                 {
-                    Marshal.FreeHGlobal(inValue);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.FreeHGlobal(inValue);
+                    }
                 }
             }
         }
@@ -859,7 +965,11 @@ namespace System.DirectoryServices.Protocols
 
         private unsafe int ProcessQueryConnection(IntPtr PrimaryConnection, IntPtr ReferralFromConnection, IntPtr NewDNPtr, IntPtr HostNamePtr, int PortNumber, SEC_WINNT_AUTH_IDENTITY_EX.Native* SecAuthIdentity, Luid* CurrentUserToken, IntPtr* ConnectionToUse)
         {
-            *ConnectionToUse = IntPtr.Zero;
+            // SAFETY: To be audited
+            unsafe
+            {
+                *ConnectionToUse = IntPtr.Zero;
+            }
             string NewDN = null;
 
             // The user must have registered callback function.
@@ -873,10 +983,20 @@ namespace System.DirectoryServices.Protocols
                     NewDN = LdapPal.PtrToString(NewDNPtr);
                 }
 
-                string target = $"{Marshal.PtrToStringUni(HostNamePtr)}:{PortNumber}";
+                string target;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    target = $"{Marshal.PtrToStringUni(HostNamePtr)}:{PortNumber}";
+                }
                 var identifier = new LdapDirectoryIdentifier(target);
 
-                NetworkCredential cred = ProcessSecAuthIdentity(SecAuthIdentity);
+                NetworkCredential cred;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    cred = ProcessSecAuthIdentity(SecAuthIdentity);
+                }
                 LdapConnection tempReferralConnection = null;
 
                 // If ReferralFromConnection handle is valid.
@@ -908,7 +1028,12 @@ namespace System.DirectoryServices.Protocols
                     }
                 }
 
-                long tokenValue = (uint)CurrentUserToken->LowPart + (((long)CurrentUserToken->HighPart) << 32);
+                long tokenValue;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    tokenValue = (uint)CurrentUserToken->LowPart + (((long)CurrentUserToken->HighPart) << 32);
+                }
 
                 LdapConnection con = _callbackRoutine.QueryForConnection(_connection, tempReferralConnection, NewDN, identifier, cred, tokenValue);
                 if (con != null && con._ldapHandle != null && !con._ldapHandle.IsInvalid)
@@ -916,7 +1041,11 @@ namespace System.DirectoryServices.Protocols
                     bool success = AddLdapHandleRef(con);
                     if (success)
                     {
-                        *ConnectionToUse = con._ldapHandle.DangerousGetHandle();
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            *ConnectionToUse = con._ldapHandle.DangerousGetHandle();
+                        }
                     }
                 }
 
@@ -937,10 +1066,20 @@ namespace System.DirectoryServices.Protocols
                     newDN = LdapPal.PtrToString(newDNPtr);
                 }
 
-                string target = $"{Marshal.PtrToStringUni(hostNamePtr)}:{portNumber}";
+                string target;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    target = $"{Marshal.PtrToStringUni(hostNamePtr)}:{portNumber}";
+                }
                 var identifier = new LdapDirectoryIdentifier(target);
 
-                NetworkCredential cred = ProcessSecAuthIdentity(SecAuthIdentity);
+                NetworkCredential cred;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    cred = ProcessSecAuthIdentity(SecAuthIdentity);
+                }
                 LdapConnection tempNewConnection = null;
                 LdapConnection tempReferralConnection = null;
 
@@ -998,7 +1137,12 @@ namespace System.DirectoryServices.Protocols
                     }
                 }
 
-                long tokenValue = (uint)currentUser->LowPart + (((long)currentUser->HighPart) << 32);
+                long tokenValue;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    tokenValue = (uint)currentUser->LowPart + (((long)currentUser->HighPart) << 32);
+                }
                 bool value = _callbackRoutine.NotifyNewConnection(_connection, tempReferralConnection, newDN, identifier, tempNewConnection, cred, tokenValue, errorCodeFromBind);
 
                 if (value)
@@ -1056,9 +1200,16 @@ namespace System.DirectoryServices.Protocols
                 return new NetworkCredential();
             }
 
-            string user = Marshal.PtrToStringUni(SecAuthIdentit->user);
-            string domain = Marshal.PtrToStringUni(SecAuthIdentit->domain);
-            string password = Marshal.PtrToStringUni(SecAuthIdentit->password);
+            string user;
+            string domain;
+            string password;
+            // SAFETY: To be audited
+            unsafe
+            {
+                user = Marshal.PtrToStringUni(SecAuthIdentit->user);
+                domain = Marshal.PtrToStringUni(SecAuthIdentit->domain);
+                password = Marshal.PtrToStringUni(SecAuthIdentit->password);
+            }
 
             return new NetworkCredential(user, password, domain);
         }
@@ -1074,8 +1225,12 @@ namespace System.DirectoryServices.Protocols
                 try
                 {
                     Debug.Assert(serverCert != IntPtr.Zero);
-                    certPtr = Marshal.ReadIntPtr(serverCert);
-                    certificate = new X509Certificate(certPtr);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        certPtr = Marshal.ReadIntPtr(serverCert);
+                        certificate = new X509Certificate(certPtr);
+                    }
                 }
                 finally
                 {

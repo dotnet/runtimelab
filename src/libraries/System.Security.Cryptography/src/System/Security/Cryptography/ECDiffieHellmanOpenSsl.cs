@@ -31,13 +31,25 @@ namespace System.Security.Cryptography
 
             ThrowIfNotSupported();
 
-            if (Interop.Crypto.EvpPKeyType(pkeyHandle) != Interop.Crypto.EvpAlgorithmId.ECC)
+            // SAFETY: To be audited
+            unsafe
+            {
+                if (Interop.Crypto.EvpPKeyType(pkeyHandle) != Interop.Crypto.EvpAlgorithmId.ECC)
+                {
+                    throw new CryptographicException(SR.Cryptography_OpenInvalidHandle);
+                }
+            }
+
+            _key = new Lazy<SafeEvpPKeyHandle>(pkeyHandle.DuplicateHandle());
+
+            int keySize = Interop.Crypto.EvpPKeyGetEcKeySize(_key.Value);
+
+            if (keySize == 0)
             {
                 throw new CryptographicException(SR.Cryptography_OpenInvalidHandle);
             }
 
-            _key = new Lazy<SafeEvpPKeyHandle>(pkeyHandle.DuplicateHandle());
-            KeySizeValue = Interop.Crypto.EvpPKeyBits(_key.Value);
+            KeySizeValue = keySize;
         }
 
         /// <summary>
@@ -62,13 +74,9 @@ namespace System.Security.Cryptography
 
             ThrowIfNotSupported();
 
-            using (SafeEcKeyHandle ecKeyHandle = SafeEcKeyHandle.DuplicateHandle(handle))
-            {
-                // CreateEvpPkeyFromEcKey already uprefs so nothing else to do
-                _key = new Lazy<SafeEvpPKeyHandle>(Interop.Crypto.CreateEvpPkeyFromEcKey(ecKeyHandle));
-            }
-
-            KeySizeValue = Interop.Crypto.EvpPKeyBits(_key.Value);
+            SafeEvpPKeyHandle pkey = Interop.Crypto.CreateEvpPkeyFromEcKey(handle, out int keySize);
+            _key = new Lazy<SafeEvpPKeyHandle>(pkey);
+            KeySizeValue = keySize;
         }
 
         /// <summary>

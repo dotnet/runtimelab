@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 
 using Xunit;
+using TestLibrary;
 
 public static class MainProgramHandleTests
 {
@@ -25,7 +26,6 @@ public static class MainProgramHandleTests
 
             return IntPtr.Zero;
         });
-
     [Fact]
     public static int TestEntryPoint()
     {

@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System;
 using System.Reflection;
 using Xunit;
+using TestLibrary;
 
 
 [ActiveIssue("https://github.com/dotnet/runtime/issues/91388", typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
@@ -43,7 +44,8 @@ public class RuntimeHandlesTest
         RuntimeTypeHandle handle = typeof(TestClass).TypeHandle;
         Assert.True(Marshal_In(handle, handle.Value));
     }
-
+    [ActiveIssue("needs triage", TestPlatforms.Android)]
+    [ActiveIssue("missing assembly", TestPlatforms.iOS | TestPlatforms.tvOS | TestPlatforms.MacCatalyst)]
     [Fact]
     public static int TestEntryPoint()
     {

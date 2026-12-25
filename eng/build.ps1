@@ -1,13 +1,13 @@
 [CmdletBinding(PositionalBinding=$false)]
 Param(
   [switch][Alias('h')]$help,
+  [switch]$pack,
   [switch][Alias('t')]$test,
   [ValidateSet("Debug","Release","Checked")][string[]][Alias('c')]$configuration = @("Debug"),
   [string][Alias('f')]$framework,
   [string]$vs,
   [string][Alias('v')]$verbosity = "minimal",
   [ValidateSet("windows","linux","osx","android","browser","wasi")][string]$os,
-  [switch]$allconfigurations,
   [switch]$coverage,
   [string]$testscope,
   [switch]$testnobuild,
@@ -16,14 +16,16 @@ Param(
   [string][Alias('s')]$subset,
   [ValidateSet("Debug","Release","Checked")][string][Alias('rc')]$runtimeConfiguration,
   [ValidateSet("Debug","Release")][string][Alias('lc')]$librariesConfiguration,
-  [ValidateSet("CoreCLR","Mono")][string][Alias('rf')]$runtimeFlavor,
   [ValidateSet("Debug","Release","Checked")][string][Alias('hc')]$hostConfiguration,
-  [switch]$usemonoruntime = $false,
   [switch]$ninja,
   [switch]$msbuild,
   [string]$cmakeargs,
   [switch]$pgoinstrument,
   [string[]]$fsanitize,
+  [switch]$bootstrap,
+  [switch]$useBoostrap,
+  [switch]$clrinterpreter,
+  [ValidateSet("true","false")][string]$dynamiccodecompiled,
   [Parameter(ValueFromRemainingArguments=$true)][String[]]$properties
 )
 
@@ -49,14 +51,17 @@ function Get-Help() {
   Write-Host "                                 Checked is exclusive to the CLR runtime. It is the same as Debug, except code is"
   Write-Host "                                 compiled with optimizations enabled."
   Write-Host "                                 [Default: Debug]"
-  Write-Host "  -runtimeFlavor (-rf)           Runtime flavor: CoreCLR or Mono."
-  Write-Host "                                 [Default: CoreCLR]"
   Write-Host "  -subset (-s)                   Build a subset, print available subsets with -subset help."
   Write-Host "                                 '-subset' can be omitted if the subset is given as the first argument."
   Write-Host "                                 [Default: Builds the entire repo.]"
-  Write-Host "  -usemonoruntime                Product a .NET runtime with Mono as the underlying runtime."
+  Write-Host "  -clrinterpreter                Enables CoreCLR interpreter for Release builds of targets where it is a Debug only feature."
+  Write-Host "  -dynamiccodecompiled           Enable or disable dynamic code compilation support. Accepts true or false."
+  Write-Host "                                 Also enables the interpreter when dynamic code compilation is disabled."
+  Write-Host "                                 [Default: true for most platforms, false for ios/tvos/maccatalyst/browser/wasi]"
   Write-Host "  -verbosity (-v)                MSBuild verbosity: q[uiet], m[inimal], n[ormal], d[etailed], and diag[nostic]."
   Write-Host "                                 [Default: Minimal]"
+  Write-Host "  --useBootstrap                 Use the results of building the bootstrap subset to build published tools on the target machine."
+  Write-Host "  --bootstrap                     Build the bootstrap subset and then build the repo with --use-bootstrap."
   Write-Host "  -vs                            Open the solution with Visual Studio using the locally acquired SDK."
   Write-Host "                                 Path or any project or solution name is accepted."
   Write-Host "                                 (Example: -vs Microsoft.CSharp or -vs CoreCLR.sln)"
@@ -77,10 +82,9 @@ function Get-Help() {
   Write-Host ""
 
   Write-Host "Libraries settings:"
-  Write-Host "  -allconfigurations      Build packages for all build configurations."
   Write-Host "  -coverage               Collect code coverage when testing."
-  Write-Host "  -framework (-f)         Build framework: net10.0 or net48."
-  Write-Host "                          [Default: net10.0]"
+  Write-Host "  -framework (-f)         Build framework: net12.0 or net481."
+  Write-Host "                          [Default: net12.0]"
   Write-Host "  -testnobuild            Skip building tests when invoking -test."
   Write-Host "  -testscope              Scope tests, allowed values: innerloop, outerloop, all."
   Write-Host ""
@@ -88,7 +92,7 @@ function Get-Help() {
   Write-Host "Native build settings:"
   Write-Host "  -cmakeargs                User-settable additional arguments passed to CMake."
   Write-Host "  -ninja                    Use Ninja to drive the native build. (default)"
-  Write-Host "  -msbuild                  Use MSBuild to drive the native build. This is a no-op for Mono."
+  Write-Host "  -msbuild                  Use MSBuild to drive the native build."
   Write-Host "  -pgoinstrument            Build the CLR with PGO instrumentation."
   Write-Host "  -fsanitize (address)      Build the native components with the specified sanitizers."
   Write-Host "                            Sanitizers can be specified with a comma-separated list."
@@ -113,17 +117,34 @@ function Get-Help() {
   Write-Host "* Build Release libraries and their tests with a Checked runtime for Windows x64, and run the tests."
   Write-Host ".\build.cmd clr+libs+libs.tests -rc checked -lc release -test"
   Write-Host ""
-  Write-Host "* Build Mono runtime for Windows x64 on Release configuration."
-  Write-Host ".\build.cmd mono -c release"
-  Write-Host ""
   Write-Host "* Build Release coreclr corelib, crossgen corelib and update Debug libraries testhost to run test on an updated corelib."
   Write-Host ".\build.cmd clr.corelib+clr.nativecorelib+libs.pretest -rc release"
   Write-Host ""
-  Write-Host "* Build Debug mono corelib and update Release libraries testhost to run test on an updated corelib."
-  Write-Host ".\build.cmd mono.corelib+libs.pretest -rc debug -c release"
-  Write-Host ""
   Write-Host ""
   Write-Host "For more information, check out https://github.com/dotnet/runtime/blob/main/docs/workflow/README.md"
+}
+
+function Check-LongPathSupport() {
+  $regValue = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -ErrorAction SilentlyContinue
+
+  if ($regValue -and $regValue.LongPathsEnabled -eq 1) {
+    return
+  }
+
+  Write-Host ""
+  Write-Host "ERROR: Long file paths are not enabled on this system." -ForegroundColor Red
+  Write-Host "The dotnet/runtime repository requires long path support to build successfully." -ForegroundColor Red
+  Write-Host ""
+  Write-Host "Please follow the instructions at:" -ForegroundColor Yellow
+  Write-Host "  docs\workflow\requirements\windows-requirements.md#enable-long-paths" -ForegroundColor Yellow
+  Write-Host ""
+  Write-Host "Quick fix:" -ForegroundColor Yellow
+  Write-Host "  1. Enable long paths in Windows (requires admin):" -ForegroundColor White
+  Write-Host "     https://learn.microsoft.com/windows/win32/fileio/maximum-file-path-limitation" -ForegroundColor White
+  Write-Host "  2. Enable long paths in Git:" -ForegroundColor White
+  Write-Host "     git config --system core.longpaths true" -ForegroundColor White
+  Write-Host ""
+  exit 1
 }
 
 if ($help) {
@@ -142,6 +163,8 @@ if ($subset -eq 'help') {
   Invoke-Expression "& `"$PSScriptRoot/common/build.ps1`" -restore -build /p:subset=help /clp:nosummary /tl:false"
   exit 0
 }
+
+Check-LongPathSupport
 
 # Lower-case the passed in OS string.
 if ($os) {
@@ -176,12 +199,18 @@ if ($vs) {
     $configToOpen = $runtimeConfiguration
   }
 
-  if ($vs -ieq "coreclr.sln") {
-    # If someone passes in coreclr.sln (case-insensitive),
-    # launch the generated CMake solution.
-    $vs = Split-Path $PSScriptRoot -Parent | Join-Path -ChildPath "artifacts\obj\coreclr" | Join-Path -ChildPath "windows.$archToOpen.$((Get-Culture).TextInfo.ToTitleCase($configToOpen))" | Join-Path -ChildPath "ide" | Join-Path -ChildPath "CoreCLR.sln"
+  # Auto-generated solution file that uses the sln or slnx format
+  if ($vs -match "^coreclr(\.slnx|\.sln)?$") {
+    # If someone passes in coreclr.sln or coreclr.slnx or just coreclr (case-insensitive),
+    # launch the generated CMake solution with the right extension, defaulting to slnx.
+    $ext = [System.IO.Path]::GetExtension($vs)
+    if ([string]::IsNullOrEmpty($ext)) {
+      $ext = ".slnx"
+    }
+
+    $vs = Split-Path $PSScriptRoot -Parent | Join-Path -ChildPath "artifacts\obj\coreclr" | Join-Path -ChildPath "windows.$archToOpen.$((Get-Culture).TextInfo.ToTitleCase($configToOpen))" | Join-Path -ChildPath "ide" | Join-Path -ChildPath "CoreCLR$ext"
     if (-Not (Test-Path $vs)) {
-      Invoke-Expression "& `"$repoRoot/src/coreclr/build-runtime.cmd`" -configureonly -$archToOpen -$configToOpen -msbuild"
+      Invoke-Expression "& `"$repoRoot/eng/common/msbuild.ps1`" $repoRoot/src/coreclr/runtime.proj /clp:nosummary /restore /p:Ninja=false /p:Configuration=$configToOpen /p:TargetArchitecture=$archToOpen /p:ConfigureOnly=true /p:ClrFullNativeBuild=true"
       if ($lastExitCode -ne 0) {
         Write-Error "Failed to generate the CoreCLR solution file."
         exit 1
@@ -191,8 +220,14 @@ if ($vs) {
       }
     }
   }
-  elseif ($vs -ieq "corehost.sln") {
-    $vs = Split-Path $PSScriptRoot -Parent | Join-Path -ChildPath "artifacts\obj\" | Join-Path -ChildPath "win-$archToOpen.$((Get-Culture).TextInfo.ToTitleCase($configToOpen))" | Join-Path -ChildPath "corehost" | Join-Path -ChildPath "ide" | Join-Path -ChildPath "corehost.sln"
+  # Auto-generated solution file that uses the sln or slnx format
+  elseif ($vs -match "^corehost(\.slnx|\.sln)?$") {
+    $ext = [System.IO.Path]::GetExtension($vs)
+    if ([string]::IsNullOrEmpty($ext)) {
+      $ext = ".slnx"
+    }
+
+    $vs = Split-Path $PSScriptRoot -Parent | Join-Path -ChildPath "artifacts\obj\" | Join-Path -ChildPath "win-$archToOpen.$((Get-Culture).TextInfo.ToTitleCase($configToOpen))" | Join-Path -ChildPath "corehost" | Join-Path -ChildPath "ide" | Join-Path -ChildPath "corehost$ext"
     if (-Not (Test-Path $vs)) {
       Invoke-Expression "& `"$repoRoot/eng/common/msbuild.ps1`" $repoRoot/src/native/corehost/corehost.proj /clp:nosummary /restore /p:Ninja=false /p:Configuration=$configToOpen /p:TargetArchitecture=$archToOpen /p:ConfigureOnly=true"
       if ($lastExitCode -ne 0) {
@@ -207,26 +242,31 @@ if ($vs) {
   elseif (-Not (Test-Path $vs)) {
     $solution = $vs
 
-    if ($runtimeFlavor -eq "Mono") {
-      # Search for the solution in mono
-      $vs = Split-Path $PSScriptRoot -Parent | Join-Path -ChildPath "src\mono" | Join-Path -ChildPath $vs | Join-Path -ChildPath "$vs.sln"
-    } else {
-      # Search for the solution in coreclr
-      $vs = Split-Path $PSScriptRoot -Parent | Join-Path -ChildPath "src\coreclr" | Join-Path -ChildPath $vs | Join-Path -ChildPath "$vs.sln"
+    # Search for the solution in coreclr
+    $vs = Split-Path $PSScriptRoot -Parent | Join-Path -ChildPath "src\coreclr" | Join-Path -ChildPath $vs | Join-Path -ChildPath "$vs.slnx"
+
+    # Also, search for the solution in coreclr\tools\aot
+    if (-Not (Test-Path $vs)) {
+      $vs = Split-Path $PSScriptRoot -Parent | Join-Path -ChildPath "src\coreclr\tools\aot\$solution.slnx"
+    }
+
+    # Also, search for the solution in its own directory under coreclr\tools
+    if (-Not (Test-Path $vs)) {
+      $vs = Split-Path $PSScriptRoot -Parent | Join-Path -ChildPath "src\coreclr\tools\$solution\$solution.slnx"
     }
 
     if (-Not (Test-Path $vs)) {
       $vs = $solution
 
       # Search for the solution in libraries
-      $vs = Split-Path $PSScriptRoot -Parent | Join-Path -ChildPath "src\libraries" | Join-Path -ChildPath $vs | Join-Path -ChildPath "$vs.sln"
+      $vs = Split-Path $PSScriptRoot -Parent | Join-Path -ChildPath "src\libraries" | Join-Path -ChildPath $vs | Join-Path -ChildPath "$vs.slnx"
 
       if (-Not (Test-Path $vs)) {
         $vs = $solution
 
         # Search for the solution in installer
-        if (-Not ($vs.endswith(".sln"))) {
-          $vs = "$vs.sln"
+        if (-Not ($vs.endswith(".slnx"))) {
+          $vs = "$vs.slnx"
         }
 
         $vs = Split-Path $PSScriptRoot -Parent | Join-Path -ChildPath "src\installer" | Join-Path -ChildPath $vs
@@ -247,9 +287,6 @@ if ($vs) {
   # This tells MSBuild to load the SDK from the directory of the bootstrapped SDK
   $env:DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR=$env:DOTNET_ROOT
 
-  # This tells .NET Core not to go looking for .NET Core in other places
-  $env:DOTNET_MULTILEVEL_LOOKUP=0;
-
   # Put our local dotnet.exe on PATH first so Visual Studio knows which one to use
   $env:PATH=($env:DOTNET_ROOT + ";" + $env:PATH);
 
@@ -266,12 +303,6 @@ if ($vs) {
   {
     # Respect the LibrariesConfiguration variable for building inside VS with different libraries configurations
     $env:LIBRARIESCONFIGURATION=$librariesConfiguration
-  }
-
-  # Respect the RuntimeFlavor variable for building inside VS with a different CoreLib and runtime
-  if ($runtimeFlavor)
-  {
-    $env:RUNTIMEFLAVOR=$runtimeFlavor
   }
 
   # Respect the TargetOS variable for building non AnyOS libraries
@@ -306,14 +337,20 @@ foreach ($argument in $PSBoundParameters.Keys)
   switch($argument)
   {
     "runtimeConfiguration"   { $arguments += " /p:RuntimeConfiguration=$((Get-Culture).TextInfo.ToTitleCase($($PSBoundParameters[$argument])))" }
-    "runtimeFlavor"          { $arguments += " /p:RuntimeFlavor=$($PSBoundParameters[$argument].ToLowerInvariant())" }
-    "usemonoruntime"         { $arguments += " /p:PrimaryRuntimeFlavor=Mono" }
     "librariesConfiguration" { $arguments += " /p:LibrariesConfiguration=$((Get-Culture).TextInfo.ToTitleCase($($PSBoundParameters[$argument])))" }
     "hostConfiguration"      { $arguments += " /p:HostConfiguration=$((Get-Culture).TextInfo.ToTitleCase($($PSBoundParameters[$argument])))" }
     "framework"              { $arguments += " /p:BuildTargetFramework=$($PSBoundParameters[$argument].ToLowerInvariant())" }
     "os"                     { $arguments += " /p:TargetOS=$($PSBoundParameters[$argument])" }
-    "allconfigurations"      { $arguments += " /p:BuildAllConfigurations=true" }
-    "properties"             { $arguments += " " + $properties }
+    "pack"                   { $arguments += " -pack /p:BuildAllConfigurations=true" }
+    "properties"             {
+      # These arguments are later passed to Invoke-Expression, which re-parses the
+      # string as PowerShell. Wrap any value containing a ';' in quotes so it isn't
+      # interpreted as a statement separator (e.g. '-warnnotaserror NU1901;NU1902;NU1903').
+      $quotedProperties = $properties | ForEach-Object {
+        if ($_ -match ';' -and $_ -notmatch '^["'']') { '"' + $_ + '"' } else { $_ }
+      }
+      $arguments += " " + ($quotedProperties -join ' ')
+    }
     "verbosity"              { $arguments += " -$argument " + $($PSBoundParameters[$argument]) }
     "cmakeargs"              { $arguments += " /p:CMakeArgs=`"$($PSBoundParameters[$argument])`"" }
     # The -ninja switch is a no-op since Ninja is the default generator on Windows.
@@ -324,6 +361,9 @@ foreach ($argument in $PSBoundParameters.Keys)
     "configuration"          {}
     "arch"                   {}
     "fsanitize"              { $arguments += " /p:EnableNativeSanitizers=$($PSBoundParameters[$argument])"}
+    "useBootstrap"           { $arguments += " /p:UseBootstrap=$($PSBoundParameters[$argument])" }
+    "clrinterpreter"         { $arguments += " /p:FeatureInterpreter=true" }
+    "dynamiccodecompiled"    { $arguments += " /p:FeatureDynamicCodeCompiled=$dynamiccodecompiled" }
     default                  { $arguments += " /p:$argument=$($PSBoundParameters[$argument])" }
   }
 }
@@ -334,10 +374,62 @@ if ($env:TreatWarningsAsErrors -eq 'false') {
 
 # disable terminal logger for now: https://github.com/dotnet/runtime/issues/97211
 $arguments += " /tl:false"
+# disable line wrapping so that C&P from the console works well
+$arguments += " /clp:ForceNoAlign"
 
 # Disable targeting pack caching as we reference a partially constructed targeting pack and update it later.
 # The later changes are ignored when using the cache.
 $env:DOTNETSDK_ALLOW_TARGETING_PACK_CACHING=0
+
+if ($bootstrap -eq $True) {
+
+  # Strip build actions other than -restore and -build from the arguments for the bootstrap build.
+  # Also strip /p:BuildAllConfigurations=true which gets added together with -pack, and
+  # /p:BuildTargetFramework=* (from -framework) as the bootstrap tools need their own target frameworks.
+  $bootstrapArguments = $(($arguments -split ' ') | Where-Object {
+      $_ -notmatch '^(--?(sign|publish|pack|test)|/p:(sign|publish|pack|test|testnobuild|BuildTargetFramework)=.*|/p:BuildAllConfigurations=true)$'
+  }) -join ' '
+
+  # The bootstrap build only needs to restore and build. Explicitly disable the other actions
+  # as they can be implied by other switches, i.e. -productBuild and -sourceBuild imply -pack.
+  $bootstrapArguments += " /p:Pack=false /p:Sign=false /p:Publish=false"
+
+  # Don't trim the libraries in the bootstrap build. Its outputs are only consumed by tools that are
+  # NativeAOT compiled or published trimmed, which trim the whole program again.
+  $bootstrapArguments += " /p:ILLinkTrimAssembly=false"
+  $bootstrapArguments += " /p:ApiCompatValidateAssemblies=false"
+
+  if ($configuration.Count -gt 1) {
+    Write-Error "Building the bootstrap build does not support multiple configurations. Please specify a single configuration using -configuration."
+    exit 1
+  }
+
+  if ($arch.Count -gt 1) {
+    Write-Error "Building the bootstrap build does not support multiple architectures. Please specify a single architecture using -arch."
+    exit 1
+  }
+
+  $bootstrapArguments += " /p:TargetArchitecture=$($arch[0])"
+  $config = $((Get-Culture).TextInfo.ToTitleCase($configuration[0]))
+  $bootstrapArguments += " -configuration $config"
+
+  # Set a different path for prebuilt usage tracking for the bootstrap build.
+  $bootstrapArguments += " /p:TrackPrebuiltUsageReportFile=$PSScriptRoot/../artifacts/log/bootstrap-prebuilt-usage.xml"
+
+  $bootstrapArguments += " /p:Subset=bootstrap /bl:$PSScriptRoot/../artifacts/log/$config/bootstrap.binlog"
+  Invoke-Expression "& `"$PSScriptRoot/common/build.ps1`" $bootstrapArguments"
+
+  if ($lastExitCode -ne 0) {
+    Write-Error "Bootstrap build failed. Stopping build."
+    exit 1
+  }
+
+  # Remove artifacts from the bootstrap build so the product build is a "clean" build.
+  Write-Host "Cleaning up artifacts from bootstrap build..."
+  Remove-Item -Recurse "$PSScriptRoot/../artifacts/bin"
+  Remove-Item -Recurse "$PSScriptRoot/../artifacts/obj"
+  $arguments += " /p:UseBootstrap=true"
+}
 
 $failedBuilds = @()
 

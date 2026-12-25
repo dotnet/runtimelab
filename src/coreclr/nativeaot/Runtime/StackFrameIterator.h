@@ -6,7 +6,7 @@
 
 #include "CommonMacros.h"
 #include "ICodeManager.h"
-#include "PalRedhawk.h" // NATIVE_CONTEXT
+#include "Pal.h" // NATIVE_CONTEXT
 #include "regdisplay.h"
 
 #include "forward_declarations.h"
@@ -17,7 +17,10 @@ typedef VPTR(ICodeManager) PTR_ICodeManager;
 
 enum ExKind : uint8_t
 {
+    EK_None = 0,
+    EK_Throw = 1,
     EK_HardwareFault = 2,
+    EK_RethrowFlag = 4,
     EK_SupersededFlag  = 8,
 };
 
@@ -38,6 +41,13 @@ class StackFrameIterator
     friend class AsmOffsets;
 
 public:
+#ifdef FEATURE_PORTABLE_HELPERS
+    // Reserved virtual IPs used to identify portable EH helpers.
+    static constexpr uintptr_t ThrowSiteThunkIP = UINT32_MAX;
+    static constexpr uintptr_t FuncletInvokeThunkIP = UINT32_MAX - 1;
+    static constexpr uintptr_t FilterFuncletInvokeThunkIP = UINT32_MAX - 2;
+#endif
+
     StackFrameIterator() {}
     StackFrameIterator(Thread * pThreadToWalk, PInvokeTransitionFrame* pInitialTransitionFrame);
     StackFrameIterator(Thread* pThreadToWalk, NATIVE_CONTEXT* pCtx);
@@ -51,10 +61,14 @@ public:
     PTR_ICodeManager GetCodeManager();
     MethodInfo *     GetMethodInfo();
     bool             IsActiveStackFrame();
+#ifdef TARGET_X86
     bool             GetHijackedReturnValueLocation(PTR_OBJECTREF * pLocation, GCRefKind * pKind);
+    bool             GetHijackedAsyncContinuation(PTR_OBJECTREF * pLocation);
+#endif
     void             SetControlPC(PTR_VOID controlPC);
+    PTR_VOID         GetControlPC() { return m_ControlPC; }
 
-    static bool     IsValidReturnAddress(PTR_VOID pvAddress);
+    static bool     IsValidReturnAddress(PTR_VOID pvAddress, bool isCanonicalPC);
 
     // Support for conservatively reporting GC references in a stack range. This is used when managed methods
     // with an unknown signature potentially including GC references call into the runtime and we need to let
@@ -67,6 +81,8 @@ public:
 
     // Implementations of RhpSfiInit and RhpSfiNext called from managed code
     bool             Init(PAL_LIMITED_CONTEXT* pStackwalkCtx, bool instructionFault);
+    // Portable EH walks return false with pfUnwoundReversePInvoke set at a native
+    // boundary, since no native caller frame can be exposed.
     bool             Next(uint32_t* puExCollideClauseIdx, bool* pfUnwoundReversePInvoke);
 
 private:
@@ -79,7 +95,9 @@ private:
     // If our control PC indicates that we're in the universal transition thunk that we use to generically
     // dispatch arbitrary managed calls, then handle the stack walk specially.
     // NOTE: This function always publishes a non-NULL conservative stack range lower bound.
-    void UnwindUniversalTransitionThunk();
+#if !defined(TARGET_X86)
+    void UnwindInterfaceDispatchSlowThunk();
+#endif
 
     void EnterInitialInvalidState(Thread * pThreadToWalk);
 
@@ -114,7 +132,7 @@ private:
         InThrowSiteThunk,
         InFuncletInvokeThunk,
         InFilterFuncletInvokeThunk,
-        InUniversalTransitionThunk,
+        InInterfaceDispatchSlowThunk,
     };
 
     static ReturnAddressCategory CategorizeUnadjustedReturnAddress(PTR_VOID returnAddress);
@@ -157,6 +175,7 @@ private:
         StackTraceStackWalkFlags = GcStackWalkFlags
     };
 
+#ifndef FEATURE_PORTABLE_HELPERS
     struct PreservedRegPtrs
     {
 #ifdef TARGET_ARM
@@ -191,6 +210,19 @@ private:
         PTR_uintptr_t pR30;
         PTR_uintptr_t pR31;
         PTR_uintptr_t pFP;
+#elif defined(TARGET_RISCV64)
+        PTR_uintptr_t pS1;
+        PTR_uintptr_t pS2;
+        PTR_uintptr_t pS3;
+        PTR_uintptr_t pS4;
+        PTR_uintptr_t pS5;
+        PTR_uintptr_t pS6;
+        PTR_uintptr_t pS7;
+        PTR_uintptr_t pS8;
+        PTR_uintptr_t pS9;
+        PTR_uintptr_t pS10;
+        PTR_uintptr_t pS11;
+        PTR_uintptr_t pFP;
 #elif defined(UNIX_AMD64_ABI)
         PTR_uintptr_t pRbp;
         PTR_uintptr_t pRbx;
@@ -211,6 +243,7 @@ private:
 #endif // TARGET_AMD64
 #endif // TARGET_ARM
     };
+#endif // !FEATURE_PORTABLE_HELPERS
 
 protected:
     Thread *            m_pThread;
@@ -221,16 +254,21 @@ protected:
     PTR_ICodeManager    m_pCodeManager;
     MethodInfo          m_methodInfo;
     PTR_VOID            m_effectiveSafePointAddress;
+#ifdef TARGET_X86
     PTR_OBJECTREF       m_pHijackedReturnValue;
     GCRefKind           m_HijackedReturnValueKind;
-    PTR_uintptr_t      m_pConservativeStackRangeLowerBound;
-    PTR_uintptr_t      m_pConservativeStackRangeUpperBound;
+    PTR_OBJECTREF       m_pHijackedAsyncContinuation;
+#endif
+    PTR_uintptr_t       m_pConservativeStackRangeLowerBound;
+    PTR_uintptr_t       m_pConservativeStackRangeUpperBound;
     uint32_t            m_dwFlags;
     PTR_ExInfo          m_pNextExInfo;
     PTR_VOID            m_pendingFuncletFramePointer;
+#ifndef FEATURE_PORTABLE_HELPERS
     PreservedRegPtrs    m_funcletPtrs;  // @TODO: Placing the 'scratch space' in the StackFrameIterator is not
                                         // preferred because not all StackFrameIterators require this storage
                                         // space.  However, the implementation simpler by doing it this way.
+#endif // !FEATURE_PORTABLE_HELPERS
     PTR_VOID            m_OriginalControlPC;
     PTR_PInvokeTransitionFrame m_pPreviousTransitionFrame;
 };

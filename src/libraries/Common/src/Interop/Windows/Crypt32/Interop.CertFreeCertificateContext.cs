@@ -9,8 +9,9 @@ internal static partial class Interop
     internal static partial class Crypt32
     {
         // Note: This api always return TRUE, regardless of success.
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Crypt32, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        internal static partial bool CertFreeCertificateContext(IntPtr pCertContext);
+        internal static unsafe partial bool CertFreeCertificateContext(IntPtr pCertContext);
     }
 }

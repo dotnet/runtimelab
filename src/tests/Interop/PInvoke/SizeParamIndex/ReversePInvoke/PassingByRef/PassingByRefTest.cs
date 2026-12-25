@@ -3,6 +3,7 @@
 
 using System;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using Xunit;
 
 namespace SizeParamIndex.ReversePInvoke;
@@ -33,6 +34,7 @@ public class PassingByRefTest
     [DllImport("ReversePInvokePassingByRefNative", CallingConvention = CallingConvention.Cdecl)]
     private static extern bool DoCallBack_MarshalUlongArray_AsParam_AsByRef([MarshalAs(UnmanagedType.FunctionPtr)]DelUlongArrByRefAsCdeclCaller caller);
     [DllImport("ReversePInvokePassingByRefNative", CallingConvention = CallingConvention.Cdecl)]
+    [SupportedOSPlatform("windows")]
     private static extern bool DoCallBack_MarshalStringArray_AsParam_AsByRef([MarshalAs(UnmanagedType.FunctionPtr)]DelStringArrByRefAsCdeclCaller caller);
 
     #endregion
@@ -208,9 +210,7 @@ public class PassingByRefTest
         }
     }
 
-    [Fact]
-    [ActiveIssue("https://github.com/dotnet/runtime/issues/34196", TestRuntimes.Mono)]
-    [ActiveIssue("https://github.com/dotnet/runtimelab/issues/167", typeof(TestLibrary.Utilities), nameof(TestLibrary.Utilities.IsNativeAot))]
+    [ConditionalFact(typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.IsExceptionInteropSupported))]
     [ActiveIssue("https://github.com/dotnet/runtime/issues/91388", typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
     public static int TestEntryPoint()
     {

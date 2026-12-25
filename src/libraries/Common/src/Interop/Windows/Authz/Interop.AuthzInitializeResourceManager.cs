@@ -8,9 +8,10 @@ internal static partial class Interop
 {
     internal static partial class Authz
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Authz, SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        internal static partial bool AuthzInitializeResourceManager(
+        internal static unsafe partial bool AuthzInitializeResourceManager(
             int flags,
             IntPtr pfnAccessCheck,
             IntPtr pfnComputeDynamicGroups,
@@ -18,8 +19,9 @@ internal static partial class Interop
             string name,
             out IntPtr rm);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Authz)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        internal static partial bool AuthzFreeResourceManager(IntPtr rm);
+        internal static unsafe partial bool AuthzFreeResourceManager(IntPtr rm);
     }
 }

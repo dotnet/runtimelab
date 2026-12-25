@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
 using System.Runtime.Intrinsics;
 using Xunit;
+using TestLibrary;
 
 namespace IntelHardwareIntrinsicTest.SSE2.X64
 {
@@ -15,7 +16,6 @@ namespace IntelHardwareIntrinsicTest.SSE2.X64
     {
         const int Pass = 100;
         const int Fail = 0;
-
         [Fact]
         public static unsafe void StoreNonTemporal()
         {

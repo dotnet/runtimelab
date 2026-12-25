@@ -23,8 +23,10 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 
 #include "opcode.h"
 #include "jitstd/algorithm.h"
+#include "minipal/time.h"
+#include "minipal/utf8.h"
 
-#include <dn-u16.h> // for u16_strtod
+#include <time.h> // For CLOCK_THREAD_CPUTIME_ID
 
 /*****************************************************************************/
 
@@ -124,6 +126,7 @@ const char* varTypeName(var_types vt)
     return varTypeNames[vt];
 }
 
+#if HAS_FIXED_REGISTER_SET
 /*****************************************************************************
  *
  *  Return the name of the given register.
@@ -148,6 +151,7 @@ const char* getRegName(regNumber reg)
     assert(reg < ArrLen(regNames));
     return regNames[reg];
 }
+#endif // HAS_FIXED_REGISTER_SET
 
 const char* getRegName(unsigned reg) // this is for gcencode.cpp and disasm.cpp that dont use the regNumber type
 {
@@ -284,6 +288,7 @@ const char* getRegNameFloat(regNumber reg, var_types type)
  */
 const char* dspRegRange(regMaskTP regMask, size_t& minSiz, const char* sep, regNumber regFirst, regNumber regLast)
 {
+#if HAS_FIXED_REGISTER_SET
 #ifdef FEATURE_MASKED_HW_INTRINSICS
     assert(((regFirst == REG_INT_FIRST) && (regLast == REG_INT_LAST)) ||
            ((regFirst == REG_FP_FIRST) && (regLast == REG_FP_LAST)) ||
@@ -420,6 +425,7 @@ const char* dspRegRange(regMaskTP regMask, size_t& minSiz, const char* sep, regN
         regPrev = regNum;
     }
 
+#endif // HAS_FIXED_REGISTER_SET
     return sep;
 }
 
@@ -479,17 +485,20 @@ void dumpILBytes(const BYTE* const codeAddr,
 //
 // Arguments:
 //    codeAddr  - Base pointer to a stream of IL instructions.
+//    codeSize  - Size of the IL instruction stream, in bytes.
 //    offs      - Offset from codeAddr of the IL instruction to display.
 //    prefix    - Optional string to prefix the IL instruction with (if nullptr, no prefix is output).
 //
 // Return Value:
 //    Size of the displayed IL instruction in the instruction stream, in bytes. (Add this to 'offs' to
-//    get to the next instruction.)
+//    get to the next instruction.) If truncated, consumes the remaining bytes in the stream.
 //
-unsigned dumpSingleInstr(const BYTE* const codeAddr, IL_OFFSET offs, const char* prefix)
+unsigned dumpSingleInstr(const BYTE* const codeAddr, unsigned codeSize, IL_OFFSET offs, const char* prefix)
 {
+    assert(offs <= codeSize);
     const BYTE*    opcodePtr      = codeAddr + offs;
     const BYTE*    startOpcodePtr = opcodePtr;
+    const BYTE*    codeEnd        = codeAddr + codeSize;
     const unsigned ALIGN_WIDTH    = 3 * 6; // assume 3 characters * (1 byte opcode + 4 bytes data + 1 prefix byte) for
                                            // most things
 
@@ -498,6 +507,17 @@ unsigned dumpSingleInstr(const BYTE* const codeAddr, IL_OFFSET offs, const char*
         printf("%s", prefix);
     }
 
+#define CHECK_IL_SIZE(count, size)                                                                                     \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if ((count) > static_cast<size_t>(codeEnd - opcodePtr) / (size))                                               \
+        {                                                                                                              \
+            printf("(truncated)\n");                                                                                   \
+            return codeSize - offs;                                                                                    \
+        }                                                                                                              \
+    } while (0)
+
+    CHECK_IL_SIZE(1, sizeof(int8_t));
     OPCODE opcode = (OPCODE)getU1LittleEndian(opcodePtr);
     opcodePtr += sizeof(int8_t);
 
@@ -519,6 +539,7 @@ DECODE_OPCODE:
     switch (opcode)
     {
         case CEE_PREFIX1:
+            CHECK_IL_SIZE(1, sizeof(int8_t));
             opcode = OPCODE(getU1LittleEndian(opcodePtr) + 256);
             opcodePtr += sizeof(int8_t);
             goto DECODE_OPCODE;
@@ -530,6 +551,7 @@ DECODE_OPCODE:
             int     jOp;
             DWORD   jOp2;
 
+            CHECK_IL_SIZE(sz, 1);
             switch (argKind)
             {
                 case InlineNone:
@@ -562,7 +584,7 @@ DECODE_OPCODE:
 
                 INT_OP:
                     dumpILBytes(startOpcodePtr, (unsigned)((opcodePtr - startOpcodePtr) + sz), ALIGN_WIDTH);
-                    printf(" %-12s 0x%X", opcodeNames[opcode], iOp);
+                    printf(" %-12s 0x%llX", opcodeNames[opcode], (unsigned long long)iOp);
                     break;
 
                 case ShortInlineR:
@@ -590,16 +612,20 @@ DECODE_OPCODE:
                     break;
 
                 case InlineSwitch:
+                    CHECK_IL_SIZE(1, sizeof(uint32_t));
                     jOp2 = getU4LittleEndian(opcodePtr);
                     opcodePtr += 4;
+                    CHECK_IL_SIZE(jOp2, sizeof(uint32_t));
                     opcodePtr += jOp2 * 4; // Jump over the table
                     dumpILBytes(startOpcodePtr, (unsigned)(opcodePtr - startOpcodePtr), ALIGN_WIDTH);
                     printf(" %-12s", opcodeNames[opcode]);
                     break;
 
                 case InlinePhi:
+                    CHECK_IL_SIZE(1, sizeof(uint8_t));
                     jOp2 = getU1LittleEndian(opcodePtr);
                     opcodePtr += 1;
+                    CHECK_IL_SIZE(jOp2, sizeof(uint16_t));
                     opcodePtr += jOp2 * 2; // Jump over the table
                     dumpILBytes(startOpcodePtr, (unsigned)(opcodePtr - startOpcodePtr), ALIGN_WIDTH);
                     printf(" %-12s", opcodeNames[opcode]);
@@ -613,6 +639,8 @@ DECODE_OPCODE:
             break;
         }
     }
+
+#undef CHECK_IL_SIZE
 
     printf("\n");
     return (IL_OFFSET)(opcodePtr - startOpcodePtr);
@@ -631,7 +659,7 @@ void dumpILRange(const BYTE* const codeAddr, unsigned codeSize) // in bytes
     {
         char prefix[100];
         sprintf_s(prefix, ArrLen(prefix), "IL_%04x ", offs);
-        unsigned codeBytesDumped = dumpSingleInstr(codeAddr, offs, prefix);
+        unsigned codeBytesDumped = dumpSingleInstr(codeAddr, codeSize, offs, prefix);
         offs += codeBytesDumped;
     }
 }
@@ -759,7 +787,7 @@ bool ConfigMethodRange::Contains(unsigned hash)
 //    because of bad characters or too many entries, or had values
 //    that were too large to represent.
 
-void ConfigMethodRange::InitRanges(const WCHAR* rangeStr, unsigned capacity)
+void ConfigMethodRange::InitRanges(const char* rangeStr, unsigned capacity)
 {
     // Make sure that the memory was zero initialized
     assert(m_inited == 0 || m_inited == 1);
@@ -781,34 +809,34 @@ void ConfigMethodRange::InitRanges(const WCHAR* rangeStr, unsigned capacity)
     m_ranges             = (Range*)jitHost->allocateMemory(capacity * sizeof(Range));
     m_entries            = capacity;
 
-    const WCHAR* p           = rangeStr;
-    unsigned     lastRange   = 0;
-    bool         setHighPart = false;
+    const char* p           = rangeStr;
+    unsigned    lastRange   = 0;
+    bool        setHighPart = false;
 
     while ((*p != 0) && (lastRange < m_entries))
     {
-        while ((*p == L' ') || (*p == L','))
+        while ((*p == ' ') || (*p == ','))
         {
             p++;
         }
 
         int i = 0;
 
-        while (((L'0' <= *p) && (*p <= L'9')) || ((L'A' <= *p) && (*p <= L'F')) || ((L'a' <= *p) && (*p <= L'f')))
+        while ((('0' <= *p) && (*p <= '9')) || (('A' <= *p) && (*p <= 'F')) || (('a' <= *p) && (*p <= 'f')))
         {
             int n = 0;
 
-            if ((L'0' <= *p) && (*p <= L'9'))
+            if (('0' <= *p) && (*p <= '9'))
             {
-                n = (*p++) - L'0';
+                n = (*p++) - '0';
             }
-            else if ((L'A' <= *p) && (*p <= L'F'))
+            else if (('A' <= *p) && (*p <= 'F'))
             {
-                n = (*p++) - L'A' + 10;
+                n = (*p++) - 'A' + 10;
             }
-            else if ((L'a' <= *p) && (*p <= L'f'))
+            else if (('a' <= *p) && (*p <= 'f'))
             {
-                n = (*p++) - L'a' + 10;
+                n = (*p++) - 'a' + 10;
             }
 
             int j = 16 * i + n;
@@ -842,13 +870,13 @@ void ConfigMethodRange::InitRanges(const WCHAR* rangeStr, unsigned capacity)
         // Must have been looking for the low part of a range
         m_ranges[lastRange].m_low = i;
 
-        while (*p == L' ')
+        while (*p == ' ')
         {
             p++;
         }
 
         // Was that the low part of a low-high pair?
-        if (*p == L'-')
+        if (*p == '-')
         {
             // Yep, skip the dash and set high part next time around.
             p++;
@@ -921,22 +949,22 @@ void ConfigMethodRange::Dump()
 //    Values are separated decimal with no whitespace.
 //    Separators are any digit not '-' or '0-9'
 //
-void ConfigIntArray::Init(const WCHAR* str)
+void ConfigIntArray::Init(const char* str)
 {
     // Count the number of values
     //
-    const WCHAR* p         = str;
-    unsigned     numValues = 0;
+    const char* p         = str;
+    unsigned    numValues = 0;
     while (*p != 0)
     {
-        if ((*p == L'-') || ((L'0' <= *p) && (*p <= L'9')))
+        if ((*p == '-') || (('0' <= *p) && (*p <= '9')))
         {
-            if (*p == L'-')
+            if (*p == '-')
             {
                 p++;
             }
 
-            while ((L'0' <= *p) && (*p <= L'9'))
+            while (('0' <= *p) && (*p <= '9'))
             {
                 p++;
             }
@@ -958,17 +986,17 @@ void ConfigIntArray::Init(const WCHAR* str)
     bool isNegative   = false;
     while (*p != 0)
     {
-        if ((*p == L'-') || ((L'0' <= *p) && (*p <= L'9')))
+        if ((*p == '-') || (('0' <= *p) && (*p <= '9')))
         {
-            if (*p == L'-')
+            if (*p == '-')
             {
                 isNegative = true;
                 p++;
             }
 
-            while ((L'0' <= *p) && (*p <= L'9'))
+            while (('0' <= *p) && (*p <= '9'))
             {
-                currentValue = currentValue * 10 + (*p++) - L'0';
+                currentValue = currentValue * 10 + (*p++) - '0';
             }
 
             if (isNegative)
@@ -1019,21 +1047,21 @@ void ConfigIntArray::Dump()
 //    Values are comma, tab or space separated.
 //    Consecutive separators are ignored
 //
-void ConfigDoubleArray::Init(const WCHAR* str)
+void ConfigDoubleArray::Init(const char* str)
 {
     // Count the number of values
     //
-    const WCHAR* p         = str;
-    unsigned     numValues = 0;
+    const char* p         = str;
+    unsigned    numValues = 0;
     while (*p != 0)
     {
-        if (*p == L',')
+        if (*p == ',')
         {
             p++;
             continue;
         }
-        WCHAR* pNext = nullptr;
-        u16_strtod(p, &pNext);
+        char* pNext = nullptr;
+        strtod(p, &pNext);
         if (errno == 0)
         {
             numValues++;
@@ -1047,14 +1075,14 @@ void ConfigDoubleArray::Init(const WCHAR* str)
     numValues = 0;
     while (*p != 0)
     {
-        if (*p == L',')
+        if (*p == ',')
         {
             p++;
             continue;
         }
 
-        WCHAR* pNext = nullptr;
-        double val   = u16_strtod(p, &pNext);
+        char*  pNext = nullptr;
+        double val   = strtod(p, &pNext);
         if (errno == 0)
         {
             m_values[numValues++] = val;
@@ -1088,87 +1116,14 @@ void ConfigDoubleArray::Dump()
 
 #endif // defined(DEBUG)
 
-#if CALL_ARG_STATS || COUNT_BASIC_BLOCKS || COUNT_LOOPS || EMITTER_STATS || MEASURE_NODE_SIZE || MEASURE_MEM_ALLOC
+#if CALL_ARG_STATS || COUNT_BASIC_BLOCKS || EMITTER_STATS || MEASURE_NODE_SIZE || MEASURE_MEM_ALLOC
 
-void Counter::dump(FILE* output)
+void Counter::dump(FILE* output) const
 {
     fprintf(output, "%lld\n", (long long)Value);
 }
 
-/*****************************************************************************
- *  Histogram class.
- */
-
-Histogram::Histogram(const unsigned* const sizeTable)
-    : m_sizeTable(sizeTable)
-{
-    unsigned sizeCount = 0;
-    do
-    {
-        sizeCount++;
-    } while ((sizeTable[sizeCount] != 0) && (sizeCount < 1000));
-
-    assert(sizeCount < HISTOGRAM_MAX_SIZE_COUNT - 1);
-
-    m_sizeCount = sizeCount;
-
-    memset(m_counts, 0, (m_sizeCount + 1) * sizeof(*m_counts));
-}
-
-void Histogram::dump(FILE* output)
-{
-    unsigned t = 0;
-    for (unsigned i = 0; i < m_sizeCount; i++)
-    {
-        t += m_counts[i];
-    }
-
-    for (unsigned c = 0, i = 0; i <= m_sizeCount; i++)
-    {
-        if (i == m_sizeCount)
-        {
-            if (m_counts[i] == 0)
-            {
-                break;
-            }
-
-            fprintf(output, "      >    %7u", m_sizeTable[i - 1]);
-        }
-        else
-        {
-            if (i == 0)
-            {
-                fprintf(output, "     <=    ");
-            }
-            else
-            {
-                fprintf(output, "%7u .. ", m_sizeTable[i - 1] + 1);
-            }
-
-            fprintf(output, "%7u", m_sizeTable[i]);
-        }
-
-        c += static_cast<unsigned>(m_counts[i]);
-
-        fprintf(output, " ===> %7u count (%3u%% of total)\n", static_cast<unsigned>(m_counts[i]), (int)(100.0 * c / t));
-    }
-}
-
-void Histogram::record(unsigned size)
-{
-    unsigned i;
-    for (i = 0; i < m_sizeCount; i++)
-    {
-        if (m_sizeTable[i] >= size)
-        {
-            break;
-        }
-    }
-
-    InterlockedAdd(&m_counts[i], 1);
-}
-
-void NodeCounts::dump(FILE* output)
+void NodeCounts::dump(FILE* output) const
 {
     struct Entry
     {
@@ -1216,13 +1171,13 @@ void NodeCounts::record(genTreeOps oper)
 
 struct DumpOnShutdownEntry
 {
-    const char*     Name;
-    class Dumpable* Dumpable;
+    const char*           Name;
+    const class Dumpable* Dumpable;
 };
 
 static DumpOnShutdownEntry s_dumpOnShutdown[16];
 
-DumpOnShutdown::DumpOnShutdown(const char* name, Dumpable* dumpable)
+DumpOnShutdown::DumpOnShutdown(const char* name, const Dumpable* dumpable)
 {
     for (DumpOnShutdownEntry& entry : s_dumpOnShutdown)
     {
@@ -1254,7 +1209,7 @@ void DumpOnShutdown::DumpAll()
     }
 }
 
-#endif // CALL_ARG_STATS || COUNT_BASIC_BLOCKS || COUNT_LOOPS || EMITTER_STATS || MEASURE_NODE_SIZE
+#endif // CALL_ARG_STATS || COUNT_BASIC_BLOCKS || EMITTER_STATS || MEASURE_NODE_SIZE
 
 /*****************************************************************************
  * Fixed bit vector class
@@ -1402,7 +1357,7 @@ UINT FixedBitVect::bitVectGetNext(UINT bitNumPrev)
 
         if (bitChunk != 0)
         {
-            BitScanForward((ULONG*)&bitNum, bitChunk);
+            minipal_bit_scan_forward(&bitNum, bitChunk);
             break;
         }
 
@@ -1435,7 +1390,7 @@ UINT FixedBitVect::bitVectGetNextAndClear()
     {
         if (bitVect[i] != 0)
         {
-            BitScanForward((ULONG*)&bitNum, bitVect[i]);
+            minipal_bit_scan_forward(&bitNum, bitVect[i]);
             break;
         }
     }
@@ -1512,15 +1467,15 @@ void HelperCallProperties::init()
     {
         // Generally you want initialize these to their most typical/safest result
         //
-        bool isPure        = false; // true if the result only depends upon input args and not any global state
-        bool noThrow       = false; // true if the helper will never throw
-        bool alwaysThrow   = false; // true if the helper will always throw
-        bool nonNullReturn = false; // true if the result will never be null or zero
-        bool isAllocator   = false; // true if the result is usually a newly created heap item, or may throw OutOfMemory
-        bool mutatesHeap   = false; // true if any previous heap objects [are|can be] modified
-        bool mayRunCctor   = false; // true if the helper call may cause a static constructor to be run.
-        bool isNoEscape    = false; // true if none of the GC ref arguments can escape
-        bool isNoGC        = false; // true is the helper cannot trigger GC
+        bool              isPure = false; // true if the result only depends upon input args and not any global state
+        ExceptionSetFlags exceptions    = ExceptionSetFlags::UnknownException; // Exceptions the helper may throw
+        bool              alwaysThrow   = false;                               // true if the helper will always throw
+        bool              nonNullReturn = false; // true if the result will never be null or zero
+        bool isAllocator = false; // true if the result is usually a newly created heap item, or may throw OutOfMemory
+        bool mutatesHeap = false; // true if any previous heap objects [are|can be] modified
+        bool mayRunCctor = false; // true if the helper call may cause a static constructor to be run.
+        bool isNoEscape  = false; // true if none of the GC ref arguments can escape
+        bool isNoGC      = false; // true if the helper cannot trigger GC
 
         switch (helper)
         {
@@ -1531,24 +1486,16 @@ void HelperCallProperties::init()
                 isNoGC = true;
                 FALLTHROUGH;
             case CORINFO_HELP_LMUL:
+            case CORINFO_HELP_LNG2FLT:
             case CORINFO_HELP_LNG2DBL:
+            case CORINFO_HELP_ULNG2FLT:
             case CORINFO_HELP_ULNG2DBL:
-            case CORINFO_HELP_DBL2INT:
             case CORINFO_HELP_DBL2LNG:
-            case CORINFO_HELP_DBL2UINT:
             case CORINFO_HELP_DBL2ULNG:
             case CORINFO_HELP_FLTREM:
             case CORINFO_HELP_DBLREM:
-                isPure  = true;
-                noThrow = true;
-                break;
-
-            // Arithmetic helpers that *can* throw.
-
-            // This (or these) are not pure, in that they have "VM side effects"...but they don't mutate the heap.
-            case CORINFO_HELP_ENDCATCH:
-
-                noThrow = true;
+                isPure     = true;
+                exceptions = ExceptionSetFlags::None;
                 break;
 
             // Arithmetic helpers that may throw
@@ -1586,7 +1533,7 @@ void HelperCallProperties::init()
 
                 isAllocator   = true;
                 nonNullReturn = true;
-                noThrow       = true; // only can throw OutOfMemory
+                exceptions    = ExceptionSetFlags::None; // only can throw OutOfMemory
                 break;
 
             // These allocation helpers do some checks on the size (and lower bound) inputs,
@@ -1597,20 +1544,11 @@ void HelperCallProperties::init()
             case CORINFO_HELP_NEW_MDARR_RARE:
             case CORINFO_HELP_NEWARR_1_DIRECT:
             case CORINFO_HELP_NEWARR_1_MAYBEFROZEN:
-            case CORINFO_HELP_NEWARR_1_OBJ:
+            case CORINFO_HELP_NEWARR_1_PTR:
             case CORINFO_HELP_READYTORUN_NEWARR_1:
 
                 isAllocator   = true;
                 nonNullReturn = true;
-                break;
-
-            // Heap Allocation helpers that are also pure
-            case CORINFO_HELP_STRCNS:
-
-                isPure        = true;
-                isAllocator   = true;
-                nonNullReturn = true;
-                noThrow       = true; // only can throw OutOfMemory
                 break;
 
             case CORINFO_HELP_BOX_NULLABLE:
@@ -1621,15 +1559,20 @@ void HelperCallProperties::init()
                 // will produce different results when the contents of the memory pointed to by the Byref changes
                 //
                 isAllocator = true;
-                noThrow     = true; // only can throw OutOfMemory
+                exceptions  = ExceptionSetFlags::None; // only can throw OutOfMemory
                 break;
 
             case CORINFO_HELP_RUNTIMEHANDLE_METHOD:
             case CORINFO_HELP_RUNTIMEHANDLE_CLASS:
-            case CORINFO_HELP_READYTORUN_GENERIC_HANDLE:
                 // logging helpers are not technically pure but can be optimized away
                 isPure        = true;
-                noThrow       = true;
+                exceptions    = ExceptionSetFlags::None;
+                nonNullReturn = true;
+                break;
+
+            case CORINFO_HELP_READYTORUN_GENERIC_HANDLE:
+                isPure        = true;
+                exceptions    = ExceptionSetFlags::None;
                 nonNullReturn = true;
                 break;
 
@@ -1639,16 +1582,23 @@ void HelperCallProperties::init()
             case CORINFO_HELP_ISINSTANCEOFCLASS:
             case CORINFO_HELP_ISINSTANCEOFANY:
             case CORINFO_HELP_READYTORUN_ISINSTANCEOF:
-            case CORINFO_HELP_TYPEHANDLE_TO_RUNTIMETYPE:
             case CORINFO_HELP_TYPEHANDLE_TO_RUNTIMETYPEHANDLE:
 
-                isPure  = true;
-                noThrow = true; // These return null for a failing cast
+                isPure     = true;
+                exceptions = ExceptionSetFlags::None; // These return null for a failing cast
+                break;
+
+            case CORINFO_HELP_TYPEHANDLE_TO_RUNTIMETYPE:
+                // Public default-handle null handling bypasses this internal, non-null-returning helper.
+                isPure        = true;
+                exceptions    = ExceptionSetFlags::None;
+                nonNullReturn = true;
                 break;
 
             case CORINFO_HELP_GETCURRENTMANAGEDTHREADID:
-                isPure  = true;
-                noThrow = true;
+                // In runtime async methods, execution may resume on a different thread after suspension.
+                // So managed thread ID is not a constant/pure value, but the helper is still no-throw.
+                exceptions = ExceptionSetFlags::None;
                 break;
 
             // type casting helpers that throw
@@ -1671,14 +1621,27 @@ void HelperCallProperties::init()
                 isPure     = true;
                 break;
 
+            case CORINFO_HELP_MEMCPY:
+            case CORINFO_HELP_MEMZERO:
+            case CORINFO_HELP_MEMSET:
+            case CORINFO_HELP_NATIVE_MEMSET:
+                isNoEscape  = true;
+                mutatesHeap = true;
+                break;
+
             case CORINFO_HELP_LDELEMA_REF:
-                isPure = true;
+                // The returned slot address cannot be null; the object stored there can be.
+                isPure        = true;
+                nonNullReturn = true;
                 break;
 
             // GETREFANY is pure up to the value of the struct argument. We
-            // only support that when it is not an implicit byref.
+            // only support that when it is not an implicit byref. The
+            // TypedReference struct (two pointers) is passed by implicit
+            // byref on win-x64 and on wasm (the wasm ABI passes any struct
+            // without a single scalar lowering by reference).
             case CORINFO_HELP_GETREFANY:
-#ifndef WINDOWS_AMD64_ABI
+#if !defined(WINDOWS_AMD64_ABI) && !defined(TARGET_WASMARCH)
                 isPure = true;
 #endif
                 break;
@@ -1687,8 +1650,8 @@ void HelperCallProperties::init()
             case CORINFO_HELP_GETCLASSFROMMETHODPARAM:
             case CORINFO_HELP_GETSYNCFROMCLASSHANDLE:
 
-                isPure  = true;
-                noThrow = true;
+                isPure     = true;
+                exceptions = ExceptionSetFlags::None;
                 break;
 
             // Helpers that load the base address for static variables.
@@ -1704,6 +1667,8 @@ void HelperCallProperties::init()
             case CORINFO_HELP_GET_NONGCTHREADSTATIC_BASE:
             case CORINFO_HELP_GETDYNAMIC_GCTHREADSTATIC_BASE:
             case CORINFO_HELP_GETDYNAMIC_NONGCTHREADSTATIC_BASE:
+            case CORINFO_HELP_GETDYNAMIC_GCTHREADSTATIC_BASE_OPTIMIZED:
+            case CORINFO_HELP_GETDYNAMIC_NONGCTHREADSTATIC_BASE_OPTIMIZED:
             case CORINFO_HELP_GETSTATICFIELDADDR_TLS:
             case CORINFO_HELP_READYTORUN_GCSTATIC_BASE:
             case CORINFO_HELP_READYTORUN_NONGCSTATIC_BASE:
@@ -1721,7 +1686,7 @@ void HelperCallProperties::init()
 
             case CORINFO_HELP_INITCLASS:
             case CORINFO_HELP_INITINSTCLASS:
-                isPure      = true;
+                mutatesHeap = true;
                 mayRunCctor = true;
                 break;
 
@@ -1740,12 +1705,13 @@ void HelperCallProperties::init()
             case CORINFO_HELP_GETDYNAMIC_GCTHREADSTATIC_BASE_NOCTOR_OPTIMIZED:
             case CORINFO_HELP_GETDYNAMIC_NONGCTHREADSTATIC_BASE_NOCTOR_OPTIMIZED:
             case CORINFO_HELP_GETDYNAMIC_NONGCTHREADSTATIC_BASE_NOCTOR_OPTIMIZED2:
+            case CORINFO_HELP_GETDYNAMIC_NONGCTHREADSTATIC_BASE_NOCTOR_OPTIMIZED2_NOJITOPT:
             case CORINFO_HELP_READYTORUN_THREADSTATIC_BASE_NOCTOR:
 
                 // These do not invoke static class constructors
                 //
                 isPure        = true;
-                noThrow       = true;
+                exceptions    = ExceptionSetFlags::None;
                 nonNullReturn = true;
                 break;
 
@@ -1764,13 +1730,13 @@ void HelperCallProperties::init()
             case CORINFO_HELP_CHECKED_ASSIGN_REF_EDI:
 #endif
             // GC Write barrier support
-            // TODO-ARM64-Bug?: Can these throw or not?
             case CORINFO_HELP_ASSIGN_REF:
             case CORINFO_HELP_CHECKED_ASSIGN_REF:
-            case CORINFO_HELP_ASSIGN_BYREF:
-                isNoGC = true;
-                FALLTHROUGH;
-            case CORINFO_HELP_ASSIGN_REF_ENSURE_NONHEAP:
+            case CORINFO_HELP_BULK_WRITEBARRIER_SMALL:
+                isNoGC      = true;
+                mutatesHeap = true;
+                break;
+
             case CORINFO_HELP_BULK_WRITEBARRIER:
                 mutatesHeap = true;
                 break;
@@ -1802,14 +1768,10 @@ void HelperCallProperties::init()
                 alwaysThrow = true;
                 break;
 
-            // These helper calls may throw an exception
-            case CORINFO_HELP_MON_EXIT_STATIC:
-                break;
-
             // This is a debugging aid; it simply returns a constant address.
             case CORINFO_HELP_LOOP_CLONE_CHOICE_ADDR:
-                isPure  = true;
-                noThrow = true;
+                isPure     = true;
+                exceptions = ExceptionSetFlags::None;
                 break;
 
             case CORINFO_HELP_INIT_PINVOKE_FRAME:
@@ -1819,14 +1781,23 @@ void HelperCallProperties::init()
                 FALLTHROUGH;
             case CORINFO_HELP_DBG_IS_JUST_MY_CODE:
             case CORINFO_HELP_POLL_GC:
-            case CORINFO_HELP_MON_ENTER:
-            case CORINFO_HELP_MON_EXIT:
-            case CORINFO_HELP_MON_ENTER_STATIC:
             case CORINFO_HELP_JIT_REVERSE_PINVOKE_EXIT:
-            case CORINFO_HELP_GETFIELDADDR:
             case CORINFO_HELP_JIT_PINVOKE_BEGIN:
             case CORINFO_HELP_JIT_PINVOKE_END:
-                noThrow = true;
+            case CORINFO_HELP_JIT_RESUME_AFTER_CATCH:
+                exceptions = ExceptionSetFlags::None;
+                break;
+
+            case CORINFO_HELP_WASM_PROF_SAMPLEPOINT:
+                isNoGC     = true;
+                exceptions = ExceptionSetFlags::None;
+                break;
+
+            // Monitor enter/exit are full memory barriers and write *lockTaken.
+            case CORINFO_HELP_MON_ENTER:
+            case CORINFO_HELP_MON_EXIT:
+                exceptions  = ExceptionSetFlags::None;
+                mutatesHeap = true;
                 break;
 
             case CORINFO_HELP_TAILCALL: // Never present on stack at the time of GC.
@@ -1840,6 +1811,22 @@ void HelperCallProperties::init()
                 mutatesHeap = true; // Conservatively.
                 break;
 
+            case CORINFO_HELP_VIRTUAL_FUNC_PTR:
+            case CORINFO_HELP_GVMLOOKUP_FOR_SLOT:
+            case CORINFO_HELP_INTERFACELOOKUP_FOR_SLOT:
+            case CORINFO_HELP_READYTORUN_VIRTUAL_FUNC_PTR:
+                mutatesHeap = false;
+                isPure      = true;
+                exceptions  = ExceptionSetFlags::NullReferenceException;
+                break;
+
+            case CORINFO_HELP_ALLOC_CONTINUATION:
+            case CORINFO_HELP_ALLOC_CONTINUATION_CLASS:
+            case CORINFO_HELP_ALLOC_CONTINUATION_METHOD:
+                mutatesHeap = true;
+                isAllocator = true;
+                break;
+
             default:
                 // The most pessimistic results are returned for these helpers.
                 mutatesHeap = true;
@@ -1847,7 +1834,7 @@ void HelperCallProperties::init()
         }
 
         m_isPure[helper]        = isPure;
-        m_noThrow[helper]       = noThrow;
+        m_exceptions[helper]    = exceptions;
         m_alwaysThrow[helper]   = alwaysThrow;
         m_nonNullReturn[helper] = nonNullReturn;
         m_isAllocator[helper]   = isAllocator;
@@ -1867,18 +1854,18 @@ void HelperCallProperties::init()
 //
 // You must use ';' as a separator; whitespace no longer works
 
-AssemblyNamesList2::AssemblyNamesList2(const WCHAR* list, HostAllocator alloc)
+AssemblyNamesList2::AssemblyNamesList2(const char* list, HostAllocator alloc)
     : m_alloc(alloc)
 {
-    WCHAR          prevChar   = '?';     // dummy
-    LPWSTR         nameStart  = nullptr; // start of the name currently being processed. nullptr if no current name
+    char           prevChar   = '?';     // dummy
+    const char*    nameStart  = nullptr; // start of the name currently being processed. nullptr if no current name
     AssemblyName** ppPrevLink = &m_pNames;
 
-    for (LPWSTR listWalk = const_cast<LPWSTR>(list); prevChar != '\0'; prevChar = *listWalk, listWalk++)
+    for (const char* listWalk = list; prevChar != '\0'; prevChar = *listWalk, listWalk++)
     {
-        WCHAR curChar = *listWalk;
+        char curChar = *listWalk;
 
-        if (curChar == W(';') || curChar == W('\0'))
+        if (curChar == ';' || curChar == '\0')
         {
             // Found separator or end of string
             if (nameStart)
@@ -1887,29 +1874,15 @@ AssemblyNamesList2::AssemblyNamesList2(const WCHAR* list, HostAllocator alloc)
 
                 AssemblyName* newName = new (m_alloc) AssemblyName();
 
-                // Null out the current character so we can do zero-terminated string work; we'll restore it later.
-                *listWalk = W('\0');
+                ptrdiff_t nameLen       = listWalk - nameStart;
+                newName->m_assemblyName = new (m_alloc) char[nameLen + 1];
+                memcpy(newName->m_assemblyName, nameStart, nameLen * sizeof(char));
+                newName->m_assemblyName[nameLen] = '\0';
 
-                // How much space do we need?
-                int convertedNameLenBytes =
-                    WideCharToMultiByte(CP_UTF8, 0, nameStart, -1, nullptr, 0, nullptr, nullptr);
-                newName->m_assemblyName = new (m_alloc) char[convertedNameLenBytes]; // convertedNameLenBytes includes
-                                                                                     // the trailing null character
-                if (WideCharToMultiByte(CP_UTF8, 0, nameStart, -1, newName->m_assemblyName, convertedNameLenBytes,
-                                        nullptr, nullptr) != 0)
-                {
-                    *ppPrevLink = newName;
-                    ppPrevLink  = &newName->m_next;
-                }
-                else
-                {
-                    // Failed to convert the string. Ignore this string (and leak the memory).
-                }
+                *ppPrevLink = newName;
+                ppPrevLink  = &newName->m_next;
 
                 nameStart = nullptr;
-
-                // Restore the current character.
-                *listWalk = curChar;
             }
         }
         else if (!nameStart)
@@ -1955,11 +1928,11 @@ bool AssemblyNamesList2::IsInList(const char* assemblyName)
 // MethodSet
 //=============================================================================
 
-MethodSet::MethodSet(const WCHAR* filename, HostAllocator alloc)
+MethodSet::MethodSet(const char* filename, HostAllocator alloc)
     : m_pInfos(nullptr)
     , m_alloc(alloc)
 {
-    FILE* methodSetFile = _wfopen(filename, W("r"));
+    FILE* methodSetFile = fopen_utf8(filename, "r");
     if (methodSetFile == nullptr)
     {
         return;
@@ -2058,16 +2031,16 @@ MethodSet::MethodSet(const WCHAR* filename, HostAllocator alloc)
 
     if (fclose(methodSetFile))
     {
-        JITDUMP("Unable to close %ws\n", filename);
+        JITDUMP("Unable to close %s\n", filename);
     }
 
     if (m_pInfos == nullptr)
     {
-        JITDUMP("No methods read from %ws\n", filename);
+        JITDUMP("No methods read from %s\n", filename);
     }
     else
     {
-        JITDUMP("Methods read from %ws:\n", filename);
+        JITDUMP("Methods read from %s:\n", filename);
 
         int methodCount = 0;
         for (MethodInfo* pInfo = m_pInfos; pInfo != nullptr; pInfo = pInfo->m_next)
@@ -2146,6 +2119,59 @@ bool MethodSet::IsActiveMethod(const char* methodName, int methodHash)
     return false;
 }
 
+bool CycleTimer::GetThreadCyclesS(uint64_t* cycles)
+{
+#ifdef HOST_UNIX
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+    {
+        return false;
+    }
+
+    *cycles = (uint64_t)ts.tv_sec * 1000000000 + (uint64_t)ts.tv_nsec;
+    return true;
+#else  // CLOCK_THREAD_CPUTIME_ID
+    return false;
+#endif // CLOCK_THREAD_CPUTIME_ID
+#else  // HOST_UNIX
+    return QueryThreadCycleTime(GetCurrentThread(), cycles) != FALSE;
+#endif // HOST_UNIX
+}
+
+double CycleTimer::CyclesPerSecond()
+{
+    // Windows does not provide a way of converting cycles to time -- reasonably enough,
+    // since the frequency of a machine may vary, due, e.g., to power management.
+    // Windows *does* allow you to translate QueryPerformanceCounter counts into time,
+    // however. So we'll assume that the clock speed stayed constant, and measure both the
+    // QPC counts and cycles of a short loop, to get a conversion factor.
+    const int sampleLoopSize = 1000000;
+    int64_t   lpFrequency    = minipal_hires_tick_frequency();
+    int64_t   qpcStart       = minipal_hires_ticks();
+    uint64_t  cycleStart;
+    if (!GetThreadCyclesS(&cycleStart))
+    {
+        return 0.0;
+    }
+    volatile int sum = 0;
+    for (int k = 0; k < sampleLoopSize; k++)
+    {
+        sum += k;
+    }
+    int64_t  qpcEnd = minipal_hires_ticks();
+    uint64_t cycleEnd;
+    if (!GetThreadCyclesS(&cycleEnd))
+    {
+        return 0.0;
+    }
+
+    double qpcTicks = ((double)qpcEnd) - ((double)qpcStart);
+    double secs     = (qpcTicks / ((double)lpFrequency));
+    double cycles   = ((double)cycleEnd) - ((double)cycleStart);
+    return cycles / secs;
+}
+
 //------------------------------------------------------------------------
 // CachedCyclesPerSecond - Return the cached value of CycleTimer::CyclesPerSecond().
 //
@@ -2210,22 +2236,15 @@ double CycleCount::ElapsedTime()
 
 bool PerfCounter::Start()
 {
-    bool result = QueryPerformanceFrequency(&beg) != 0;
-    if (!result)
-    {
-        return result;
-    }
-    freq = (double)beg.QuadPart / 1000.0;
-    (void)QueryPerformanceCounter(&beg);
-    return result;
+    freq = (double)minipal_hires_tick_frequency() / 1000.0;
+    beg  = minipal_hires_ticks();
+    return true;
 }
 
 // Return elapsed time from Start() in millis.
 double PerfCounter::ElapsedTime()
 {
-    LARGE_INTEGER li;
-    (void)QueryPerformanceCounter(&li);
-    return (double)(li.QuadPart - beg.QuadPart) / freq;
+    return (double)(minipal_hires_ticks() - beg) / freq;
 }
 
 #endif
@@ -2452,21 +2471,6 @@ double FloatingPointUtils::infinite_double()
 {
     int64_t bits = 0x7FF0000000000000;
     return *reinterpret_cast<double*>(&bits);
-}
-
-//------------------------------------------------------------------------
-// infinite_float: return an infinite float value
-//
-// Returns:
-//    Infinite float value.
-//
-// Notes:
-//    This is the predefined constant HUGE_VALF on many platforms.
-//
-float FloatingPointUtils::infinite_float()
-{
-    int32_t bits = 0x7F800000;
-    return *reinterpret_cast<float*>(&bits);
 }
 
 //------------------------------------------------------------------------
@@ -2705,70 +2709,6 @@ double FloatingPointUtils::maximum(double val1, double val2)
 }
 
 //------------------------------------------------------------------------
-// maximumMagnitude: This matches the IEEE 754:2019 `maximumMagnitude` function
-//
-// It propagates NaN inputs back to the caller and
-// otherwise returns the input with a greater magnitude.
-// It treats +0 as greater than -0 as per the specification.
-//
-// Arguments:
-//    x - left operand
-//    y - right operand
-//
-// Return Value:
-//    Either x or y
-//
-double FloatingPointUtils::maximumMagnitude(double x, double y)
-{
-    double ax = fabs(x);
-    double ay = fabs(y);
-
-    if ((ax > ay) || isNaN(ax))
-    {
-        return x;
-    }
-
-    if (ax == ay)
-    {
-        return isNegative(x) ? y : x;
-    }
-
-    return y;
-}
-
-//------------------------------------------------------------------------
-// maximumMagnitudeNumber: // This matches the IEEE 754:2019 `maximumMagnitudeNumber` function
-//
-// It does not propagate NaN inputs back to the caller and
-// otherwise returns the input with a larger magnitude.
-// It treats +0 as larger than -0 as per the specification.
-//
-// Arguments:
-//    x - left operand
-//    y - right operand
-//
-// Return Value:
-//    Either x or y
-//
-double FloatingPointUtils::maximumMagnitudeNumber(double x, double y)
-{
-    double ax = fabs(x);
-    double ay = fabs(y);
-
-    if ((ax > ay) || isNaN(ay))
-    {
-        return x;
-    }
-
-    if (ax == ay)
-    {
-        return isNegative(x) ? y : x;
-    }
-
-    return y;
-}
-
-//------------------------------------------------------------------------
 // maximumNumber: This matches the IEEE 754:2019 `maximumNumber` function
 //
 // It does not propagate NaN inputs back to the caller and
@@ -2824,70 +2764,6 @@ float FloatingPointUtils::maximum(float val1, float val2)
     }
 
     return isNegative(val2) ? val1 : val2;
-}
-
-//------------------------------------------------------------------------
-// maximumMagnitude: This matches the IEEE 754:2019 `maximumMagnitude` function
-//
-// It propagates NaN inputs back to the caller and
-// otherwise returns the input with a greater magnitude.
-// It treats +0 as greater than -0 as per the specification.
-//
-// Arguments:
-//    x - left operand
-//    y - right operand
-//
-// Return Value:
-//    Either x or y
-//
-float FloatingPointUtils::maximumMagnitude(float x, float y)
-{
-    float ax = fabsf(x);
-    float ay = fabsf(y);
-
-    if ((ax > ay) || isNaN(ax))
-    {
-        return x;
-    }
-
-    if (ax == ay)
-    {
-        return isNegative(x) ? y : x;
-    }
-
-    return y;
-}
-
-//------------------------------------------------------------------------
-// maximumMagnitudeNumber: This matches the IEEE 754:2019 `maximumMagnitudeNumber` function
-//
-// It does not propagate NaN inputs back to the caller and
-// otherwise returns the input with a larger magnitude.
-// It treats +0 as larger than -0 as per the specification.
-//
-// Arguments:
-//    x - left operand
-//    y - right operand
-//
-// Return Value:
-//    Either x or y
-//
-float FloatingPointUtils::maximumMagnitudeNumber(float x, float y)
-{
-    float ax = fabsf(x);
-    float ay = fabsf(y);
-
-    if ((ax > ay) || isNaN(ay))
-    {
-        return x;
-    }
-
-    if (ax == ay)
-    {
-        return isNegative(x) ? y : x;
-    }
-
-    return y;
 }
 
 //------------------------------------------------------------------------
@@ -2949,70 +2825,6 @@ double FloatingPointUtils::minimum(double val1, double val2)
 }
 
 //------------------------------------------------------------------------
-// minimumMagnitude: This matches the IEEE 754:2019 `minimumMagnitude` function
-//
-// It propagates NaN inputs back to the caller and
-// otherwise returns the input with a lesser magnitude.
-// It treats +0 as greater than -0 as per the specification.
-//
-// Arguments:
-//    x - left operand
-//    y - right operand
-//
-// Return Value:
-//    Either x or y
-//
-double FloatingPointUtils::minimumMagnitude(double x, double y)
-{
-    double ax = fabs(x);
-    double ay = fabs(y);
-
-    if ((ax < ay) || isNaN(ax))
-    {
-        return x;
-    }
-
-    if (ax == ay)
-    {
-        return isNegative(x) ? x : y;
-    }
-
-    return y;
-}
-
-//------------------------------------------------------------------------
-// minimumMagnitudeNumber: This matches the IEEE 754:2019 `minimumMagnitudeNumber` function
-//
-// It does not propagate NaN inputs back to the caller and
-// otherwise returns the input with a larger magnitude.
-// It treats +0 as larger than -0 as per the specification.
-//
-// Arguments:
-//    x - left operand
-//    y - right operand
-//
-// Return Value:
-//    Either x or y
-//
-double FloatingPointUtils::minimumMagnitudeNumber(double x, double y)
-{
-    double ax = fabs(x);
-    double ay = fabs(y);
-
-    if ((ax < ay) || isNaN(ay))
-    {
-        return x;
-    }
-
-    if (ax == ay)
-    {
-        return isNegative(x) ? x : y;
-    }
-
-    return y;
-}
-
-//------------------------------------------------------------------------
 // minimumNumber: This matches the IEEE 754:2019 `minimumNumber` function
 //
 // It does not propagate NaN inputs back to the caller and
@@ -3071,70 +2883,6 @@ float FloatingPointUtils::minimum(float val1, float val2)
 }
 
 //------------------------------------------------------------------------
-// minimumMagnitude: This matches the IEEE 754:2019 `minimumMagnitude` function
-//
-// It propagates NaN inputs back to the caller and
-// otherwise returns the input with a lesser magnitude.
-// It treats +0 as greater than -0 as per the specification.
-//
-// Arguments:
-//    x - left operand
-//    y - right operand
-//
-// Return Value:
-//    Either x or y
-//
-float FloatingPointUtils::minimumMagnitude(float x, float y)
-{
-    float ax = fabsf(x);
-    float ay = fabsf(y);
-
-    if ((ax < ay) || isNaN(ax))
-    {
-        return x;
-    }
-
-    if (ax == ay)
-    {
-        return isNegative(x) ? x : y;
-    }
-
-    return y;
-}
-
-//------------------------------------------------------------------------
-// minimumMagnitudeNumber: This matches the IEEE 754:2019 `minimumMagnitudeNumber` function
-//
-// It does not propagate NaN inputs back to the caller and
-// otherwise returns the input with a larger magnitude.
-// It treats +0 as larger than -0 as per the specification.
-//
-// Arguments:
-//    x - left operand
-//    y - right operand
-//
-// Return Value:
-//    Either x or y
-//
-float FloatingPointUtils::minimumMagnitudeNumber(float x, float y)
-{
-    float ax = fabsf(x);
-    float ay = fabsf(y);
-
-    if ((ax < ay) || isNaN(ay))
-    {
-        return x;
-    }
-
-    if (ax == ay)
-    {
-        return isNegative(x) ? x : y;
-    }
-
-    return y;
-}
-
-//------------------------------------------------------------------------
 // minimumNumber: This matches the IEEE 754:2019 `minimumNumber` function
 //
 // It does not propagate NaN inputs back to the caller and
@@ -3189,7 +2937,7 @@ double FloatingPointUtils::normalize(double value)
     }
 
     uint64_t bits;
-    static_assert_no_msg(sizeof(bits) == sizeof(value));
+    static_assert(sizeof(bits) == sizeof(value));
     memcpy(&bits, &value, sizeof(value));
     bits |= 1ull << 51;
     memcpy(&value, &bits, sizeof(bits));
@@ -4258,3 +4006,73 @@ bool CastFromDoubleOverflows(double fromValue, var_types toType)
     }
 }
 } // namespace CheckedOps
+
+template <size_t bufferSize>
+class Utf16String
+{
+private:
+    WCHAR  m_bufferUnsafe[bufferSize];
+    WCHAR* m_pBuffer = nullptr;
+
+public:
+    Utf16String(const char* str)
+    {
+        size_t strLength     = strlen(str) + 1;
+        size_t strBufferSize = minipal_get_length_utf8_to_utf16(str, strLength, 0);
+
+        if (strBufferSize > bufferSize)
+        {
+            m_pBuffer = HostAllocator::getHostAllocator().allocate<WCHAR>(strBufferSize);
+        }
+        else
+        {
+            m_pBuffer = m_bufferUnsafe;
+        }
+
+        if (m_pBuffer != nullptr)
+        {
+            minipal_convert_utf8_to_utf16(str, strLength, (CHAR16_T*)m_pBuffer, strBufferSize, 0);
+        }
+    }
+
+    ~Utf16String()
+    {
+        if ((m_pBuffer != nullptr) && (m_pBuffer != m_bufferUnsafe))
+        {
+            HostAllocator::getHostAllocator().deallocate(m_pBuffer);
+            m_pBuffer = nullptr;
+        }
+    }
+
+    const WCHAR* Result()
+    {
+        return m_pBuffer;
+    }
+};
+
+//------------------------------------------------------------------------
+// fopen_utf8: Open the file at the specified UTF8 path with the specified mode.
+//
+// Arguments:
+//   path - UTF8 path
+//   mode - UTF8 mode
+//
+// Returns:
+//    Opened file handle
+//
+FILE* fopen_utf8(const char* path, const char* mode)
+{
+#ifdef HOST_WINDOWS
+    Utf16String<256> pathWide(path);
+    Utf16String<16>  modeWide(mode);
+
+    if ((pathWide.Result() == nullptr) || (modeWide.Result() == nullptr))
+    {
+        return nullptr;
+    }
+
+    return _wfopen(pathWide.Result(), modeWide.Result());
+#else
+    return fopen(path, mode);
+#endif
+}

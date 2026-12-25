@@ -515,6 +515,48 @@ namespace System.Reflection.Metadata.Tests
         }
 
         [Fact]
+        public void LinkSuffix_EmptyDestination_SuffixAlreadyLinked()
+        {
+            var emptyPrefix = new BlobBuilder(16);
+            var element = new BlobBuilder(16);
+            var tail = new BlobBuilder(16);
+
+            element.WriteByte(0x11);
+            tail.WriteByte(0x22);
+
+            element.LinkSuffix(tail);
+            emptyPrefix.LinkSuffix(element);
+
+            AssertEx.Equal(new byte[] { 0x11, 0x22 }, emptyPrefix.ToArray());
+            Assert.Equal(2, emptyPrefix.Count);
+            Assert.Equal(2, element.Count);
+            Assert.Equal(1, tail.Count);
+        }
+
+        [Fact]
+        public void LinkSuffix_EmptyDestination_SuffixThreeChunkChain()
+        {
+            var emptyPrefix = new BlobBuilder(16);
+            var first = new BlobBuilder(16);
+            var second = new BlobBuilder(16);
+            var third = new BlobBuilder(16);
+
+            first.WriteByte(0x11);
+            second.WriteByte(0x22);
+            third.WriteByte(0x33);
+
+            first.LinkSuffix(second);
+            first.LinkSuffix(third);
+            emptyPrefix.LinkSuffix(first);
+
+            AssertEx.Equal(new byte[] { 0x11, 0x22, 0x33 }, emptyPrefix.ToArray());
+            Assert.Equal(3, emptyPrefix.Count);
+            Assert.Equal(3, first.Count);
+            Assert.Equal(1, second.Count);
+            Assert.Equal(1, third.Count);
+        }
+
+        [Fact]
         public void LinkPrefix1()
         {
             var builder1 = new BlobBuilder(16);
@@ -577,7 +619,7 @@ namespace System.Reflection.Metadata.Tests
         }
 
         [Fact]
-        public unsafe void Write_Errors()
+        public void Write_Errors()
         {
             var builder = new BlobBuilder(16);
             Assert.Throws<ArgumentNullException>(() => builder.WriteUTF16((char[])null));
@@ -587,7 +629,14 @@ namespace System.Reflection.Metadata.Tests
             Assert.Throws<ArgumentNullException>(() => builder.TryWriteBytes((Stream)null, 0));
             Assert.Throws<ArgumentNullException>(() => builder.WriteBytes(null));
             Assert.Throws<ArgumentNullException>(() => builder.WriteBytes(null, 0, 0));
-            Assert.Throws<ArgumentNullException>(() => builder.WriteBytes((byte*)null, 0));
+            Assert.Throws<ArgumentNullException>(() =>
+            {
+                // SAFETY: To be audited
+                unsafe
+                {
+                    builder.WriteBytes((byte*)null, 0);
+                }
+            });
             Assert.Throws<ArgumentNullException>(() => builder.WriteBytes(default(ImmutableArray<byte>)));
             Assert.Throws<ArgumentNullException>(() => builder.WriteBytes(default(ImmutableArray<byte>), 0, 0));
 
@@ -643,6 +692,17 @@ namespace System.Reflection.Metadata.Tests
                 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
                 0x01
             }, blobs[0].GetBytes().ToArray());
+        }
+
+        [Fact]
+        public void ReserveBytes3()
+        {
+            var builder = new BlobBuilder(16);
+            builder.WriteBytes(0xff, 16);
+            builder.Clear();
+            // Reserved buffers must be zero-initialized.
+            var reserved = builder.ReserveBytes(4);
+            AssertEx.Equal(Enumerable.Repeat((byte)0, 4).ToArray(), reserved.GetBytes().ToArray());
         }
 
         // TODO:

@@ -3,7 +3,6 @@
 
 using System.Buffers;
 using System.Diagnostics;
-using System.Security;
 
 using ZErrorCode = System.IO.Compression.ZLibNative.ErrorCode;
 using ZFlushCode = System.IO.Compression.ZLibNative.FlushCode;
@@ -28,37 +27,9 @@ namespace System.IO.Compression
         // on the stream explicitly.
         private object SyncLock => this;
 
-        internal Deflater(ZLibNative.CompressionLevel compressionLevel, ZLibNative.CompressionStrategy strategy, int windowBits, int memLevel)
+        private Deflater(ZLibNative.ZLibStreamHandle zlibStream)
         {
-            Debug.Assert(windowBits >= minWindowBits && windowBits <= maxWindowBits);
-
-            ZErrorCode errC;
-            try
-            {
-                errC = ZLibNative.CreateZLibStreamForDeflate(out _zlibStream, compressionLevel, windowBits, memLevel, strategy);
-            }
-            catch (Exception cause)
-            {
-                throw new ZLibException(SR.ZLibErrorDLLLoadError, cause);
-            }
-
-            switch (errC)
-            {
-                case ZErrorCode.Ok:
-                    return;
-
-                case ZErrorCode.MemError:
-                    throw new ZLibException(SR.ZLibErrorNotEnoughMemory, "deflateInit2_", (int)errC, _zlibStream.GetErrorMessage());
-
-                case ZErrorCode.VersionError:
-                    throw new ZLibException(SR.ZLibErrorVersionMismatch, "deflateInit2_", (int)errC, _zlibStream.GetErrorMessage());
-
-                case ZErrorCode.StreamError:
-                    throw new ZLibException(SR.ZLibErrorIncorrectInitParameters, "deflateInit2_", (int)errC, _zlibStream.GetErrorMessage());
-
-                default:
-                    throw new ZLibException(SR.ZLibErrorUnexpected, "deflateInit2_", (int)errC, _zlibStream.GetErrorMessage());
-            }
+            _zlibStream = zlibStream;
         }
 
         ~Deflater()
@@ -77,16 +48,19 @@ namespace System.IO.Compression
             if (!_isDisposed)
             {
                 if (disposing)
+                {
                     _zlibStream.Dispose();
+                }
 
-                DeallocateInputBufferHandle();
+                // Unpin the input buffer, but avoid modifying the ZLibStreamHandle (which may have been disposed of).
+                DeallocateInputBufferHandle(resetStreamHandle: false);
                 _isDisposed = true;
             }
         }
 
         public bool NeedsInput() => 0 == _zlibStream.AvailIn;
 
-        internal unsafe void SetInput(ReadOnlyMemory<byte> inputBuffer)
+        internal void SetInput(ReadOnlyMemory<byte> inputBuffer)
         {
             Debug.Assert(NeedsInput(), "We have something left in previous input!");
             Debug.Assert(!inputBuffer.IsEmpty);
@@ -95,7 +69,11 @@ namespace System.IO.Compression
             {
                 _inputBufferHandle = inputBuffer.Pin();
 
-                _zlibStream.NextIn = (IntPtr)_inputBufferHandle.Pointer;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    _zlibStream.NextIn = (IntPtr)_inputBufferHandle.Pointer;
+                }
                 _zlibStream.AvailIn = (uint)inputBuffer.Length;
             }
         }
@@ -129,12 +107,12 @@ namespace System.IO.Compression
                 // Before returning, make sure to release input buffer if necessary:
                 if (0 == _zlibStream.AvailIn)
                 {
-                    DeallocateInputBufferHandle();
+                    DeallocateInputBufferHandle(resetStreamHandle: true);
                 }
             }
         }
 
-        private unsafe ZErrorCode ReadDeflateOutput(byte[] outputBuffer, ZFlushCode flushCode, out int bytesRead)
+        private ZErrorCode ReadDeflateOutput(byte[] outputBuffer, ZFlushCode flushCode, out int bytesRead)
         {
             Debug.Assert(outputBuffer?.Length > 0);
 
@@ -179,14 +157,44 @@ namespace System.IO.Compression
             return ReadDeflateOutput(outputBuffer, ZFlushCode.SyncFlush, out bytesRead) == ZErrorCode.Ok;
         }
 
-        private void DeallocateInputBufferHandle()
+        /// <summary>
+        /// Discards any unconsumed input previously set via SetInput, releasing the pinned reference (if any).
+        /// Must be called if an in-progress operation is abandoned (e.g. due to an exception or cancellation) so
+        /// the deflater doesn't retain a dangling reference to a buffer the caller may have since reused or freed.
+        /// </summary>
+        internal void UnsetInput()
         {
             lock (SyncLock)
             {
+                // On the common success path all input has already been consumed (NeedsInput() is true),
+                // so there is nothing to abandon and no cleanup is necessary. Only when an operation is
+                // abandoned mid-input do we need to reset state and release any pinned reference. This check
+                // must happen under the lock so it can't race with a concurrent SetInput/Dispose call.
+                if (!NeedsInput())
+                {
+                    DeallocateInputBufferHandleCore(resetStreamHandle: true);
+                }
+            }
+        }
+
+        private void DeallocateInputBufferHandle(bool resetStreamHandle)
+        {
+            lock (SyncLock)
+            {
+                DeallocateInputBufferHandleCore(resetStreamHandle);
+            }
+        }
+
+        // Must be called while holding SyncLock.
+        private void DeallocateInputBufferHandleCore(bool resetStreamHandle)
+        {
+            if (resetStreamHandle)
+            {
                 _zlibStream.AvailIn = 0;
                 _zlibStream.NextIn = ZLibNative.ZNullPtr;
-                _inputBufferHandle.Dispose();
             }
+
+            _inputBufferHandle.Dispose();
         }
 
         private ZErrorCode Deflate(ZFlushCode flushCode)
@@ -216,6 +224,15 @@ namespace System.IO.Compression
                 default:
                     throw new ZLibException(SR.ZLibErrorUnexpected, "deflate", (int)errC, _zlibStream.GetErrorMessage());
             }
+        }
+
+        public static Deflater CreateDeflater(ZLibNative.CompressionLevel compressionLevel, ZLibNative.CompressionStrategy strategy, int windowBits, int memLevel)
+        {
+            Debug.Assert(windowBits >= minWindowBits && windowBits <= maxWindowBits);
+
+            ZLibNative.ZLibStreamHandle zlibStream = ZLibNative.ZLibStreamHandle.CreateForDeflate(compressionLevel, windowBits, memLevel, strategy);
+
+            return new Deflater(zlibStream);
         }
     }
 }

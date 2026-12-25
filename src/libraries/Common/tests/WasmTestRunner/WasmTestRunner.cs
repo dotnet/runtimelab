@@ -3,11 +3,13 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.DotNet.XHarness.TestRunners.Common;
 using Microsoft.DotNet.XHarness.TestRunners.Xunit;
-using System.Runtime.CompilerServices;
 
 public class WasmTestRunner : WasmApplicationEntryPoint
 {
@@ -17,10 +19,14 @@ public class WasmTestRunner : WasmApplicationEntryPoint
 #if TARGET_WASI
     public static int Main(string[] args)
     {
-        return PollWasiEventLoopUntilResolved((Thread)null!, MainAsync(args));
+        // SAFETY: To be audited
+        unsafe
+        {
+            return PollWasiEventLoopUntilResolved((Thread)null!, MainAsync(args));
+        }
 
         [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "PollWasiEventLoopUntilResolved")]
-        static extern T PollWasiEventLoopUntilResolved<T>(Thread t, Task<T> mainTask);
+        static unsafe extern T PollWasiEventLoopUntilResolved<T>(Thread t, Task<T> mainTask);
     }
 
 
@@ -30,6 +36,14 @@ public class WasmTestRunner : WasmApplicationEntryPoint
         return MainAsync(args);
     }
 #endif
+
+    // WASM-TODO: workaround for https://github.com/dotnet/runtime/issues/122972
+    protected override IEnumerable<TestAssemblyInfo> GetTestAssemblies()
+    {
+        AssemblyName an = new AssemblyName(Path.GetFileNameWithoutExtension(TestAssembly));
+        Assembly assembly = Assembly.Load(an);
+        return new[] { new TestAssemblyInfo(assembly, TestAssembly) };
+    }
 
     public static async Task<int> MainAsync(string[] args)
     {

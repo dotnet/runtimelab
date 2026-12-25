@@ -80,7 +80,7 @@ namespace System
 
         private void Create(object? target, bool trackResurrection)
         {
-            nint h = GCHandle.InternalAlloc(target, trackResurrection ? GCHandleType.WeakTrackResurrection : GCHandleType.Weak);
+            nint h = GCHandle.AllocHandle(target, trackResurrection ? GCHandleType.WeakTrackResurrection : GCHandleType.Weak);
             _taggedHandle = trackResurrection ?
                 h | TracksResurrectionBit :
                 h;
@@ -107,7 +107,7 @@ namespace System
 
 #if FEATURE_COMINTEROP || FEATURE_COMWRAPPERS
                 if ((th & ComAwareBit) != 0)
-                    return ComAwareWeakReference.GetWeakHandle(th);
+                    return ComAwareWeakReference.GetFromTaggedReference(th).WeakHandle;
 #endif
                 return th & ~HandleTagBits;
             }
@@ -126,7 +126,11 @@ namespace System
                 if (wh == 0)
                     return false;
 
-                bool result = GCHandle.InternalGet(wh) != null;
+#if FEATURE_JAVAMARSHAL
+                bool result = GCHandle.GetTargetWithBridgeWait(wh) != null;
+#else
+                bool result = GCHandle.GetTarget(wh) != null;
+#endif
 
                 // must keep the instance alive as long as we use the handle.
                 GC.KeepAlive(this);
@@ -162,7 +166,9 @@ namespace System
 #if FEATURE_COMINTEROP || FEATURE_COMWRAPPERS
                 if ((th & ComAwareBit) != 0)
                 {
-                    target = ComAwareWeakReference.GetTarget(th);
+                    ComAwareWeakReference cwr = ComAwareWeakReference.GetFromTaggedReference(th);
+
+                    target = cwr.Target ?? cwr.RehydrateTarget<object>();
 
                     // must keep the instance alive as long as we use the handle.
                     GC.KeepAlive(this);
@@ -171,8 +177,12 @@ namespace System
                 }
 #endif
 
+#if FEATURE_JAVAMARSHAL
+                target = GCHandle.GetTargetWithBridgeWait(th);
+#else
                 // unsafe cast is ok as the handle cannot be destroyed and recycled while we keep the instance alive
-                target = GCHandle.InternalGet(th);
+                target = GCHandle.GetTarget(th);
+#endif
 
                 // must keep the instance alive as long as we use the handle.
                 GC.KeepAlive(this);
@@ -203,7 +213,7 @@ namespace System
                 }
 #endif
 
-                GCHandle.InternalSet(th, value);
+                GCHandle.SetTarget(th, value);
 
                 // must keep the instance alive as long as we use the handle.
                 GC.KeepAlive(this);
@@ -225,7 +235,7 @@ namespace System
             nint handle = _taggedHandle & ~HandleTagBits;
             if (handle != 0)
             {
-                GCHandle.InternalFree(handle);
+                GCHandle.FreeHandle(handle);
 
                 // keep the bit that indicates whether this reference was tracking resurrection, clear the rest.
                 _taggedHandle &= TracksResurrectionBit;

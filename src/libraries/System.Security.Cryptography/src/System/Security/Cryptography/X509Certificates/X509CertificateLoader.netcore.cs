@@ -10,7 +10,7 @@ namespace System.Security.Cryptography.X509Certificates
     {
         public static partial X509Certificate2 LoadCertificate(byte[] data)
         {
-            ThrowIfNull(data);
+            ArgumentNullException.ThrowIfNull(data);
 
             return LoadCertificate(new ReadOnlySpan<byte>(data));
         }
@@ -47,6 +47,7 @@ namespace System.Security.Cryptography.X509Certificates
         {
             Debug.Assert(loaderLimits is not null);
 
+            // SAFETY: To be audited
             unsafe
             {
                 fixed (byte* pinned = data)

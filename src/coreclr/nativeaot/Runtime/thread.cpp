@@ -4,15 +4,15 @@
 #include "common.h"
 #include "gcenv.h"
 #include "gcheaputilities.h"
+#include "gchandleutilities.h"
 
 #include "CommonTypes.h"
 #include "CommonMacros.h"
 #include "daccess.h"
-#include "PalRedhawkCommon.h"
-#include "PalRedhawk.h"
+#include "PalLimitedContext.h"
+#include "Pal.h"
 #include "rhassert.h"
 #include "slist.h"
-#include "varint.h"
 #include "regdisplay.h"
 #include "StackFrameIterator.h"
 #include "thread.h"
@@ -27,6 +27,9 @@
 #include "stressLog.h"
 #include "RhConfig.h"
 #include "GcEnum.h"
+#include "NativeContext.h"
+#include "minipal/time.h"
+#include "minipal/thread.h"
 
 #ifndef DACCESS_COMPILE
 
@@ -34,6 +37,18 @@ static int (*g_RuntimeInitializationCallback)();
 static Thread* g_RuntimeInitializingThread;
 
 #endif //!DACCESS_COMPILE
+
+#if defined(TARGET_ARM64)
+extern "C" void* PacSignPtr(void* ptr, void* sp);
+extern "C" void* PacStripPtr(void* ptr);
+#endif // TARGET_ARM64
+
+ee_alloc_context::PerThreadRandom::PerThreadRandom()
+{
+    minipal_xoshiro128pp_init(&random_state, (uint32_t)minipal_hires_ticks());
+}
+
+thread_local ee_alloc_context::PerThreadRandom ee_alloc_context::t_random = PerThreadRandom();
 
 PInvokeTransitionFrame* Thread::GetTransitionFrame()
 {
@@ -60,6 +75,12 @@ PInvokeTransitionFrame* Thread::GetTransitionFrameForStackTrace()
     return m_pDeferredTransitionFrame;
 }
 
+PInvokeTransitionFrame* Thread::GetTransitionFrameForSampling()
+{
+    CrossThreadUnhijack();
+    return GetTransitionFrame();
+}
+
 void Thread::WaitForGC(PInvokeTransitionFrame* pTransitionFrame)
 {
     ASSERT(!IsDoNotTriggerGcSet());
@@ -67,6 +88,10 @@ void Thread::WaitForGC(PInvokeTransitionFrame* pTransitionFrame)
     // The wait operation below may trash the last win32 error. We save the error here so that it can be
     // restored after the wait operation;
     int32_t lastErrorOnEntry = PalGetLastError();
+
+    // Mark that this thread is trapped for suspension.
+    // Used by the sample profiler to determine this thread was in managed code.
+    SetState(TSF_SuspensionTrapped);
 
     do
     {
@@ -77,12 +102,17 @@ void Thread::WaitForGC(PInvokeTransitionFrame* pTransitionFrame)
         ClearState(TSF_Redirected);
 #endif //FEATURE_SUSPEND_REDIRECTION
 
+        // make sure this is cleared - in case a signal is lost or somehow we did not act on it
+        SetActivationPending(false);
+
         GCHeapUtilities::GetGCHeap()->WaitUntilGCComplete();
 
         // must be in cooperative mode when checking the trap flag
         VolatileStoreWithoutBarrier(&m_pTransitionFrame, (PInvokeTransitionFrame*)nullptr);
     }
     while (ThreadStore::IsTrapThreadsRequested());
+
+    ClearState(TSF_SuspensionTrapped);
 
     // Restore the saved error
     PalSetLastError(lastErrorOnEntry);
@@ -135,9 +165,7 @@ void Thread::ResetCachedTransitionFrame()
 void Thread::EnablePreemptiveMode()
 {
     ASSERT(ThreadStore::GetCurrentThread() == this);
-#if !defined(HOST_WASM)
     ASSERT(m_pDeferredTransitionFrame != NULL);
-#endif
 
     // set preemptive mode
     VolatileStoreWithoutBarrier(&m_pTransitionFrame, m_pDeferredTransitionFrame);
@@ -178,73 +206,6 @@ void Thread::SetDeferredTransitionFrameForNativeHelperThread()
 }
 #endif // !DACCESS_COMPILE
 
-//
-// This is used by the EH system to find the place where execution left managed code when an exception leaks out of a
-// pinvoke and we need to FailFast via the appropriate class library.
-//
-// May only be used from the same thread and while in preemptive mode with an active pinvoke on the stack.
-//
-#ifndef DACCESS_COMPILE
-void * Thread::GetCurrentThreadPInvokeReturnAddress()
-{
-    ASSERT(ThreadStore::GetCurrentThread() == this);
-    ASSERT(!IsCurrentThreadInCooperativeMode());
-    return ((PInvokeTransitionFrame*)m_pTransitionFrame)->m_RIP;
-}
-#endif // !DACCESS_COMPILE
-
-#if defined(FEATURE_GC_STRESS) & !defined(DACCESS_COMPILE)
-void Thread::SetRandomSeed(uint32_t seed)
-{
-    ASSERT(!IsStateSet(TSF_IsRandSeedSet));
-    m_uRand = seed;
-    SetState(TSF_IsRandSeedSet);
-}
-
-// Generates pseudo random numbers in the range [0, 2^31)
-// using only multiplication and addition
-uint32_t Thread::NextRand()
-{
-    // Uses Carta's algorithm for Park-Miller's PRNG:
-    // x_{k+1} = 16807 * x_{k} mod (2^31-1)
-
-    uint32_t hi,lo;
-
-    // (high word of seed) * 16807 - at most 31 bits
-    hi = 16807 * (m_uRand >> 16);
-    // (low word of seed) * 16807 - at most 31 bits
-    lo = 16807 * (m_uRand & 0xFFFF);
-
-    // Proof that below operations (multiplication and addition only)
-    // are equivalent to the original formula:
-    //    x_{k+1} = 16807 * x_{k} mod (2^31-1)
-    // We denote hi2 as the low 15 bits in hi,
-    //       and hi1 as the remaining 16 bits in hi:
-    // (hi                 * 2^16 + lo) mod (2^31-1) =
-    // ((hi1 * 2^15 + hi2) * 2^16 + lo) mod (2^31-1) =
-    // ( hi1 * 2^31 + hi2 * 2^16  + lo) mod (2^31-1) =
-    // ( hi1 * (2^31-1) + hi1 + hi2 * 2^16 + lo) mod (2^31-1) =
-    // ( hi2 * 2^16 + hi1 + lo ) mod (2^31-1)
-
-    // lo + (hi2 * 2^16)
-    lo += (hi & 0x7FFF) << 16;
-    // lo + (hi2 * 2^16) + hi1
-    lo += (hi >> 15);
-    // modulo (2^31-1)
-    if (lo > 0x7fffFFFF)
-        lo -= 0x7fffFFFF;
-
-    m_uRand = lo;
-
-    return m_uRand;
-}
-
-bool Thread::IsRandInited()
-{
-    return IsStateSet(TSF_IsRandSeedSet);
-}
-#endif // FEATURE_GC_STRESS & !DACCESS_COMPILE
-
 PTR_ExInfo Thread::GetCurExInfo()
 {
     ValidateExInfoStack();
@@ -259,10 +220,9 @@ PTR_ExInfo Thread::GetCurExInfo()
 
 void Thread::Construct()
 {
-#ifndef USE_PORTABLE_HELPERS
-    C_ASSERT(OFFSETOF__Thread__m_pTransitionFrame ==
-             (offsetof(Thread, m_pTransitionFrame)));
-#endif // USE_PORTABLE_HELPERS
+#ifndef FEATURE_PORTABLE_HELPERS
+    static_assert(OFFSETOF__Thread__m_pTransitionFrame == (offsetof(Thread, m_pTransitionFrame)));
+#endif // FEATURE_PORTABLE_HELPERS
 
     // NOTE: We do not explicitly defer to the GC implementation to initialize the alloc_context.  The
     // alloc_context will be initialized to 0 via the static initialization of tls_CurrentThread. If the
@@ -271,18 +231,23 @@ void Thread::Construct()
 
     m_pTransitionFrame = TOP_OF_STACK_MARKER;
     m_pDeferredTransitionFrame = TOP_OF_STACK_MARKER;
-    m_hPalThread = INVALID_HANDLE_VALUE;
 
-    m_threadId = PalGetCurrentOSThreadId();
+    m_threadId = minipal_get_current_thread_id();
 
-    HANDLE curProcessPseudo = PalGetCurrentProcess();
-    HANDLE curThreadPseudo  = PalGetCurrentThread();
+#if TARGET_WINDOWS
+    m_hOSThread = INVALID_HANDLE_VALUE;
 
-    // This can fail!  Users of m_hPalThread must be able to handle INVALID_HANDLE_VALUE!!
-    PalDuplicateHandle(curProcessPseudo, curThreadPseudo, curProcessPseudo, &m_hPalThread,
+    HANDLE curProcessPseudo = GetCurrentProcess();
+    HANDLE curThreadPseudo  = GetCurrentThread();
+
+    // This can fail!  Users of m_hOSThread must be able to handle INVALID_HANDLE_VALUE!!
+    DuplicateHandle(curProcessPseudo, curThreadPseudo, curProcessPseudo, &m_hOSThread,
                        0,      // ignored
                        FALSE,  // inherit
                        DUPLICATE_SAME_ACCESS);
+#else
+    m_hOSThread = pthread_self();
+#endif
 
     if (!PalGetMaximumStackBounds(&m_pStackLow, &m_pStackHigh))
         RhFailFast();
@@ -294,12 +259,12 @@ void Thread::Construct()
 
     // Everything else should be initialized to 0 via the static initialization of tls_CurrentThread.
 
+#ifdef FEATURE_MULTITHREADING
     ASSERT(m_pThreadLocalStatics == NULL);
     ASSERT(m_pInlinedThreadLocalStatics == NULL);
+#endif // FEATURE_MULTITHREADING
 
     ASSERT(m_pGCFrameRegistrations == NULL);
-
-    ASSERT(m_threadAbortException == NULL);
 
 #ifdef FEATURE_SUSPEND_REDIRECTION
     ASSERT(m_redirectionContextBuffer == NULL);
@@ -328,7 +293,7 @@ bool Thread::IsGCSpecial()
     return IsStateSet(TSF_IsGcSpecialThread);
 }
 
-uint64_t Thread::GetPalThreadIdForLogging()
+uint64_t Thread::GetOSThreadId()
 {
     return m_threadId;
 }
@@ -361,8 +326,10 @@ void Thread::Destroy()
 {
     ASSERT(IsDetached());
 
-    if (m_hPalThread != INVALID_HANDLE_VALUE)
-        PalCloseHandle(m_hPalThread);
+#ifdef TARGET_WINDOWS
+    if (m_hOSThread != INVALID_HANDLE_VALUE)
+        CloseHandle(m_hOSThread);
+#endif
 
 #ifdef STRESS_LOG
     ThreadStressLog* ptsl = reinterpret_cast<ThreadStressLog*>(GetThreadStressLog());
@@ -379,27 +346,12 @@ void Thread::Destroy()
     ASSERT(m_pGCFrameRegistrations == NULL);
 }
 
-#ifdef HOST_WASM
-extern OBJECTREF * t_pShadowStackTop;
-extern OBJECTREF * t_pShadowStackBottom;
-
-void GcScanWasmShadowStack(void * pfnEnumCallback, void * pvCallbackData)
-{
-    // Wasm does not permit iteration of stack frames so is uses a shadow stack instead
-    EnumGcRefsInRegionConservatively(t_pShadowStackBottom, t_pShadowStackTop, pfnEnumCallback, pvCallbackData);
-}
-#endif
-
 void Thread::GcScanRoots(ScanFunc * pfnEnumCallback, ScanContext * pvCallbackData)
 {
     this->CrossThreadUnhijack();
 
-#ifdef HOST_WASM
-    GcScanWasmShadowStack(pfnEnumCallback, pvCallbackData);
-#else
     StackFrameIterator frameIterator(this, GetTransitionFrame());
     GcScanRootsWorker(pfnEnumCallback, pvCallbackData, frameIterator);
-#endif
 }
 
 #endif // !DACCESS_COMPILE
@@ -444,24 +396,22 @@ void Thread::GcScanRootsWorker(ScanFunc * pfnEnumCallback, ScanContext * pvCallb
     PTR_OBJECTREF    pHijackedReturnValue = NULL;
     GCRefKind        returnValueKind      = GCRK_Unknown;
 
+#ifdef TARGET_X86
     if (frameIterator.GetHijackedReturnValueLocation(&pHijackedReturnValue, &returnValueKind))
     {
-        GCRefKind reg0Kind = ExtractReg0ReturnKind(returnValueKind);
-        if (reg0Kind != GCRK_Scalar)
+        GCRefKind returnKind = ExtractReturnKind(returnValueKind);
+        if (returnKind != GCRK_Scalar)
         {
-            EnumGcRef(pHijackedReturnValue, reg0Kind, pfnEnumCallback, pvCallbackData);
+            EnumGcRef(pHijackedReturnValue, returnKind, pfnEnumCallback, pvCallbackData);
         }
-
-#if defined(TARGET_ARM64) || defined(TARGET_UNIX)
-        GCRefKind reg1Kind = ExtractReg1ReturnKind(returnValueKind);
-        if (reg1Kind != GCRK_Scalar)
-        {
-            // X0/X1 or RAX/RDX are saved in hijack frame next to each other in this order
-            EnumGcRef(pHijackedReturnValue + 1, reg1Kind, pfnEnumCallback, pvCallbackData);
-        }
-#endif  // TARGET_ARM64 || TARGET_UNIX
-
     }
+
+    PTR_OBJECTREF pHijackedAsyncContinuation = NULL;
+    if (frameIterator.GetHijackedAsyncContinuation(&pHijackedAsyncContinuation))
+    {
+        EnumGcRef(pHijackedAsyncContinuation, GCRK_Object, pfnEnumCallback, pvCallbackData);
+    }
+#endif
 
 #ifndef DACCESS_COMPILE
     if (GetRuntimeInstance()->IsConservativeStackReportingEnabled())
@@ -474,6 +424,7 @@ void Thread::GcScanRootsWorker(ScanFunc * pfnEnumCallback, ScanContext * pvCallb
             PInvokeTransitionFrame* pTransitionFrame = GetTransitionFrame();
             ASSERT(pTransitionFrame != NULL);
 
+#ifndef FEATURE_PORTABLE_HELPERS
             if (pTransitionFrame == INTERRUPTED_THREAD_MARKER)
             {
                 GetInterruptedContext()->ForEachPossibleObjectRef
@@ -484,6 +435,7 @@ void Thread::GcScanRootsWorker(ScanFunc * pfnEnumCallback, ScanContext * pvCallb
                     }
                 );
             }
+#endif // !FEATURE_PORTABLE_HELPERS
 
             if (pTransitionFrame < pLowerBound)
                 pLowerBound = pTransitionFrame;
@@ -562,10 +514,6 @@ void Thread::GcScanRootsWorker(ScanFunc * pfnEnumCallback, ScanContext * pvCallb
                 pCurGCFrame->m_MaybeInterior ? GCRK_Byref : GCRK_Object, pfnEnumCallback, pvCallbackData);
         }
     }
-
-    // Keep alive the ThreadAbortException that's stored in the target thread during thread abort
-    PTR_OBJECTREF pThreadAbortExceptionObj = dac_cast<PTR_OBJECTREF>(&m_threadAbortException);
-    EnumGcRef(pThreadAbortExceptionObj, GCRK_Object, pfnEnumCallback, pvCallbackData);
 }
 
 #ifndef DACCESS_COMPILE
@@ -573,30 +521,17 @@ void Thread::GcScanRootsWorker(ScanFunc * pfnEnumCallback, ScanContext * pvCallb
 #ifdef FEATURE_HIJACK
 
 EXTERN_C void RhpGcProbeHijack();
-EXTERN_C void RhpGcStressHijack();
 
 // static
 bool Thread::IsHijackTarget(void* address)
 {
-    if (PalGetHijackTarget(/*defaultHijackTarget*/&RhpGcProbeHijack) == address)
-        return true;
-#ifdef FEATURE_GC_STRESS
-    if (&RhpGcStressHijack == address)
-        return true;
-#endif // FEATURE_GC_STRESS
-    return false;
+    return PalGetHijackTarget(/*defaultHijackTarget*/&RhpGcProbeHijack) == address;
 }
 
 void Thread::Hijack()
 {
     ASSERT(ThreadStore::GetCurrentThread() == ThreadStore::GetSuspendingThread());
     ASSERT_MSG(ThreadStore::GetSuspendingThread() != this, "You may not hijack a thread from itself.");
-
-    if (m_hPalThread == INVALID_HANDLE_VALUE)
-    {
-        // cannot proceed
-        return;
-    }
 
     if (IsGCSpecial())
     {
@@ -614,10 +549,10 @@ void Thread::Hijack()
 
     // PalHijack will call HijackCallback or make the target thread call it.
     // It may also do nothing if the target thread is in inconvenient state.
-    PalHijack(m_hPalThread, this);
+    PalHijack(this);
 }
 
-void Thread::HijackCallback(NATIVE_CONTEXT* pThreadContext, void* pThreadToHijack)
+void Thread::HijackCallback(NATIVE_CONTEXT* pThreadContext, Thread* pThreadToHijack, bool doInlineSuspend)
 {
     // If we are no longer trying to suspend, no need to do anything.
     // This is just an optimization. It is ok to race with the setting the trap flag here.
@@ -625,7 +560,7 @@ void Thread::HijackCallback(NATIVE_CONTEXT* pThreadContext, void* pThreadToHijac
     if (!ThreadStore::IsTrapThreadsRequested())
         return;
 
-    Thread* pThread = (Thread*) pThreadToHijack;
+    Thread* pThread = pThreadToHijack;
     if (pThread == NULL)
     {
         pThread = ThreadStore::GetCurrentThreadIfAvailable();
@@ -669,11 +604,21 @@ void Thread::HijackCallback(NATIVE_CONTEXT* pThreadContext, void* pThreadToHijac
         return;
     }
 
+    ICodeManager* codeManager = runtime->GetCodeManagerForAddress(pvAddress);
+
+    // The address can be in the managed code range without being in a method, for example in a
+    // range extension thunk the linker placed between two sections of managed code. Such code
+    // can be neither walked nor hijacked; let the thread run and try again.
+    MethodInfo methodInfo;
+    if (!codeManager->FindMethodInfo(pvAddress, &methodInfo))
+    {
+        return;
+    }
+
     // we may be able to do GC stack walk right where the threads is now,
     // as long as the location is a GC safe point.
-    ICodeManager* codeManager = runtime->GetCodeManagerForAddress(pvAddress);
     if (runtime->IsConservativeStackReportingEnabled() ||
-        codeManager->IsSafePoint(pvAddress))
+        codeManager->IsSafePoint(&methodInfo, pvAddress))
     {
         // IsUnwindable is precise on arm64, but can give false negatives on other architectures.
         // (when IP is on the first instruction of an epilog, we still can unwind,
@@ -686,9 +631,8 @@ void Thread::HijackCallback(NATIVE_CONTEXT* pThreadContext, void* pThreadToHijac
         ASSERT(codeManager->IsUnwindable(pvAddress) || runtime->IsConservativeStackReportingEnabled());
 #endif
 
-        // if we are not given a thread to hijack
         // perform in-line wait on the current thread
-        if (pThreadToHijack == NULL)
+        if (doInlineSuspend)
         {
             ASSERT(pThread->m_interruptedContext == NULL);
             pThread->InlineSuspend(pThreadContext);
@@ -706,66 +650,6 @@ void Thread::HijackCallback(NATIVE_CONTEXT* pThreadContext, void* pThreadToHijac
     pThread->HijackReturnAddress(
         pThreadContext,
         PalGetHijackTarget(/*defaultHijackTarget*/&RhpGcProbeHijack));
-}
-
-#ifdef FEATURE_GC_STRESS
-// This is a helper called from RhpHijackForGcStress which will place a GC Stress
-// hijack on this thread's call stack. This is never called from another thread.
-// static
-void Thread::HijackForGcStress(PAL_LIMITED_CONTEXT * pSuspendCtx)
-{
-    Thread * pCurrentThread = ThreadStore::GetCurrentThread();
-
-    // don't hijack for GC stress if we're in a "no GC stress" region
-    if (pCurrentThread->IsSuppressGcStressSet())
-        return;
-
-    RuntimeInstance * pInstance = GetRuntimeInstance();
-
-    uintptr_t ip = pSuspendCtx->GetIp();
-
-    bool bForceGC = g_pRhConfig->GetGcStressThrottleMode() == 0;
-    // we enable collecting statistics by callsite even for stochastic-only
-    // stress mode. this will force a stack walk, but it's worthwhile for
-    // collecting data (we only actually need the IP when
-    // (g_pRhConfig->GetGcStressThrottleMode() & 1) != 0)
-    if (!bForceGC)
-    {
-        StackFrameIterator sfi(pCurrentThread, pSuspendCtx);
-        if (sfi.IsValid())
-        {
-            pCurrentThread->Unhijack();
-            sfi.CalculateCurrentMethodState();
-            // unwind to method below the one whose epilog set up the hijack
-            sfi.Next();
-            if (sfi.IsValid())
-            {
-                ip = sfi.GetRegisterSet()->GetIP();
-            }
-        }
-    }
-    if (bForceGC || pInstance->ShouldHijackCallsiteForGcStress(ip))
-    {
-        pCurrentThread->HijackReturnAddress(pSuspendCtx, &RhpGcStressHijack);
-    }
-}
-#endif // FEATURE_GC_STRESS
-
-// This function is called from a thread to place a return hijack onto its own stack for GC stress cases
-// via Thread::HijackForGcStress above. The only constraint on the suspension is that the
-// stack be crawlable enough to yield the location of the return address.
-void Thread::HijackReturnAddress(PAL_LIMITED_CONTEXT* pSuspendCtx, HijackFunc* pfnHijackFunction)
-{
-    if (IsDoNotTriggerGcSet())
-        return;
-
-    StackFrameIterator frameIterator(this, pSuspendCtx);
-    if (!frameIterator.IsValid())
-    {
-        return;
-    }
-
-    HijackReturnAddressWorker(&frameIterator, pfnHijackFunction);
 }
 
 // This function is called in one of two scenarios:
@@ -786,13 +670,14 @@ void Thread::HijackReturnAddress(NATIVE_CONTEXT* pSuspendCtx, HijackFunc* pfnHij
 void Thread::HijackReturnAddressWorker(StackFrameIterator* frameIterator, HijackFunc* pfnHijackFunction)
 {
     void** ppvRetAddrLocation;
-    GCRefKind retValueKind;
+    uintptr_t spForPacSign = 0;
 
     frameIterator->CalculateCurrentMethodState();
+
     if (frameIterator->GetCodeManager()->GetReturnAddressHijackInfo(frameIterator->GetMethodInfo(),
         frameIterator->GetRegisterSet(),
         &ppvRetAddrLocation,
-        &retValueKind))
+        &spForPacSign))
     {
         ASSERT(ppvRetAddrLocation != NULL);
 
@@ -804,16 +689,33 @@ void Thread::HijackReturnAddressWorker(StackFrameIterator* frameIterator, Hijack
         CrossThreadUnhijack();
 
         void* pvRetAddr = *ppvRetAddrLocation;
+
         ASSERT(pvRetAddr != NULL);
-        ASSERT(StackFrameIterator::IsValidReturnAddress(pvRetAddr));
+
+        ASSERT(StackFrameIterator::IsValidReturnAddress(pvRetAddr, false));
 
         m_ppvHijackedReturnAddressLocation = ppvRetAddrLocation;
         m_pvHijackedReturnAddress = pvRetAddr;
-        m_uHijackedReturnValueFlags = ReturnKindToTransitionFrameFlags(retValueKind);
-        *ppvRetAddrLocation = (void*)pfnHijackFunction;
+#if defined(TARGET_ARM64)
+        m_pSpForPacSign = (void*)spForPacSign;
+#endif // TARGET_ARM64
+#if defined(TARGET_X86)
+        bool isAsync = false;
+        GCRefKind retKind = frameIterator->GetCodeManager()->GetReturnValueKind(frameIterator->GetMethodInfo(), frameIterator->GetRegisterSet(), &isAsync);
+        m_uHijackedReturnValueFlags = ReturnKindToTransitionFrameFlags(retKind, isAsync);
+#endif
+
+        void* pvHijackedAddr = (void*)pfnHijackFunction;
+#if defined(TARGET_ARM64)
+        if (spForPacSign != 0)
+        {
+            pvHijackedAddr = PacSignPtr(pvHijackedAddr, (void*)spForPacSign);
+        }
+#endif // TARGET_ARM64
+        *ppvRetAddrLocation = pvHijackedAddr;
 
         STRESS_LOG2(LF_STACKWALK, LL_INFO10000, "InternalHijack: TgtThread = %llx, IP = %p\n",
-            GetPalThreadIdForLogging(), frameIterator->GetRegisterSet()->GetIP());
+            GetOSThreadId(), frameIterator->GetRegisterSet()->GetIP());
     }
 }
 #endif // FEATURE_HIJACK
@@ -854,12 +756,12 @@ bool Thread::Redirect()
     if (redirectionContext == NULL)
         return false;
 
-    if (!PalGetCompleteThreadContext(m_hPalThread, redirectionContext))
+    if (!PalGetCompleteThreadContext(m_hOSThread, redirectionContext))
         return false;
 
     uintptr_t origIP = redirectionContext->GetIp();
     redirectionContext->SetIp((uintptr_t)RhpSuspendRedirected);
-    if (!PalSetThreadContext(m_hPalThread, redirectionContext))
+    if (!PalSetThreadContext(m_hOSThread, redirectionContext))
         return false;
 
     // the thread will now inevitably try to suspend
@@ -867,7 +769,7 @@ bool Thread::Redirect()
     redirectionContext->SetIp(origIP);
 
     STRESS_LOG2(LF_STACKWALK, LL_INFO10000, "InternalRedirect: TgtThread = %llx, IP = %p\n",
-        GetPalThreadIdForLogging(), origIP);
+        GetOSThreadId(), origIP);
 
     return true;
 }
@@ -899,19 +801,19 @@ void Thread::Unhijack()
 }
 
 // This unhijack routine is called to undo a hijack, that is potentially on a different thread.
-// 
+//
 // Although there are many code sequences (here and in asm) to
 // perform an unhijack operation, they will never execute concurrently:
-// 
+//
 // - A thread may unhijack itself at any time so long as it does that from unmanaged code while in coop mode.
 //   This ensures that coop thread can access its stack synchronously.
 //   Unhijacking from unmanaged code ensures that another thread will not attempt to hijack it,
 //   since we only hijack threads that are executing managed code.
-// 
+//
 // - A GC thread may access a thread asynchronously, including unhijacking it.
 //   Asynchronously accessed thread must be in preemptive mode and should not
 //   access the managed portion of its stack.
-// 
+//
 // - A thread that owns the suspension can access another thread as long as the other thread is
 //   in preemptive mode or suspended in managed code.
 //   Either way the other thread cannot be accessing its hijack.
@@ -933,6 +835,9 @@ void Thread::UnhijackWorker()
     if (m_pvHijackedReturnAddress == NULL)
     {
         ASSERT(m_ppvHijackedReturnAddressLocation == NULL);
+#if defined(TARGET_ARM64)
+        ASSERT(m_pSpForPacSign == NULL);
+#endif // TARGET_ARM64
         return;
     }
 
@@ -943,7 +848,12 @@ void Thread::UnhijackWorker()
     // Clear the hijack state.
     m_ppvHijackedReturnAddressLocation  = NULL;
     m_pvHijackedReturnAddress           = NULL;
+#if defined(TARGET_ARM64)
+    m_pSpForPacSign                     = NULL;
+#endif // TARGET_ARM64
+#ifdef TARGET_X86
     m_uHijackedReturnValueFlags         = 0;
+#endif
 }
 
 bool Thread::IsHijacked()
@@ -973,47 +883,6 @@ void Thread::ClearState(ThreadStateFlags flags)
     PalInterlockedAnd(&m_ThreadStateFlags, ~flags);
 }
 
-bool Thread::IsSuppressGcStressSet()
-{
-    return IsStateSet(TSF_SuppressGcStress);
-}
-
-void Thread::SetSuppressGcStress()
-{
-    ASSERT(!IsStateSet(TSF_SuppressGcStress));
-    SetState(TSF_SuppressGcStress);
-}
-
-void Thread::ClearSuppressGcStress()
-{
-    ASSERT(IsStateSet(TSF_SuppressGcStress));
-    ClearState(TSF_SuppressGcStress);
-}
-
-#endif //!DACCESS_COMPILE
-
-#ifndef DACCESS_COMPILE
-#ifdef FEATURE_GC_STRESS
-#ifdef HOST_X86 // the others are implemented in assembly code to avoid trashing the argument registers
-EXTERN_C void FASTCALL RhpSuppressGcStress()
-{
-    ThreadStore::GetCurrentThread()->SetSuppressGcStress();
-}
-#endif // HOST_X86
-
-EXTERN_C void FASTCALL RhpUnsuppressGcStress()
-{
-    ThreadStore::GetCurrentThread()->ClearSuppressGcStress();
-}
-#else
-EXTERN_C void FASTCALL RhpSuppressGcStress()
-{
-}
-EXTERN_C void FASTCALL RhpUnsuppressGcStress()
-{
-}
-#endif // FEATURE_GC_STRESS
-
 // Standard calling convention variant and actual implementation for RhpWaitForGC
 EXTERN_C NOINLINE void FASTCALL RhpWaitForGC2(PInvokeTransitionFrame * pFrame)
 {
@@ -1027,7 +896,9 @@ EXTERN_C NOINLINE void FASTCALL RhpWaitForGC2(PInvokeTransitionFrame * pFrame)
 // Standard calling convention variant and actual implementation for RhpGcPoll
 EXTERN_C NOINLINE void FASTCALL RhpGcPoll2(PInvokeTransitionFrame* pFrame)
 {
+#ifndef FEATURE_PORTABLE_HELPERS
     ASSERT(!Thread::IsHijackTarget(pFrame->m_RIP));
+#endif // !FEATURE_PORTABLE_HELPERS
 
     Thread* pThread = ThreadStore::GetCurrentThread();
     pFrame->m_pThread = pThread;
@@ -1042,6 +913,23 @@ void Thread::PushExInfo(ExInfo * pExInfo)
     pExInfo->m_pPrevExInfo = m_pExInfoStackHead;
     m_pExInfoStackHead = pExInfo;
 }
+
+void Thread::PopExInfo(ExInfo* pExInfo, uintptr_t resumeSP)
+{
+    ValidateExInfoPop(pExInfo, reinterpret_cast<void*>(resumeSP));
+    do
+    {
+        pExInfo = pExInfo->m_pPrevExInfo;
+    }
+    while (pExInfo != nullptr && reinterpret_cast<uintptr_t>(pExInfo) < resumeSP);
+    m_pExInfoStackHead = pExInfo;
+}
+
+FCIMPL2(void, RhpPopExInfo, ExInfo* pExInfo, uintptr_t resumeSP)
+{
+    ThreadStore::GetCurrentThread()->PopExInfo(pExInfo, resumeSP);
+}
+FCIMPLEND
 
 void Thread::ValidateExInfoPop(ExInfo * pExInfo, void * limitSP)
 {
@@ -1087,7 +975,10 @@ bool Thread::IsDetached()
 void Thread::SetDetached()
 {
     ASSERT(!IsStateSet(TSF_Detached));
+    ASSERT(IsStateSet(TSF_Attached));
+
     SetState(TSF_Detached);
+    ClearState(TSF_Attached);
 }
 
 bool Thread::IsActivationPending()
@@ -1145,6 +1036,23 @@ bool Thread::CheckPendingRedirect(PCODE eip)
 
 #endif // TARGET_X86
 
+void Thread::SetInterrupted(bool isInterrupted)
+{
+    if (isInterrupted)
+    {
+        SetState(TSF_Interrupted);
+    }
+    else
+    {
+        ClearState(TSF_Interrupted);
+    }
+}
+
+bool Thread::CheckInterrupted()
+{
+    return IsStateSet(TSF_Interrupted);
+}
+
 #endif // !DACCESS_COMPILE
 
 void Thread::ValidateExInfoStack()
@@ -1167,14 +1075,27 @@ void Thread::ValidateExInfoStack()
 #ifndef DACCESS_COMPILE
 
 #ifndef TARGET_UNIX
-EXTERN_C uint32_t QCALLTYPE RhCompatibleReentrantWaitAny(UInt32_BOOL alertable, uint32_t timeout, uint32_t count, HANDLE* pHandles)
+EXTERN_C uint32_t QCALLTYPE Thread_CompatibleReentrantWaitAny(UInt32_BOOL alertable, uint32_t timeout, uint32_t count, HANDLE* pHandles)
 {
     return PalCompatibleWaitAny(alertable, timeout, count, pHandles, /*allowReentrantWait:*/ TRUE);
 }
 #endif // TARGET_UNIX
 
+#ifdef TARGET_UNIX
+bool InitGSCookie();
+#endif
+
 EXTERN_C void RhSetRuntimeInitializationCallback(int (*fPtr)())
 {
+#ifdef TARGET_UNIX
+    // In a DLL, GSCookies are read before reverse p/invoke transition (and runtime initialization) so we need to initialize them earlier than runtime.
+    if (!InitGSCookie())
+    {
+        PalPrintFatalError("\nFatal error. .NET runtime failed to initialize.\n");
+        RhFailFast();
+    }
+#endif
+
     g_RuntimeInitializationCallback = fPtr;
 }
 
@@ -1217,13 +1138,16 @@ void Thread::EnsureRuntimeInitialized()
 {
     while (PalInterlockedCompareExchangePointer((void *volatile *)&g_RuntimeInitializingThread, this, NULL) != NULL)
     {
-        PalSleep(1);
+        minipal_sleep(1);
     }
 
     if (g_RuntimeInitializationCallback != NULL)
     {
         if (g_RuntimeInitializationCallback() != 0)
+        {
+            PalPrintFatalError("\nFatal error. .NET runtime failed to initialize.\n");
             RhFailFast();
+        }
 
         g_RuntimeInitializationCallback = NULL;
     }
@@ -1231,35 +1155,64 @@ void Thread::EnsureRuntimeInitialized()
     PalInterlockedExchangePointer((void *volatile *)&g_RuntimeInitializingThread, NULL);
 }
 
-Object * Thread::GetThreadAbortException()
-{
-    return m_threadAbortException;
-}
-
-void Thread::SetThreadAbortException(Object *exception)
-{
-    m_threadAbortException = exception;
-}
-
-FCIMPL0(Object *, RhpGetThreadAbortException)
-{
-    Thread * pCurThread = ThreadStore::RawGetCurrentThread();
-    return pCurThread->GetThreadAbortException();
-}
-FCIMPLEND
-
+#ifdef FEATURE_MULTITHREADING
 Object** Thread::GetThreadStaticStorage()
 {
     return &m_pThreadLocalStatics;
 }
 
-FCIMPL0(Object**, RhGetThreadStaticStorage)
+FCIMPL0(Object**, ThreadStatics_GetThreadStaticStorage)
 {
     Thread* pCurrentThread = ThreadStore::RawGetCurrentThread();
     return pCurrentThread->GetThreadStaticStorage();
 }
 FCIMPLEND
+#endif // FEATURE_MULTITHREADING
 
+#ifdef TARGET_UNIX
+#define NEWTHREAD_RETURN_TYPE size_t
+#else
+#define NEWTHREAD_RETURN_TYPE uint32_t
+#endif
+
+static NEWTHREAD_RETURN_TYPE RhThreadEntryPoint(void* pContext)
+{
+    // We will attach the thread early so that when the managed thread entrypoint
+    // starts running and performs its reverse p/invoke transition, the thread is
+    // already attached.
+    //
+    // This avoids potential deadlocks with module initializers that may be running
+    // as part of runtime initialization (in non-EXE scenario) and creating new
+    // threads. When RhThreadEntryPoint runs, the runtime must already be initialized
+    // enough to be able to run managed code so we don't need to wait for it to
+    // finish.
+
+    ThreadStore::AttachCurrentThread();
+
+    Thread * pThread = ThreadStore::GetCurrentThread();
+    pThread->SetDeferredTransitionFrameForNativeHelperThread();
+    pThread->DisablePreemptiveMode();
+
+    Object * pThreadObject = ObjectFromHandle((OBJECTHANDLE)pContext);
+    MethodTable* pMT = pThreadObject->GetMethodTable();
+
+    pThread->EnablePreemptiveMode();
+
+    NEWTHREAD_RETURN_TYPE (*pFn)(void*) = (NEWTHREAD_RETURN_TYPE (*)(void*))
+        pMT->GetTypeManagerPtr()
+        ->AsTypeManager()
+        ->GetClasslibFunction(ClasslibFunctionId::ThreadEntryPoint);
+
+    return pFn(pContext);
+}
+
+FCIMPL0(void*, Thread_GetThreadEntryPointAddress)
+{
+    return (void*)&RhThreadEntryPoint;
+}
+FCIMPLEND
+
+#ifdef FEATURE_MULTITHREADING
 InlinedThreadStaticRoot* Thread::GetInlinedThreadStaticList()
 {
     return m_pInlinedThreadLocalStatics;
@@ -1274,30 +1227,56 @@ void Thread::RegisterInlinedThreadStaticRoot(InlinedThreadStaticRoot* newRoot, T
     newRoot->m_typeManager = typeManager;
 }
 
-FCIMPL2(void, RhRegisterInlinedThreadStaticRoot, Object** root, TypeManager* typeManager)
+FCIMPL2(void, ThreadStatics_RegisterInlinedThreadStaticRoot, Object** root, TypeManager* typeManager)
 {
     Thread* pCurrentThread = ThreadStore::RawGetCurrentThread();
     pCurrentThread->RegisterInlinedThreadStaticRoot((InlinedThreadStaticRoot*)root, typeManager);
 }
 FCIMPLEND
+#endif // FEATURE_MULTITHREADING
 
-// This is function is used to quickly query a value that can uniquely identify a thread
-FCIMPL0(uint8_t*, RhCurrentNativeThreadId)
+FCIMPL0(size_t, Thread_GetDefaultStackSize)
 {
-#ifndef TARGET_UNIX
-    return PalNtCurrentTeb();
-#else
-    return (uint8_t*)ThreadStore::RawGetCurrentThread();
-#endif // TARGET_UNIX
+    return GetDefaultStackSizeSetting();
 }
 FCIMPLEND
 
-// This function is used to get the OS thread identifier for the current thread.
-FCIMPL0(uint64_t, RhCurrentOSThreadId)
+#ifdef TARGET_WINDOWS
+// Native APC callback for Thread.Interrupt
+// This callback sets the interrupt flag on the current thread
+static VOID CALLBACK InterruptApcCallback(ULONG_PTR /* parameter */)
 {
-    return PalGetCurrentOSThreadId();
+    Thread* pCurrentThread = ThreadStore::RawGetCurrentThread();
+    if (!pCurrentThread->IsInitialized())
+    {
+        // If the thread was interrupted before it was started
+        // the thread won't have been initialized.
+        // Attach the thread here if it's the first time we're seeing it.
+        ThreadStore::AttachCurrentThread();
+    }
+
+    pCurrentThread->SetInterrupted(true);
+}
+
+// Function to get the address of the interrupt APC callback
+FCIMPL0(void*, Thread_GetInterruptApcCallback)
+{
+    return (void*)InterruptApcCallback;
 }
 FCIMPLEND
+
+FCIMPL0(FC_BOOL_RET, Thread_CheckAndClearPendingInterrupt)
+{
+    Thread* pCurrentThread = ThreadStore::RawGetCurrentThread();
+    if (pCurrentThread->CheckInterrupted())
+    {
+        pCurrentThread->SetInterrupted(false);
+        FC_RETURN_BOOL(true);
+    }
+    FC_RETURN_BOOL(false);
+}
+FCIMPLEND
+#endif // TARGET_WINDOWS
 
 // Standard calling convention variant and actual implementation for RhpReversePInvokeAttachOrTrapThread
 EXTERN_C NOINLINE void FASTCALL RhpReversePInvokeAttachOrTrapThread2(ReversePInvokeFrame* pFrame)
@@ -1327,28 +1306,32 @@ FCIMPL1(void, RhpReversePInvokeReturn, ReversePInvokeFrame * pFrame)
 }
 FCIMPLEND
 
-#ifdef USE_PORTABLE_HELPERS
+#if defined(FEATURE_PORTABLE_HELPERS) && !defined(HOST_WASMARCH)
 
-FCIMPL1(void, RhpPInvoke2, PInvokeTransitionFrame* pFrame)
+FCIMPL1(void, RhpPInvoke, PInvokeTransitionFrame* pFrame)
 {
     Thread * pCurThread = ThreadStore::RawGetCurrentThread();
     pCurThread->InlinePInvoke(pFrame);
 }
 FCIMPLEND
 
-FCIMPL1(void, RhpPInvokeReturn2, PInvokeTransitionFrame* pFrame)
+#endif // FEATURE_PORTABLE_HELPERS && !HOST_WASMARCH
+
+#ifndef HOST_WASMARCH
+
+FCIMPL1(void, RhpPInvokeReturn, PInvokeTransitionFrame* pFrame)
 {
     //reenter cooperative mode
     pFrame->m_pThread->InlinePInvokeReturn(pFrame);
 }
 FCIMPLEND
 
-#endif //USE_PORTABLE_HELPERS
+#endif // !HOST_WASMARCH
 
 #endif // !DACCESS_COMPILE
 
 
-EXTERN_C void QCALLTYPE RhSetCurrentThreadName(const TCHAR* name)
+EXTERN_C void QCALLTYPE Thread_SetCurrentThreadName(const TCHAR* name)
 {
 #ifdef TARGET_WINDOWS
     PalSetCurrentThreadNameW(name);

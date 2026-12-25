@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Collections.Generic;
 using NativeCallManagedComVisible;
 using Xunit;
+using TestLibrary;
 
 // Setting ComVisible to false makes the types in this assembly not visible
 // to COM components by default.  If you need to access a type in this assembly from
@@ -350,7 +351,6 @@ public sealed class ClassVisibleTrueServerNoGuid : IInterfaceVisibleTrue
 
 [ConditionalClass(typeof(TestLibrary.Utilities), nameof(TestLibrary.Utilities.IsNotNativeAot))]
 [PlatformSpecific(TestPlatforms.Windows)]
-[SkipOnMono("Requires COM support")]
 public class ComVisibleServer
 {
     /// <summary>
@@ -705,6 +705,7 @@ public class ComVisibleServer
     /// </summary>
     /// <returns></returns>
     [Fact]
+    [Xunit.SkipOnCoreClrAttribute("Depends on marshalled calli", RuntimeTestModes.InterpreterActive)]
     public static void RunComVisibleTests()
     {
         int fooSuccessVal = 0;
@@ -1003,6 +1004,7 @@ public class ComVisibleServer
     }
 
     [Fact]
+    [Xunit.SkipOnCoreClrAttribute("Depends on marshalled calli", RuntimeTestModes.InterpreterActive)]
     public static void RunTestsInALC()
     {
         TestLibrary.Utilities.ExecuteAndUnload(typeof(ComVisibleServer).Assembly.Location, nameof(ComVisibleServer), nameof(RunComVisibleTests));

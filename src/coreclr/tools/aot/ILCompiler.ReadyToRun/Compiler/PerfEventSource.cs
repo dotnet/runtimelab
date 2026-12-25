@@ -10,10 +10,8 @@ using System.Diagnostics.Tracing;
 namespace ILCompiler
 {
     [EventSource(Name = "Microsoft-ILCompiler-Perf")]
-    public class PerfEventSource : EventSource
+    public partial class PerfEventSource : EventSource
     {
-        private PerfEventSource() { }
-
         public static PerfEventSource Log = new PerfEventSource();
 
         public struct StartStopEvents : IDisposable
@@ -49,7 +47,7 @@ namespace ILCompiler
             public static StartStopEvents LoadingEvents()
             {
                 if (!Log.IsEnabled())
-                    return new StartStopEvents();
+                    return default(StartStopEvents);
 
                 Log.LoadingStart();
                 return new StartStopEvents(Log.LoadingStop);
@@ -58,7 +56,7 @@ namespace ILCompiler
             public static StartStopEvents EmittingEvents()
             {
                 if (!Log.IsEnabled())
-                    return new StartStopEvents();
+                    return default(StartStopEvents);
 
                 Log.EmittingStart();
                 return new StartStopEvents(Log.EmittingStop);
@@ -67,7 +65,7 @@ namespace ILCompiler
             public static StartStopEvents CompilationEvents()
             {
                 if (!Log.IsEnabled())
-                    return new StartStopEvents();
+                    return default(StartStopEvents);
 
                 Log.CompilationStart();
                 return new StartStopEvents(Log.CompilationStop);
@@ -76,7 +74,7 @@ namespace ILCompiler
             public static StartStopEvents JitEvents()
             {
                 if (!Log.IsEnabled())
-                    return new StartStopEvents();
+                    return default(StartStopEvents);
 
                 Log.JitStart();
                 return new StartStopEvents(Log.JitStop);
@@ -85,7 +83,7 @@ namespace ILCompiler
             public static StartStopEvents JitMethodEvents()
             {
                 if (!Log.IsEnabled())
-                    return new StartStopEvents();
+                    return default(StartStopEvents);
 
                 Log.JitMethodStart();
                 return new StartStopEvents(Log.JitMethodStop);

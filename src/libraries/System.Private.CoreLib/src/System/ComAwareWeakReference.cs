@@ -24,11 +24,11 @@ namespace System
             // _pComWeakRef is effectively readonly.
             // the only place where we change it after construction is in finalizer.
             private IntPtr _pComWeakRef;
-            private readonly long _wrapperId;
+            private readonly object? _context;
 
             internal object? ResolveTarget()
             {
-                return ComWeakRefToObject(_pComWeakRef, _wrapperId);
+                return ComWeakRefToObject(_pComWeakRef, _context);
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -41,15 +41,15 @@ namespace System
             }
 
             [MethodImpl(MethodImplOptions.NoInlining)]
-            private static unsafe ComInfo? FromObjectSlow(object target)
+            private static ComInfo? FromObjectSlow(object target)
             {
-                IntPtr pComWeakRef = ObjectToComWeakRef(target, out long wrapperId);
+                IntPtr pComWeakRef = ObjectToComWeakRef(target, out object? context);
                 if (pComWeakRef == 0)
                     return null;
 
                 try
                 {
-                    return new ComInfo(pComWeakRef, wrapperId);
+                    return new ComInfo(pComWeakRef, context);
                 }
                 catch (OutOfMemoryException)
                 {
@@ -59,11 +59,11 @@ namespace System
                 }
             }
 
-            private ComInfo(IntPtr pComWeakRef, long wrapperId)
+            private ComInfo(IntPtr pComWeakRef, object? context)
             {
                 Debug.Assert(pComWeakRef != IntPtr.Zero);
                 _pComWeakRef = pComWeakRef;
-                _wrapperId = wrapperId;
+                _context = context;
             }
 
             ~ComInfo()
@@ -83,7 +83,7 @@ namespace System
 
         ~ComAwareWeakReference()
         {
-            GCHandle.InternalFree(_weakHandle);
+            GCHandle.FreeHandle(_weakHandle);
             // our use pattern guarantees that the instance is not reachable after this.
             // clear the pointer just in case that gets somehow broken.
             _weakHandle = 0;
@@ -95,28 +95,31 @@ namespace System
             //       instances are never exposed publicly, thus we can use "this" for locking
             lock (this)
             {
-                GCHandle.InternalSet(_weakHandle, target);
+                GCHandle.SetTarget(_weakHandle, target);
                 _comInfo = comInfo;
             }
         }
 
-        internal object? Target => GCHandle.InternalGet(_weakHandle) ?? RehydrateTarget();
+        internal object? Target => GCHandle.GetTarget(_weakHandle);
 
-        private object? RehydrateTarget()
+        internal nint WeakHandle => _weakHandle;
+
+        internal T? RehydrateTarget<T>() where T: class?
         {
-            object? target = null;
+            T? target = null;
             lock (this)
             {
                 if (_comInfo != null)
                 {
-                    // check if the target is still null
-                    target = GCHandle.InternalGet(_weakHandle);
+                    // Check if the target is still null
+                    target = Unsafe.As<T>(GCHandle.GetTarget(_weakHandle));
                     if (target == null)
                     {
-                        // resolve and reset
-                        target = _comInfo.ResolveTarget();
+                        // Resolve and reset. Perform runtime cast to catch bugs
+                        // in COM interop where it rehydrates wrong type.
+                        target = (T?)_comInfo.ResolveTarget();
                         if (target != null)
-                            GCHandle.InternalSet(_weakHandle, target);
+                            GCHandle.SetTarget(_weakHandle, target);
                     }
                 }
             }
@@ -130,7 +133,7 @@ namespace System
             if ((current & ComAwareBit) == 0)
             {
                 ComAwareWeakReference newRef = new ComAwareWeakReference(taggedHandle & ~HandleTagBits);
-                nint newHandle = GCHandle.InternalAlloc(newRef, GCHandleType.Normal);
+                nint newHandle = GCHandle.AllocHandle(newRef, GCHandleType.Normal);
                 nint newTaggedHandle = newHandle | ComAwareBit | (taggedHandle & TracksResurrectionBit);
                 if (Interlocked.CompareExchange(ref taggedHandle, newTaggedHandle, current) == current)
                 {
@@ -139,24 +142,18 @@ namespace System
                 }
 
                 // someone beat us to it. (this is rare)
-                GCHandle.InternalFree(newHandle);
+                GCHandle.FreeHandle(newHandle);
                 GC.SuppressFinalize(newRef);
             }
 
-            return Unsafe.As<ComAwareWeakReference>(GCHandle.InternalGet(taggedHandle & ~HandleTagBits));
+            return Unsafe.As<ComAwareWeakReference>(GCHandle.GetTarget(taggedHandle & ~HandleTagBits)!);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static object? GetTarget(nint taggedHandle)
+        internal static ComAwareWeakReference GetFromTaggedReference(nint taggedHandle)
         {
             Debug.Assert((taggedHandle & ComAwareBit) != 0);
-            return Unsafe.As<ComAwareWeakReference>(GCHandle.InternalGet(taggedHandle & ~HandleTagBits)).Target;
-        }
-
-        internal static nint GetWeakHandle(nint taggedHandle)
-        {
-            Debug.Assert((taggedHandle & ComAwareBit) != 0);
-            return Unsafe.As<ComAwareWeakReference>(GCHandle.InternalGet(taggedHandle & ~HandleTagBits))._weakHandle;
+            return Unsafe.As<ComAwareWeakReference>(GCHandle.GetTarget(taggedHandle & ~HandleTagBits)!);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -164,7 +161,7 @@ namespace System
         {
             ComAwareWeakReference comAwareRef = comInfo != null ?
                 EnsureComAwareReference(ref taggedHandle) :
-                Unsafe.As<ComAwareWeakReference>(GCHandle.InternalGet(taggedHandle & ~HandleTagBits));
+                Unsafe.As<ComAwareWeakReference>(GCHandle.GetTarget(taggedHandle & ~HandleTagBits)!);
 
             comAwareRef.SetTarget(target, comInfo);
         }
@@ -174,7 +171,7 @@ namespace System
         {
             Debug.Assert((taggedHandle & ComAwareBit) == 0);
             ComAwareWeakReference comAwareRef = new ComAwareWeakReference(taggedHandle & ~HandleTagBits);
-            nint newHandle = GCHandle.InternalAlloc(comAwareRef, GCHandleType.Normal);
+            nint newHandle = GCHandle.AllocHandle(comAwareRef, GCHandleType.Normal);
             taggedHandle = newHandle | ComAwareBit | (taggedHandle & TracksResurrectionBit);
             comAwareRef._comInfo = comInfo;
         }

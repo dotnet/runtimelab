@@ -8,8 +8,9 @@ internal static partial class Interop
 {
     internal static partial class Netapi32
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Netapi32, EntryPoint = "DsGetDcOpenW", StringMarshalling = StringMarshalling.Utf16)]
-        internal static partial int DsGetDcOpen(
+        internal static unsafe partial int DsGetDcOpen(
             string? dnsName,
             int optionFlags,
             string? siteName,

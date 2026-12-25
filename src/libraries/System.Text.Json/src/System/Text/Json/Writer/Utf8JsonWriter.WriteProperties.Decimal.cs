@@ -51,10 +51,7 @@ namespace System.Text.Json
         /// </remarks>
         public void WriteNumber(string propertyName, decimal value)
         {
-            if (propertyName is null)
-            {
-                ThrowHelper.ThrowArgumentNullException(nameof(propertyName));
-            }
+            ArgumentNullException.ThrowIfNull(propertyName);
             WriteNumber(propertyName.AsSpan(), value);
         }
 
@@ -157,7 +154,7 @@ namespace System.Text.Json
 
             WriteNumberByOptions(escapedPropertyName.Slice(0, written), value);
 
-            if (propertyArray != null)
+            if (propertyArray is not null)
             {
                 ArrayPool<char>.Shared.Return(propertyArray);
             }
@@ -180,7 +177,7 @@ namespace System.Text.Json
 
             WriteNumberByOptions(escapedPropertyName.Slice(0, written), value);
 
-            if (propertyArray != null)
+            if (propertyArray is not null)
             {
                 ArrayPool<byte>.Shared.Return(propertyArray);
             }

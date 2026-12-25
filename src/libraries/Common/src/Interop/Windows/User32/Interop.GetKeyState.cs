@@ -7,7 +7,8 @@ internal static partial class Interop
 {
     internal static partial class User32
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.User32)]
-        internal static partial short GetKeyState(int virtualKeyCode);
+        internal static unsafe partial short GetKeyState(int virtualKeyCode);
     }
 }

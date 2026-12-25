@@ -27,7 +27,7 @@ namespace System.Text.Json
 
             bool result = TryDecodeBase64InPlace(utf8Unescaped, out bytes!);
 
-            if (unescapedArray != null)
+            if (unescapedArray is not null)
             {
                 utf8Unescaped.Clear();
                 ArrayPool<byte>.Shared.Return(unescapedArray);
@@ -57,7 +57,7 @@ namespace System.Text.Json
 
             string utf8String = TranscodeHelper(utf8Unescaped);
 
-            if (pooledName != null)
+            if (pooledName is not null)
             {
                 utf8Unescaped.Clear();
                 ArrayPool<byte>.Shared.Return(pooledName);
@@ -66,7 +66,7 @@ namespace System.Text.Json
             return utf8String;
         }
 
-        public static ReadOnlySpan<byte> GetUnescapedSpan(ReadOnlySpan<byte> utf8Source)
+        public static byte[] GetUnescaped(ReadOnlySpan<byte> utf8Source)
         {
             // The escaped name is always >= than the unescaped, so it is safe to use escaped name for the buffer length.
             int length = utf8Source.Length;
@@ -79,10 +79,10 @@ namespace System.Text.Json
             Unescape(utf8Source, utf8Unescaped, out int written);
             Debug.Assert(written > 0);
 
-            ReadOnlySpan<byte> propertyName = utf8Unescaped.Slice(0, written).ToArray();
-            Debug.Assert(!propertyName.IsEmpty);
+            byte[] propertyName = utf8Unescaped.Slice(0, written).ToArray();
+            Debug.Assert(propertyName.Length is not 0);
 
-            if (pooledName != null)
+            if (pooledName is not null)
             {
                 new Span<byte>(pooledName, 0, written).Clear();
                 ArrayPool<byte>.Shared.Return(pooledName);
@@ -109,7 +109,7 @@ namespace System.Text.Json
 
             bool result = other.SequenceEqual(utf8Unescaped);
 
-            if (unescapedArray != null)
+            if (unescapedArray is not null)
             {
                 utf8Unescaped.Clear();
                 ArrayPool<byte>.Shared.Return(unescapedArray);
@@ -147,9 +147,9 @@ namespace System.Text.Json
 
             bool result = other.SequenceEqual(utf8Unescaped);
 
-            if (unescapedArray != null)
+            if (unescapedArray is not null)
             {
-                Debug.Assert(escapedArray != null);
+                Debug.Assert(escapedArray is not null);
                 utf8Unescaped.Clear();
                 ArrayPool<byte>.Shared.Return(unescapedArray);
                 utf8Escaped.Clear();
@@ -188,13 +188,13 @@ namespace System.Text.Json
 
             bool result = utf8Unescaped1.SequenceEqual(utf8Unescaped2);
 
-            if (unescapedArray1 != null)
+            if (unescapedArray1 is not null)
             {
                 utf8Unescaped1.Clear();
                 ArrayPool<byte>.Shared.Return(unescapedArray1);
             }
 
-            if (unescapedArray2 != null)
+            if (unescapedArray2 is not null)
             {
                 utf8Unescaped2.Clear();
                 ArrayPool<byte>.Shared.Return(unescapedArray2);
@@ -229,7 +229,7 @@ namespace System.Text.Json
             {
                 bytes = null;
 
-                if (pooledArray != null)
+                if (pooledArray is not null)
                 {
                     byteSpan.Clear();
                     ArrayPool<byte>.Shared.Return(pooledArray);
@@ -241,7 +241,7 @@ namespace System.Text.Json
 
             bytes = byteSpan.Slice(0, bytesWritten).ToArray();
 
-            if (pooledArray != null)
+            if (pooledArray is not null)
             {
                 byteSpan.Clear();
                 ArrayPool<byte>.Shared.Return(pooledArray);
@@ -254,21 +254,7 @@ namespace System.Text.Json
         {
             try
             {
-#if NET
                 return s_utf8Encoding.GetString(utf8Unescaped);
-#else
-                if (utf8Unescaped.IsEmpty)
-                {
-                    return string.Empty;
-                }
-                unsafe
-                {
-                    fixed (byte* bytePtr = utf8Unescaped)
-                    {
-                        return s_utf8Encoding.GetString(bytePtr, utf8Unescaped.Length);
-                    }
-                }
-#endif
             }
             catch (DecoderFallbackException ex)
             {
@@ -285,22 +271,7 @@ namespace System.Text.Json
         {
             try
             {
-#if NET
                 return s_utf8Encoding.GetChars(utf8Unescaped, destination);
-#else
-                if (utf8Unescaped.IsEmpty)
-                {
-                    return 0;
-                }
-                unsafe
-                {
-                    fixed (byte* srcPtr = utf8Unescaped)
-                    fixed (char* destPtr = destination)
-                    {
-                        return s_utf8Encoding.GetChars(srcPtr, utf8Unescaped.Length, destPtr, destination.Length);
-                    }
-                }
-#endif
             }
             catch (DecoderFallbackException dfe)
             {
@@ -321,7 +292,7 @@ namespace System.Text.Json
 
         public static void ValidateUtf8(ReadOnlySpan<byte> utf8Buffer)
         {
-#if NET8_0_OR_GREATER
+#if NET
             if (!Utf8.IsValid(utf8Buffer))
             {
                 throw ThrowHelper.GetInvalidOperationException_ReadInvalidUTF8();
@@ -329,21 +300,7 @@ namespace System.Text.Json
 #else
             try
             {
-#if NET
-                s_utf8Encoding.GetCharCount(utf8Buffer);
-#else
-                if (utf8Buffer.IsEmpty)
-                {
-                    return;
-                }
-                unsafe
-                {
-                    fixed (byte* srcPtr = utf8Buffer)
-                    {
-                        s_utf8Encoding.GetCharCount(srcPtr, utf8Buffer.Length);
-                    }
-                }
-#endif
+                _ = s_utf8Encoding.GetCharCount(utf8Buffer);
             }
             catch (DecoderFallbackException ex)
             {
@@ -361,21 +318,7 @@ namespace System.Text.Json
         {
             try
             {
-#if NET
                 return s_utf8Encoding.GetByteCount(text);
-#else
-                if (text.IsEmpty)
-                {
-                    return 0;
-                }
-                unsafe
-                {
-                    fixed (char* charPtr = text)
-                    {
-                        return s_utf8Encoding.GetByteCount(charPtr, text.Length);
-                    }
-                }
-#endif
             }
             catch (EncoderFallbackException ex)
             {
@@ -392,23 +335,7 @@ namespace System.Text.Json
         {
             try
             {
-#if NET
                 return s_utf8Encoding.GetBytes(text, dest);
-#else
-                if (text.IsEmpty)
-                {
-                    return 0;
-                }
-
-                unsafe
-                {
-                    fixed (char* charPtr = text)
-                    fixed (byte* destPtr = dest)
-                    {
-                        return s_utf8Encoding.GetBytes(charPtr, text.Length, destPtr, dest.Length);
-                    }
-                }
-#endif
             }
             catch (EncoderFallbackException ex)
             {
@@ -423,22 +350,7 @@ namespace System.Text.Json
 
         internal static string GetTextFromUtf8(ReadOnlySpan<byte> utf8Text)
         {
-#if NET
             return s_utf8Encoding.GetString(utf8Text);
-#else
-            if (utf8Text.IsEmpty)
-            {
-                return string.Empty;
-            }
-
-            unsafe
-            {
-                fixed (byte* bytePtr = utf8Text)
-                {
-                    return s_utf8Encoding.GetString(bytePtr, utf8Text.Length);
-                }
-            }
-#endif
         }
 
         internal static void Unescape(ReadOnlySpan<byte> source, Span<byte> destination, out int written)
@@ -481,19 +393,20 @@ namespace System.Text.Json
             Debug.Assert(idx >= 0 && idx < source.Length);
             Debug.Assert(source[idx] == JsonConstants.BackSlash);
 
+            // Accumulate into a local rather than the out parameter, which lives in memory.
+            int writtenLocal = 0;
             if (!source.Slice(0, idx).TryCopyTo(destination))
             {
-                written = 0;
                 goto DestinationTooShort;
             }
 
-            written = idx;
+            writtenLocal = idx;
 
             while (true)
             {
                 Debug.Assert(source[idx] == JsonConstants.BackSlash);
 
-                if (written == destination.Length)
+                if (writtenLocal == destination.Length)
                 {
                     goto DestinationTooShort;
                 }
@@ -501,28 +414,28 @@ namespace System.Text.Json
                 switch (source[++idx])
                 {
                     case JsonConstants.Quote:
-                        destination[written++] = JsonConstants.Quote;
+                        destination[writtenLocal++] = JsonConstants.Quote;
                         break;
                     case (byte)'n':
-                        destination[written++] = JsonConstants.LineFeed;
+                        destination[writtenLocal++] = JsonConstants.LineFeed;
                         break;
                     case (byte)'r':
-                        destination[written++] = JsonConstants.CarriageReturn;
+                        destination[writtenLocal++] = JsonConstants.CarriageReturn;
                         break;
                     case JsonConstants.BackSlash:
-                        destination[written++] = JsonConstants.BackSlash;
+                        destination[writtenLocal++] = JsonConstants.BackSlash;
                         break;
                     case JsonConstants.Slash:
-                        destination[written++] = JsonConstants.Slash;
+                        destination[writtenLocal++] = JsonConstants.Slash;
                         break;
                     case (byte)'t':
-                        destination[written++] = JsonConstants.Tab;
+                        destination[writtenLocal++] = JsonConstants.Tab;
                         break;
                     case (byte)'b':
-                        destination[written++] = JsonConstants.BackSpace;
+                        destination[writtenLocal++] = JsonConstants.BackSpace;
                         break;
                     case (byte)'f':
-                        destination[written++] = JsonConstants.FormFeed;
+                        destination[writtenLocal++] = JsonConstants.FormFeed;
                         break;
                     default:
                         Debug.Assert(source[idx] == 'u', "invalid escape sequences must have already been caught by Utf8JsonReader.Read()");
@@ -572,19 +485,15 @@ namespace System.Text.Json
                                 + JsonConstants.UnicodePlane01StartValue;
                         }
 
-#if NET
                         var rune = new Rune(scalar);
-                        bool success = rune.TryEncodeToUtf8(destination.Slice(written), out int bytesWritten);
-#else
-                        bool success = TryEncodeToUtf8Bytes((uint)scalar, destination.Slice(written), out int bytesWritten);
-#endif
+                        bool success = rune.TryEncodeToUtf8(destination.Slice(writtenLocal), out int bytesWritten);
                         if (!success)
                         {
                             goto DestinationTooShort;
                         }
 
                         Debug.Assert(bytesWritten <= 4);
-                        written += bytesWritten;
+                        writtenLocal += bytesWritten;
                         break;
                 }
 
@@ -602,7 +511,7 @@ namespace System.Text.Json
                         nextUnescapedSegmentLength = remaining.Length;
                     }
 
-                    if ((uint)(written + nextUnescapedSegmentLength) >= (uint)destination.Length)
+                    if ((uint)(writtenLocal + nextUnescapedSegmentLength) >= (uint)destination.Length)
                     {
                         goto DestinationTooShort;
                     }
@@ -611,20 +520,20 @@ namespace System.Text.Json
                     switch (nextUnescapedSegmentLength)
                     {
                         case 1:
-                            destination[written++] = source[idx++];
+                            destination[writtenLocal++] = source[idx++];
                             break;
                         case 2:
-                            destination[written++] = source[idx++];
-                            destination[written++] = source[idx++];
+                            destination[writtenLocal++] = source[idx++];
+                            destination[writtenLocal++] = source[idx++];
                             break;
                         case 3:
-                            destination[written++] = source[idx++];
-                            destination[written++] = source[idx++];
-                            destination[written++] = source[idx++];
+                            destination[writtenLocal++] = source[idx++];
+                            destination[writtenLocal++] = source[idx++];
+                            destination[writtenLocal++] = source[idx++];
                             break;
                         default:
-                            remaining.Slice(0, nextUnescapedSegmentLength).CopyTo(destination.Slice(written));
-                            written += nextUnescapedSegmentLength;
+                            remaining.Slice(0, nextUnescapedSegmentLength).CopyTo(destination.Slice(writtenLocal));
+                            writtenLocal += nextUnescapedSegmentLength;
                             idx += nextUnescapedSegmentLength;
                             break;
                     }
@@ -639,78 +548,12 @@ namespace System.Text.Json
             }
 
         Success:
+            written = writtenLocal;
             return true;
 
         DestinationTooShort:
+            written = writtenLocal;
             return false;
         }
-
-#if !NET
-        /// <summary>
-        /// Copies the UTF-8 code unit representation of this scalar to an output buffer.
-        /// The buffer must be large enough to hold the required number of <see cref="byte"/>s.
-        /// </summary>
-        private static bool TryEncodeToUtf8Bytes(uint scalar, Span<byte> utf8Destination, out int bytesWritten)
-        {
-            Debug.Assert(JsonHelpers.IsValidUnicodeScalar(scalar));
-
-            if (scalar < 0x80U)
-            {
-                // Single UTF-8 code unit
-                if ((uint)utf8Destination.Length < 1u)
-                {
-                    bytesWritten = 0;
-                    return false;
-                }
-
-                utf8Destination[0] = (byte)scalar;
-                bytesWritten = 1;
-            }
-            else if (scalar < 0x800U)
-            {
-                // Two UTF-8 code units
-                if ((uint)utf8Destination.Length < 2u)
-                {
-                    bytesWritten = 0;
-                    return false;
-                }
-
-                utf8Destination[0] = (byte)(0xC0U | (scalar >> 6));
-                utf8Destination[1] = (byte)(0x80U | (scalar & 0x3FU));
-                bytesWritten = 2;
-            }
-            else if (scalar < 0x10000U)
-            {
-                // Three UTF-8 code units
-                if ((uint)utf8Destination.Length < 3u)
-                {
-                    bytesWritten = 0;
-                    return false;
-                }
-
-                utf8Destination[0] = (byte)(0xE0U | (scalar >> 12));
-                utf8Destination[1] = (byte)(0x80U | ((scalar >> 6) & 0x3FU));
-                utf8Destination[2] = (byte)(0x80U | (scalar & 0x3FU));
-                bytesWritten = 3;
-            }
-            else
-            {
-                // Four UTF-8 code units
-                if ((uint)utf8Destination.Length < 4u)
-                {
-                    bytesWritten = 0;
-                    return false;
-                }
-
-                utf8Destination[0] = (byte)(0xF0U | (scalar >> 18));
-                utf8Destination[1] = (byte)(0x80U | ((scalar >> 12) & 0x3FU));
-                utf8Destination[2] = (byte)(0x80U | ((scalar >> 6) & 0x3FU));
-                utf8Destination[3] = (byte)(0x80U | (scalar & 0x3FU));
-                bytesWritten = 4;
-            }
-
-            return true;
-        }
-#endif
     }
 }

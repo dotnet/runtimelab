@@ -72,15 +72,14 @@ namespace System.Text
             m_fallbackBuffer?.Reset();
         }
 
-        public override unsafe int GetCharCount(byte[] bytes, int index, int count)
+        public override int GetCharCount(byte[] bytes, int index, int count)
         {
             return GetCharCount(bytes, index, count, false);
         }
 
-        public override unsafe int GetCharCount(byte[] bytes, int index, int count, bool flush)
+        public override int GetCharCount(byte[] bytes, int index, int count, bool flush)
         {
-            if (bytes is null)
-                throw new ArgumentNullException(nameof(bytes));
+            ArgumentNullException.ThrowIfNull(bytes);
 
             if (index < 0 || count < 0)
                 throw new ArgumentOutOfRangeException((index < 0 ? nameof(index) : nameof(count)), SR.ArgumentOutOfRange_NeedNonNegNum);
@@ -89,9 +88,13 @@ namespace System.Text
                 throw new ArgumentOutOfRangeException(nameof(bytes), SR.ArgumentOutOfRange_IndexCountBuffer);
 
             // Just call pointer version
-            fixed (byte* pBytes = &CodePagesEncodingProvider.GetNonNullPinnableReference(bytes))
+            // SAFETY: To be audited
+            unsafe
             {
-                return GetCharCount(pBytes + index, count, flush);
+                fixed (byte* pBytes = &CodePagesEncodingProvider.GetNonNullPinnableReference(bytes))
+                {
+                    return GetCharCount(pBytes + index, count, flush);
+                }
             }
         }
 
@@ -108,23 +111,24 @@ namespace System.Text
             m_throwOnOverflow = true;
 
             // By default just call the encoding version, no flush by default
-            return m_encoding.GetCharCount(bytes, count, this);
+            // SAFETY: To be audited
+            unsafe
+            {
+                return m_encoding.GetCharCount(bytes, count, this);
+            }
         }
 
-        public override unsafe int GetChars(byte[] bytes, int byteIndex, int byteCount,
-                                             char[] chars, int charIndex)
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount,
+                                     char[] chars, int charIndex)
         {
             return GetChars(bytes, byteIndex, byteCount, chars, charIndex, false);
         }
 
-        public override unsafe int GetChars(byte[] bytes, int byteIndex, int byteCount,
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount,
                                             char[] chars, int charIndex, bool flush)
         {
-            if (bytes is null)
-                throw new ArgumentNullException(nameof(bytes));
-
-            if (chars is null)
-                throw new ArgumentNullException(nameof(chars));
+            ArgumentNullException.ThrowIfNull(bytes);
+            ArgumentNullException.ThrowIfNull(chars);
 
             if (byteIndex < 0 || byteCount < 0)
                 throw new ArgumentOutOfRangeException((byteIndex < 0 ? nameof(byteIndex) : nameof(byteCount)), SR.ArgumentOutOfRange_NeedNonNegNum);
@@ -138,11 +142,15 @@ namespace System.Text
             int charCount = chars.Length - charIndex;
 
             // Just call pointer version
-            fixed (byte* pBytes = &CodePagesEncodingProvider.GetNonNullPinnableReference(bytes))
-            fixed (char* pChars = &CodePagesEncodingProvider.GetNonNullPinnableReference(chars))
+            // SAFETY: To be audited
+            unsafe
             {
-                // Remember that charCount is # to decode, not size of array
-                return GetChars(pBytes + byteIndex, byteCount, pChars + charIndex, charCount, flush);
+                fixed (byte* pBytes = &CodePagesEncodingProvider.GetNonNullPinnableReference(bytes))
+                fixed (char* pChars = &CodePagesEncodingProvider.GetNonNullPinnableReference(chars))
+                {
+                    // Remember that charCount is # to decode, not size of array
+                    return GetChars(pBytes + byteIndex, byteCount, pChars + charIndex, charCount, flush);
+                }
             }
         }
 
@@ -163,20 +171,21 @@ namespace System.Text
             m_throwOnOverflow = true;
 
             // By default just call the encoding's version
-            return m_encoding.GetChars(bytes, byteCount, chars, charCount, this);
+            // SAFETY: To be audited
+            unsafe
+            {
+                return m_encoding.GetChars(bytes, byteCount, chars, charCount, this);
+            }
         }
 
         // This method is used when the output buffer might not be big enough.
         // Just call the pointer version.  (This gets chars)
-        public override unsafe void Convert(byte[] bytes, int byteIndex, int byteCount,
+        public override void Convert(byte[] bytes, int byteIndex, int byteCount,
                                             char[] chars, int charIndex, int charCount, bool flush,
                                             out int bytesUsed, out int charsUsed, out bool completed)
         {
-            if (bytes is null)
-                throw new ArgumentNullException(nameof(bytes));
-
-            if (chars is null)
-                throw new ArgumentNullException(nameof(chars));
+            ArgumentNullException.ThrowIfNull(bytes);
+            ArgumentNullException.ThrowIfNull(chars);
 
             if (byteIndex < 0 || byteCount < 0)
                 throw new ArgumentOutOfRangeException((byteIndex < 0 ? nameof(byteIndex) : nameof(byteCount)), SR.ArgumentOutOfRange_NeedNonNegNum);
@@ -191,11 +200,15 @@ namespace System.Text
                 throw new ArgumentOutOfRangeException(nameof(chars), SR.ArgumentOutOfRange_IndexCountBuffer);
 
             // Just call the pointer version (public overrides can't do this)
-            fixed (byte* pBytes = &CodePagesEncodingProvider.GetNonNullPinnableReference(bytes))
-            fixed (char* pChars = &CodePagesEncodingProvider.GetNonNullPinnableReference(chars))
+            // SAFETY: To be audited
+            unsafe
             {
-                Convert(pBytes + byteIndex, byteCount, pChars + charIndex, charCount, flush,
-                    out bytesUsed, out charsUsed, out completed);
+                fixed (byte* pBytes = &CodePagesEncodingProvider.GetNonNullPinnableReference(bytes))
+                fixed (char* pChars = &CodePagesEncodingProvider.GetNonNullPinnableReference(chars))
+                {
+                    Convert(pBytes + byteIndex, byteCount, pChars + charIndex, charCount, flush,
+                        out bytesUsed, out charsUsed, out completed);
+                }
             }
         }
 
@@ -220,7 +233,11 @@ namespace System.Text
             m_bytesUsed = 0;
 
             // Do conversion
-            charsUsed = m_encoding.GetChars(bytes, byteCount, chars, charCount, this);
+            // SAFETY: To be audited
+            unsafe
+            {
+                charsUsed = m_encoding.GetChars(bytes, byteCount, chars, charCount, this);
+            }
             bytesUsed = m_bytesUsed;
 
             // It's completed if they've used what they wanted AND if they didn't want flush or if we are flushed

@@ -8,6 +8,7 @@ using System.Security;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Xunit;
+using TestLibrary;
 
 public class Reflection
 {

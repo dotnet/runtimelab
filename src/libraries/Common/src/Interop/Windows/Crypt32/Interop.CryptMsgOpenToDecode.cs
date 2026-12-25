@@ -9,8 +9,9 @@ internal static partial class Interop
 {
     internal static partial class Crypt32
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Crypt32, SetLastError = true)]
-        internal static partial SafeCryptMsgHandle CryptMsgOpenToDecode(
+        internal static unsafe partial SafeCryptMsgHandle CryptMsgOpenToDecode(
             MsgEncodingType dwMsgEncodingType,
             int dwFlags,
             int dwMsgType,

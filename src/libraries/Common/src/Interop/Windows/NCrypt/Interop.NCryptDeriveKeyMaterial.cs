@@ -1,4 +1,4 @@
-// Licensed to the .NET Foundation under one or more agreements.
+﻿// Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
@@ -15,12 +15,24 @@ internal static partial class Interop
         /// <summary>
         ///     Generate a key from a secret agreement
         /// </summary>
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.NCrypt, StringMarshalling = StringMarshalling.Utf16)]
-        private static partial ErrorCode NCryptDeriveKey(
+        private static unsafe partial ErrorCode NCryptDeriveKey(
             SafeNCryptSecretHandle hSharedSecret,
             string pwszKDF,
             ref NCryptBufferDesc pParameterList,
             [MarshalAs(UnmanagedType.LPArray)] byte[]? pbDerivedKey,
+            int cbDerivedKey,
+            out int pcbResult,
+            SecretAgreementFlags dwFlags);
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [LibraryImport(Interop.Libraries.NCrypt, StringMarshalling = StringMarshalling.Utf16)]
+        private static unsafe partial ErrorCode NCryptDeriveKey(
+            SafeNCryptSecretHandle hSharedSecret,
+            string pwszKDF,
+            IntPtr pParameterList,
+            byte* pbDerivedKey,
             int cbDerivedKey,
             out int pcbResult,
             SecretAgreementFlags dwFlags);
@@ -56,6 +68,7 @@ internal static partial class Interop
                 parameters[parameterCount] = hashAlgorithmBuffer;
                 parameterCount++;
 
+                // SAFETY: To be audited
                 unsafe
                 {
                     fixed (byte* pHmacKey = hmacKey, pSecretPrepend = secretPrepend, pSecretAppend = secretAppend)
@@ -109,7 +122,11 @@ internal static partial class Interop
             {
                 if (hashAlgorithmString != IntPtr.Zero)
                 {
-                    Marshal.FreeCoTaskMem(hashAlgorithmString);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.FreeCoTaskMem(hashAlgorithmString);
+                    }
                 }
             }
         }
@@ -117,54 +134,58 @@ internal static partial class Interop
         /// <summary>
         ///     Derive key material using a given KDF and secret agreement
         /// </summary>
-        private static unsafe byte[] DeriveKeyMaterial(
+        private static byte[] DeriveKeyMaterial(
             SafeNCryptSecretHandle secretAgreement,
             string kdf,
             ReadOnlySpan<NCryptBuffer> parameters,
             SecretAgreementFlags flags)
         {
-            fixed (NCryptBuffer* pParameters = &MemoryMarshal.GetReference(parameters))
+            // SAFETY: To be audited
+            unsafe
             {
-                NCryptBufferDesc parameterDesc = default;
-                parameterDesc.ulVersion = 0;
-                parameterDesc.cBuffers = parameters.Length;
-                parameterDesc.pBuffers = new IntPtr(pParameters);
-
-                // Figure out how big the key material is
-                ErrorCode error = NCryptDeriveKey(
-                    secretAgreement,
-                    kdf,
-                    ref parameterDesc,
-                    null,
-                    0,
-                    out int keySize,
-                    flags);
-
-                if (error != ErrorCode.ERROR_SUCCESS && !error.IsBufferTooSmall())
+                fixed (NCryptBuffer* pParameters = &MemoryMarshal.GetReference(parameters))
                 {
-                    throw error.ToCryptographicException();
+                    NCryptBufferDesc parameterDesc = default;
+                    parameterDesc.ulVersion = 0;
+                    parameterDesc.cBuffers = parameters.Length;
+                    parameterDesc.pBuffers = new IntPtr(pParameters);
+
+                    // Figure out how big the key material is
+                    ErrorCode error = NCryptDeriveKey(
+                        secretAgreement,
+                        kdf,
+                        ref parameterDesc,
+                        null,
+                        0,
+                        out int keySize,
+                        flags);
+
+                    if (error != ErrorCode.ERROR_SUCCESS && !error.IsBufferTooSmall())
+                    {
+                        throw error.ToCryptographicException();
+                    }
+
+                    // Allocate memory for the key material and generate it
+                    byte[] keyMaterial = new byte[keySize];
+
+                    error = NCryptDeriveKey(
+                        secretAgreement,
+                        kdf,
+                        ref parameterDesc,
+                        keyMaterial,
+                        keyMaterial.Length,
+                        out keySize,
+                        flags);
+
+                    if (error != ErrorCode.ERROR_SUCCESS)
+                    {
+                        throw error.ToCryptographicException();
+                    }
+
+                    // Just in case it shrank the answer once it had a buffer.
+                    Array.Resize(ref keyMaterial, Math.Min(keySize, keyMaterial.Length));
+                    return keyMaterial;
                 }
-
-                // Allocate memory for the key material and generate it
-                byte[] keyMaterial = new byte[keySize];
-
-                error = NCryptDeriveKey(
-                    secretAgreement,
-                    kdf,
-                    ref parameterDesc,
-                    keyMaterial,
-                    keyMaterial.Length,
-                    out keySize,
-                    flags);
-
-                if (error != ErrorCode.ERROR_SUCCESS)
-                {
-                    throw error.ToCryptographicException();
-                }
-
-                // Just in case it shrank the answer once it had a buffer.
-                Array.Resize(ref keyMaterial, Math.Min(keySize, keyMaterial.Length));
-                return keyMaterial;
             }
         }
 
@@ -212,7 +233,7 @@ internal static partial class Interop
         /// <summary>
         ///     Derive key material from a secret agreement using the TLS KDF
         /// </summary>
-        internal static unsafe byte[] DeriveKeyMaterialTls(
+        internal static byte[] DeriveKeyMaterialTls(
             SafeNCryptSecretHandle secretAgreement,
             byte[] label,
             byte[] seed,
@@ -223,12 +244,20 @@ internal static partial class Interop
                 NCryptBuffer labelBuffer = default;
                 labelBuffer.cbBuffer = label.Length;
                 labelBuffer.BufferType = BufferType.KdfTlsLabel;
-                labelBuffer.pvBuffer = new IntPtr(pLabel);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    labelBuffer.pvBuffer = new IntPtr(pLabel);
+                }
 
                 NCryptBuffer seedBuffer = default;
                 seedBuffer.cbBuffer = seed.Length;
                 seedBuffer.BufferType = BufferType.KdfTlsSeed;
-                seedBuffer.pvBuffer = new IntPtr(pSeed);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    seedBuffer.pvBuffer = new IntPtr(pSeed);
+                }
 
                 return DeriveKeyMaterial(
                     secretAgreement,
@@ -238,11 +267,11 @@ internal static partial class Interop
             }
         }
 
-        internal static unsafe byte[] DeriveKeyMaterialTruncate(
+        internal static byte[] DeriveKeyMaterialTruncate(
             SafeNCryptSecretHandle secretAgreement,
             SecretAgreementFlags flags)
         {
-            if (!OperatingSystem.IsWindowsVersionAtLeast(10))
+            if (!IsWindows10OrGreater())
             {
                 throw new PlatformNotSupportedException();
             }
@@ -256,6 +285,59 @@ internal static partial class Interop
             // Win32 returns the result as little endian. So we need to flip it to big endian.
             Array.Reverse(result);
             return result;
+        }
+
+        private static bool IsWindows10OrGreater()
+        {
+#if NET
+            return OperatingSystem.IsWindowsVersionAtLeast(10);
+#elif NETSTANDARD
+            return RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && Environment.OSVersion.Version.Major >= 10;
+#elif NETFRAMEWORK
+            return Environment.OSVersion.Version.Major >= 10;
+#else
+#error Unhandled platform target
+#endif
+        }
+
+        internal static bool TryDeriveKeyMaterialTruncate(
+            SafeNCryptSecretHandle secretAgreement,
+            SecretAgreementFlags flags,
+            Span<byte> destination,
+            out int bytesWritten)
+        {
+            ErrorCode error;
+            int localWritten;
+
+            // SAFETY: To be audited
+            unsafe
+            {
+                fixed (byte* pDestination = destination)
+                {
+                    error = NCryptDeriveKey(
+                        secretAgreement,
+                        BCryptNative.KeyDerivationFunction.Raw,
+                        IntPtr.Zero,
+                        pDestination,
+                        destination.Length,
+                        out localWritten,
+                        flags);
+                }
+            }
+
+            switch (error)
+            {
+                case ErrorCode.ERROR_SUCCESS:
+                    destination.Slice(0, localWritten).Reverse();
+                    bytesWritten = localWritten;
+                    return true;
+                case ErrorCode c when c.IsBufferTooSmall():
+                    destination.Clear();
+                    bytesWritten = 0;
+                    return false;
+                default:
+                    throw error.ToCryptographicException();
+            }
         }
     }
 }

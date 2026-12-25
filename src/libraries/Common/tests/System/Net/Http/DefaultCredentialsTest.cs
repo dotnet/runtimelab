@@ -2,6 +2,11 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Net.Test.Common;
 using System.Security.Principal;
 using System.Threading.Tasks;
 
@@ -41,7 +46,7 @@ namespace System.Net.Http.Functional.Tests
         public DefaultCredentialsTest(ITestOutputHelper output) : base(output) { }
 
         [OuterLoop("Uses external servers")]
-        [ConditionalTheory(nameof(ServerAuthenticationTestsEnabled))]
+        [ConditionalTheory(typeof(DefaultCredentialsTest), nameof(ServerAuthenticationTestsEnabled))]
         [MemberData(nameof(AuthenticatedServers))]
         public async Task UseDefaultCredentials_DefaultValue_Unauthorized(string uri, bool useProxy)
         {
@@ -56,7 +61,7 @@ namespace System.Net.Http.Functional.Tests
         }
 
         [OuterLoop("Uses external servers")]
-        [ConditionalTheory(nameof(ServerAuthenticationTestsEnabled))]
+        [ConditionalTheory(typeof(DefaultCredentialsTest), nameof(ServerAuthenticationTestsEnabled))]
         [MemberData(nameof(AuthenticatedServers))]
         public async Task UseDefaultCredentials_SetFalse_Unauthorized(string uri, bool useProxy)
         {
@@ -72,7 +77,7 @@ namespace System.Net.Http.Functional.Tests
         }
 
         [OuterLoop("Uses external servers")]
-        [ConditionalTheory(nameof(ServerAuthenticationTestsEnabled))]
+        [ConditionalTheory(typeof(DefaultCredentialsTest), nameof(ServerAuthenticationTestsEnabled))]
         [MemberData(nameof(AuthenticatedServers))]
         public async Task UseDefaultCredentials_SetTrue_ConnectAsCurrentIdentity(string uri, bool useProxy)
         {
@@ -94,7 +99,7 @@ namespace System.Net.Http.Functional.Tests
         }
 
         [OuterLoop("Uses external servers")]
-        [ConditionalTheory(nameof(ServerAuthenticationTestsEnabled))]
+        [ConditionalTheory(typeof(DefaultCredentialsTest), nameof(ServerAuthenticationTestsEnabled))]
         [MemberData(nameof(AuthenticatedServers))]
         public async Task Credentials_SetToWrappedDefaultCredential_ConnectAsCurrentIdentity(string uri, bool useProxy)
         {
@@ -119,7 +124,7 @@ namespace System.Net.Http.Functional.Tests
         }
 
         [OuterLoop("Uses external servers")]
-        [ConditionalTheory(nameof(ServerAuthenticationTestsEnabled))]
+        [ConditionalTheory(typeof(DefaultCredentialsTest), nameof(ServerAuthenticationTestsEnabled))]
         [MemberData(nameof(AuthenticatedServers))]
         public async Task Credentials_SetToBadCredential_Unauthorized(string uri, bool useProxy)
         {
@@ -136,7 +141,7 @@ namespace System.Net.Http.Functional.Tests
 
         [OuterLoop("Uses external servers")]
         [ActiveIssue("https://github.com/dotnet/runtime/issues/17845")]
-        [ConditionalTheory(nameof(DomainJoinedTestsEnabled))]
+        [ConditionalTheory(typeof(DefaultCredentialsTest), nameof(DomainJoinedTestsEnabled))]
         [InlineData(false)]
         [InlineData(true)]
         public async Task Credentials_SetToSpecificCredential_ConnectAsSpecificIdentity(bool useProxy)
@@ -158,7 +163,7 @@ namespace System.Net.Http.Functional.Tests
 
         [OuterLoop("Uses external servers")]
         [ActiveIssue("https://github.com/dotnet/runtime/issues/17845")]
-        [ConditionalFact(nameof(DomainProxyTestsEnabled))]
+        [ConditionalFact(typeof(DefaultCredentialsTest), nameof(DomainProxyTestsEnabled))]
         public async Task Proxy_UseAuthenticatedProxyWithNoCredentials_ProxyAuthenticationRequired()
         {
             HttpClientHandler handler = CreateHttpClientHandler();
@@ -173,7 +178,7 @@ namespace System.Net.Http.Functional.Tests
 
         [OuterLoop("Uses external servers")]
         [ActiveIssue("https://github.com/dotnet/runtime/issues/17845")]
-        [ConditionalFact(nameof(DomainProxyTestsEnabled))]
+        [ConditionalFact(typeof(DefaultCredentialsTest), nameof(DomainProxyTestsEnabled))]
         public async Task Proxy_UseAuthenticatedProxyWithDefaultCredentials_OK()
         {
             HttpClientHandler handler = CreateHttpClientHandler();
@@ -187,7 +192,7 @@ namespace System.Net.Http.Functional.Tests
         }
 
         [OuterLoop("Uses external servers")]
-        [ConditionalFact(nameof(DomainProxyTestsEnabled))]
+        [ConditionalFact(typeof(DefaultCredentialsTest), nameof(DomainProxyTestsEnabled))]
         public async Task Proxy_UseAuthenticatedProxyWithWrappedDefaultCredentials_OK()
         {
             ICredentials wrappedCreds = new CredentialWrapper
@@ -203,6 +208,145 @@ namespace System.Net.Http.Functional.Tests
             {
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             }
+        }
+
+        public static bool HasNonLoopbackHostNameForIPv4Address
+        {
+            get
+            {
+                // Default credentials are only supported for NTLM/Negotiate on Windows.
+                if (!PlatformDetection.IsWindows)
+                {
+                    return false;
+                }
+
+                IPAddress address = GetNonLoopbackIPv4Address();
+                if (address is null)
+                {
+                    return false;
+                }
+
+                try
+                {
+                    return Dns.GetHostAddresses(Dns.GetHostName()).Contains(address);
+                }
+                catch (SocketException)
+                {
+                    return false;
+                }
+            }
+        }
+
+        private static IPAddress GetNonLoopbackIPv4Address()
+        {
+            foreach (NetworkInterface networkInterface in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (networkInterface.OperationalStatus != OperationalStatus.Up ||
+                    networkInterface.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+
+                foreach (UnicastIPAddressInformation unicast in networkInterface.GetIPProperties().UnicastAddresses)
+                {
+                    IPAddress address = unicast.Address;
+                    if (address.AddressFamily == AddressFamily.InterNetwork &&
+                        !IPAddress.IsLoopback(address) &&
+                        !address.ToString().StartsWith("169.254.", StringComparison.Ordinal))
+                    {
+                        return address;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        [ConditionalTheory(typeof(DefaultCredentialsTest), nameof(HasNonLoopbackHostNameForIPv4Address))]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task Credentials_DefaultCredentialsRedirectToDifferentHost_UsedOnlyIfAuthorizedForRedirectTarget(
+            bool useCredentialCache, bool cacheIncludesRedirectTarget)
+        {
+            // WinHTTP always authenticates the current user to loopback servers, regardless of the auto-logon policy.
+            // Use a non-loopback address for the origin and reach the target through the machine name, which is a different host.
+            var serverOptions = new LoopbackServer.Options { Address = GetNonLoopbackIPv4Address() };
+
+            await LoopbackServer.CreateServerAsync(async (originServer, originUri) =>
+            {
+                await LoopbackServer.CreateServerAsync(async (targetServer, targetServerUri) =>
+                {
+                    Uri targetUri = new UriBuilder(targetServerUri) { Host = Dns.GetHostName() }.Uri;
+
+                    ICredentials credentials = CredentialCache.DefaultCredentials;
+                    if (useCredentialCache)
+                    {
+                        var cache = new CredentialCache();
+                        cache.Add(originUri, "NTLM", CredentialCache.DefaultNetworkCredentials);
+                        if (cacheIncludesRedirectTarget)
+                        {
+                            cache.Add(targetUri, "NTLM", CredentialCache.DefaultNetworkCredentials);
+                        }
+
+                        credentials = cache;
+                    }
+
+                    HttpClientHandler handler = CreateHttpClientHandler();
+                    handler.UseProxy = false;
+                    handler.Credentials = credentials;
+
+                    using HttpClient client = CreateHttpClient(handler);
+                    Task<HttpResponseMessage> clientTask = client.GetAsync(originUri);
+
+                    List<string> originAuthenticatedRequest = null;
+                    Task originTask = originServer.AcceptConnectionAsync(async connection =>
+                    {
+                        await connection.ReadRequestHeaderAndSendResponseAsync(HttpStatusCode.Unauthorized, "WWW-Authenticate: NTLM\r\n");
+                        originAuthenticatedRequest = await connection.ReadRequestHeaderAsync();
+                        await connection.SendResponseAsync(HttpStatusCode.Redirect, $"Location: {targetUri.AbsoluteUri}\r\n");
+                    });
+
+                    List<string> targetFirstRequest = null;
+                    List<string> targetAuthenticatedRequest = null;
+                    Task targetTask = targetServer.AcceptConnectionAsync(async connection =>
+                    {
+                        targetFirstRequest = await connection.ReadRequestHeaderAndSendResponseAsync(HttpStatusCode.Unauthorized, "WWW-Authenticate: NTLM\r\n");
+
+                        try
+                        {
+                            targetAuthenticatedRequest = await connection.ReadRequestHeaderAsync();
+                            await connection.SendResponseAsync(HttpStatusCode.OK);
+                        }
+                        catch (IOException)
+                        {
+                            // The client did not authenticate and closed the connection.
+                        }
+                    });
+
+                    using HttpResponseMessage response = await clientTask.WaitAsync(TestHelper.PassingTestTimeout);
+                    await originTask.WaitAsync(TestHelper.PassingTestTimeout);
+
+                    // The default credentials must have been used for the origin server, otherwise this test is not meaningful.
+                    Assert.Contains(originAuthenticatedRequest, line => line.StartsWith("Authorization: NTLM", StringComparison.OrdinalIgnoreCase));
+
+                    client.Dispose();
+                    await targetTask.WaitAsync(TestHelper.PassingTestTimeout);
+
+                    Assert.DoesNotContain(targetFirstRequest, line => line.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase));
+
+                    if (cacheIncludesRedirectTarget)
+                    {
+                        Assert.Contains(targetAuthenticatedRequest, line => line.StartsWith("Authorization: NTLM", StringComparison.OrdinalIgnoreCase));
+                        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                    }
+                    else
+                    {
+                        Assert.Null(targetAuthenticatedRequest);
+                        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+                    }
+                }, serverOptions);
+            }, serverOptions);
         }
 
         public static IEnumerable<object[]> AuthenticatedServers()

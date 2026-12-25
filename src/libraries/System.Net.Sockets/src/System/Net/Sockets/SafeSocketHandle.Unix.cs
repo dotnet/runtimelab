@@ -14,18 +14,74 @@ namespace System.Net.Sockets
     {
         private int _receiveTimeout = -1;
         private int _sendTimeout = -1;
-        private bool _nonBlocking;
         private SocketAsyncContext? _asyncContext;
 
-        private TrackedSocketOptions _trackedOptions;
-        internal bool LastConnectFailed { get; set; }
-        internal bool DualMode { get; set; }
-        internal bool ExposedHandleOrUntrackedConfiguration { get; private set; }
-        internal bool PreferInlineCompletions { get; set; } = SocketAsyncEngine.InlineSocketCompletionsEnabled;
-        internal bool IsSocket { get; set; } = true; // (ab)use Socket class for performing async I/O on non-socket fds.
-#if SYSTEM_NET_SOCKETS_APPLE_PLATFROM
-        internal bool TfoEnabled { get; set; }
+        [Flags]
+        private enum Flags : byte
+        {
+            NonBlocking = 1,
+            LastConnectFailed = 2,
+            DualMode = 4,
+            ExposedHandleOrUntrackedConfiguration = 8,
+            PreferInlineCompletions = 16,
+            IsSocket = 32,
+            IsDisconnected = 64,
+#if SYSTEM_NET_SOCKETS_APPLE_PLATFORM
+            TfoEnabled = 128
 #endif
+        }
+
+        private Flags _flags = Flags.IsSocket | (SocketAsyncContext.InlineSocketCompletionsEnabled ? Flags.PreferInlineCompletions : 0);
+
+        private void SetFlag(Flags flag, bool value)
+        {
+            if (value) _flags |= flag;
+            else _flags &= ~flag;
+        }
+
+        internal bool LastConnectFailed
+        {
+            get => (_flags & Flags.LastConnectFailed) != 0;
+            set => SetFlag(Flags.LastConnectFailed, value);
+        }
+
+        internal bool DualMode
+        {
+            get => (_flags & Flags.DualMode) != 0;
+            set => SetFlag(Flags.DualMode, value);
+        }
+
+        internal bool ExposedHandleOrUntrackedConfiguration
+        {
+            get => (_flags & Flags.ExposedHandleOrUntrackedConfiguration) != 0;
+            private set => SetFlag(Flags.ExposedHandleOrUntrackedConfiguration, value);
+        }
+
+        internal bool PreferInlineCompletions
+        {
+            get => (_flags & Flags.PreferInlineCompletions) != 0;
+            set
+            {
+                SetFlag(Flags.PreferInlineCompletions, value);
+                AsyncContext.SetInlineCompletions(value);
+            }
+        }
+
+        // (ab)use Socket class for performing async I/O on non-socket fds.
+        internal bool IsSocket
+        {
+            get => (_flags & Flags.IsSocket) != 0;
+            set => SetFlag(Flags.IsSocket, value);
+        }
+
+#if SYSTEM_NET_SOCKETS_APPLE_PLATFORM
+        internal bool TfoEnabled
+        {
+            get => (_flags & Flags.TfoEnabled) != 0;
+            set => SetFlag(Flags.TfoEnabled, value);
+        }
+#endif
+
         internal void RegisterConnectResult(SocketError error)
         {
             switch (error)
@@ -46,60 +102,13 @@ namespace System.Net.Sockets
             target.DualMode = DualMode;
             target.ExposedHandleOrUntrackedConfiguration = ExposedHandleOrUntrackedConfiguration;
             target.IsSocket = IsSocket;
-#if SYSTEM_NET_SOCKETS_APPLE_PLATFROM
+            target.PreferInlineCompletions = PreferInlineCompletions;
+#if SYSTEM_NET_SOCKETS_APPLE_PLATFORM
             target.TfoEnabled = TfoEnabled;
 #endif
         }
 
         internal void SetExposed() => ExposedHandleOrUntrackedConfiguration = true;
-
-        internal bool IsTrackedOption(TrackedSocketOptions option) => (_trackedOptions & option) != 0;
-
-        internal void TrackOption(SocketOptionLevel level, SocketOptionName name)
-        {
-            // As long as only these options are set, we can support Connect{Async}(IPAddress[], ...).
-            switch (level)
-            {
-                case SocketOptionLevel.Tcp:
-                    switch (name)
-                    {
-                        case SocketOptionName.NoDelay: _trackedOptions |= TrackedSocketOptions.NoDelay; return;
-                    }
-                    break;
-
-                case SocketOptionLevel.IP:
-                    switch (name)
-                    {
-                        case SocketOptionName.DontFragment: _trackedOptions |= TrackedSocketOptions.DontFragment; return;
-                        case SocketOptionName.IpTimeToLive: _trackedOptions |= TrackedSocketOptions.Ttl; return;
-                    }
-                    break;
-
-                case SocketOptionLevel.IPv6:
-                    switch (name)
-                    {
-                        case SocketOptionName.IPv6Only: _trackedOptions |= TrackedSocketOptions.DualMode; return;
-                        case SocketOptionName.IpTimeToLive: _trackedOptions |= TrackedSocketOptions.Ttl; return;
-                    }
-                    break;
-
-                case SocketOptionLevel.Socket:
-                    switch (name)
-                    {
-                        case SocketOptionName.Broadcast: _trackedOptions |= TrackedSocketOptions.EnableBroadcast; return;
-                        case SocketOptionName.Linger: _trackedOptions |= TrackedSocketOptions.LingerState; return;
-                        case SocketOptionName.ReceiveBuffer: _trackedOptions |= TrackedSocketOptions.ReceiveBufferSize; return;
-                        case SocketOptionName.ReceiveTimeout: _trackedOptions |= TrackedSocketOptions.ReceiveTimeout; return;
-                        case SocketOptionName.SendBuffer: _trackedOptions |= TrackedSocketOptions.SendBufferSize; return;
-                        case SocketOptionName.SendTimeout: _trackedOptions |= TrackedSocketOptions.SendTimeout; return;
-                    }
-                    break;
-            }
-
-            // For any other settings, we need to track that they were used so that we can error out
-            // if a Connect{Async}(IPAddress[],...) attempt is made.
-            ExposedHandleOrUntrackedConfiguration = true;
-        }
 
         internal SocketAsyncContext AsyncContext =>
             _asyncContext ??
@@ -116,16 +125,18 @@ namespace System.Net.Sockets
         {
             get
             {
-                return _nonBlocking;
+                return (_flags & Flags.NonBlocking) != 0;
             }
             set
             {
-                _nonBlocking = value;
+                SetFlag(Flags.NonBlocking, value);
 
                 // If transitioning from blocking to non-blocking, we need to set the native socket to non-blocking mode.
                 // If transitioning from non-blocking to blocking, we keep the native socket in non-blocking mode, and emulate
                 // blocking operations within SocketAsyncContext on top of epoll/kqueue.
                 // This avoids problems with switching to native blocking while there are pending operations.
+                // Note: After ConnectAsync completes, we may restore the native socket to blocking mode
+                // to optimize subsequent synchronous operations (see SetBlocking/SetHandleBlocking).
                 if (value)
                 {
                     AsyncContext.SetHandleNonBlocking();
@@ -134,6 +145,20 @@ namespace System.Net.Sockets
         }
 
         internal bool IsUnderlyingHandleBlocking => !AsyncContext.IsHandleNonBlocking;
+
+        /// <summary>
+        /// Attempts to set the underlying socket to blocking mode.
+        /// Only sets blocking if the user hasn't explicitly set Blocking = false (i.e., IsNonBlocking is false).
+        /// This is only safe to call when the socket is guaranteed by construction to not be used concurrently
+        /// with any other I/O operation, such as at the completion of ConnectAsync. Concurrent disposal is allowed.
+        /// </summary>
+        internal void SetBlocking()
+        {
+            if (!IsNonBlocking && !IsClosed)
+            {
+                AsyncContext.SetHandleBlocking();
+            }
+        }
 
         internal int ReceiveTimeout
         {
@@ -161,12 +186,9 @@ namespace System.Net.Sockets
             }
         }
 
-        internal bool IsDisconnected { get; private set; }
+        internal bool IsDisconnected => (_flags & Flags.IsDisconnected) != 0;
 
-        internal void SetToDisconnected()
-        {
-            IsDisconnected = true;
-        }
+        internal void SetToDisconnected() => _flags |= Flags.IsDisconnected;
 
         /// <returns>Returns whether operations were canceled.</returns>
         private bool OnHandleClose()
@@ -176,7 +198,7 @@ namespace System.Net.Sockets
         }
 
         /// <returns>Returns whether operations were canceled.</returns>
-        private unsafe bool TryUnblockSocket(bool abortive)
+        private bool TryUnblockSocket(bool abortive)
         {
             // Calling 'close' on a socket that has pending blocking calls (e.g. recv, send, accept, ...)
             // may block indefinitely. This is a best-effort attempt to not get blocked and make those operations return.
@@ -196,7 +218,12 @@ namespace System.Net.Sockets
             // These may be shared with other processes and we want to avoid disconnecting them.
             if (!abortive)
             {
-                int fdFlags = Interop.Sys.Fcntl.GetFD(handle);
+                int fdFlags;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    fdFlags = Interop.Sys.Fcntl.GetFD(handle);
+                }
                 if (fdFlags == 0)
                 {
                     return false;
@@ -205,25 +232,38 @@ namespace System.Net.Sockets
 
             int type = 0;
             int optLen = sizeof(int);
-            Interop.Error err = Interop.Sys.GetSockOpt(handle, SocketOptionLevel.Socket, SocketOptionName.Type, (byte*)&type, &optLen);
+            Interop.Error err;
+            // SAFETY: To be audited
+            unsafe
+            {
+                err = Interop.Sys.GetSockOpt(handle, SocketOptionLevel.Socket, SocketOptionName.Type, (byte*)&type, &optLen);
+            }
             if (err == Interop.Error.SUCCESS)
             {
                 // For TCP (SocketType.Stream), perform an abortive close.
                 // Unless the user requested a normal close using Socket.Shutdown.
                 if (type == (int)SocketType.Stream && !_hasShutdownSend)
                 {
-                    Interop.Sys.Disconnect(handle);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Interop.Sys.Disconnect(handle);
+                    }
                 }
                 else
                 {
-                    Interop.Sys.Shutdown(handle, SocketShutdown.Both);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Interop.Sys.Shutdown(handle, SocketShutdown.Both);
+                    }
                 }
             }
 
             return true;
         }
 
-        private unsafe SocketError DoCloseHandle(bool abortive)
+        private SocketError DoCloseHandle(bool abortive)
         {
             Interop.Error errorCode = Interop.Error.SUCCESS;
 
@@ -253,10 +293,14 @@ namespace System.Net.Sockets
 
                 // The socket must be non-blocking with a linger timeout set.
                 // We have to set the socket to blocking.
-                if (Interop.Sys.Fcntl.DangerousSetIsNonBlocking(handle, 0) == 0)
+                // SAFETY: To be audited
+                unsafe
                 {
-                    // The socket successfully made blocking; retry the close().
-                    return SocketPal.GetSocketErrorForErrorCode(CloseHandle(handle));
+                    if (Interop.Sys.Fcntl.DangerousSetIsNonBlocking(handle, 0) == 0)
+                    {
+                        // The socket successfully made blocking; retry the close().
+                        return SocketPal.GetSocketErrorForErrorCode(CloseHandle(handle));
+                    }
                 }
 
                 // The socket could not be made blocking; fall through to the regular abortive close.
@@ -269,7 +313,11 @@ namespace System.Net.Sockets
                 Seconds = 0
             };
 
-            errorCode = Interop.Sys.SetLingerOption(handle, &linger);
+            // SAFETY: To be audited
+            unsafe
+            {
+                errorCode = Interop.Sys.SetLingerOption(handle, &linger);
+            }
 #if DEBUG
             _closeSocketLinger = SocketPal.GetSocketErrorForErrorCode(errorCode);
 #endif
@@ -295,17 +343,21 @@ namespace System.Net.Sockets
             Interop.Error errorCode = Interop.Error.SUCCESS;
             bool remappedError = false;
 
-            if (Interop.Sys.Close(handle) != 0)
+            // SAFETY: To be audited
+            unsafe
             {
-                errorCode = Interop.Sys.GetLastError();
-                if (errorCode == Interop.Error.ECONNRESET)
+                if (Interop.Sys.Close(handle) != 0)
                 {
-                    // Some Unix platforms (e.g. FreeBSD) non-compliantly return ECONNRESET from close().
-                    // For our purposes, we want to ignore such a "failure" and treat it as success.
-                    // In such a case, the file descriptor was still closed and there's no corrective
-                    // action to take.
-                    errorCode = Interop.Error.SUCCESS;
-                    remappedError = true;
+                    errorCode = Interop.Sys.GetLastError();
+                    if (errorCode == Interop.Error.ECONNRESET)
+                    {
+                        // Some Unix platforms (e.g. FreeBSD) non-compliantly return ECONNRESET from close().
+                        // For our purposes, we want to ignore such a "failure" and treat it as success.
+                        // In such a case, the file descriptor was still closed and there's no corrective
+                        // action to take.
+                        errorCode = Interop.Error.SUCCESS;
+                        remappedError = true;
+                    }
                 }
             }
 
@@ -322,21 +374,5 @@ namespace System.Net.Sockets
 
             return errorCode;
         }
-    }
-
-    /// <summary>Flags that correspond to exposed options on Socket.</summary>
-    [Flags]
-    internal enum TrackedSocketOptions : short
-    {
-        DontFragment = 0x1,
-        DualMode = 0x2,
-        EnableBroadcast = 0x4,
-        LingerState = 0x8,
-        NoDelay = 0x10,
-        ReceiveBufferSize = 0x20,
-        ReceiveTimeout = 0x40,
-        SendBufferSize = 0x80,
-        SendTimeout = 0x100,
-        Ttl = 0x200,
     }
 }

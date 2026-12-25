@@ -5,57 +5,37 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Reflection.Internal;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 
 namespace System.Reflection
 {
-    internal static unsafe class BlobUtilities
+    internal static class BlobUtilities
     {
         public static void WriteBytes(this byte[] buffer, int start, byte value, int byteCount)
         {
             Debug.Assert(buffer.Length > 0);
-
             new Span<byte>(buffer, start, byteCount).Fill(value);
         }
 
-        public static void WriteDouble(this byte[] buffer, int start, double value)
-        {
-#if NET
+        public static void WriteDouble(this byte[] buffer, int start, double value) =>
             WriteUInt64(buffer, start, BitConverter.DoubleToUInt64Bits(value));
-#else
-            WriteUInt64(buffer, start, *(ulong*)&value);
-#endif
-        }
 
-        public static void WriteSingle(this byte[] buffer, int start, float value)
-        {
-#if NET
+        public static void WriteSingle(this byte[] buffer, int start, float value) =>
             WriteUInt32(buffer, start, BitConverter.SingleToUInt32Bits(value));
-#else
-            WriteUInt32(buffer, start, *(uint*)&value);
-#endif
-        }
-
-        public static void WriteByte(this byte[] buffer, int start, byte value)
-        {
-            // Perf: The compiler emits a check when pinning the buffer. It's thus not worth doing so.
-            buffer[start] = value;
-        }
 
         public static void WriteUInt16(this byte[] buffer, int start, ushort value) =>
-            Unsafe.WriteUnaligned(ref buffer[start], !BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(value) : value);
+            BinaryPrimitives.WriteUInt16LittleEndian(buffer.AsSpan(start), value);
 
         public static void WriteUInt16BE(this byte[] buffer, int start, ushort value) =>
-            Unsafe.WriteUnaligned(ref buffer[start], BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(value) : value);
+            BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(start), value);
 
         public static void WriteUInt32BE(this byte[] buffer, int start, uint value) =>
-            Unsafe.WriteUnaligned(ref buffer[start], BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(value) : value);
+            BinaryPrimitives.WriteUInt32BigEndian(buffer.AsSpan(start), value);
 
         public static void WriteUInt32(this byte[] buffer, int start, uint value) =>
-            Unsafe.WriteUnaligned(ref buffer[start], !BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(value) : value);
+            BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(start), value);
 
         public static void WriteUInt64(this byte[] buffer, int start, ulong value) =>
-            Unsafe.WriteUnaligned(ref buffer[start], !BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(value) : value);
+            BinaryPrimitives.WriteUInt64LittleEndian(buffer.AsSpan(start), value);
 
         public const int SizeOfSerializedDecimal = sizeof(byte) + 3 * sizeof(uint);
 
@@ -66,7 +46,7 @@ namespace System.Reflection
             uint low, mid, high;
             value.GetBits(out isNegative, out scale, out low, out mid, out high);
 
-            WriteByte(buffer, start, (byte)(scale | (isNegative ? 0x80 : 0x00)));
+            buffer[start] = (byte)(scale | (isNegative ? 0x80 : 0x00));
             WriteUInt32(buffer, start + 1, low);
             WriteUInt32(buffer, start + 5, mid);
             WriteUInt32(buffer, start + 9, high);
@@ -76,45 +56,12 @@ namespace System.Reflection
 
         public static void WriteGuid(this byte[] buffer, int start, Guid value)
         {
-#if NET
             bool written = value.TryWriteBytes(buffer.AsSpan(start));
             // This function is not public, callers have to ensure that enough space is available.
             Debug.Assert(written);
-#else
-            fixed (byte* dst = &buffer[start])
-            {
-                byte* src = (byte*)&value;
-
-                uint a = *(uint*)(src + 0);
-                unchecked
-                {
-                    dst[0] = (byte)a;
-                    dst[1] = (byte)(a >> 8);
-                    dst[2] = (byte)(a >> 16);
-                    dst[3] = (byte)(a >> 24);
-
-                    ushort b = *(ushort*)(src + 4);
-                    dst[4] = (byte)b;
-                    dst[5] = (byte)(b >> 8);
-
-                    ushort c = *(ushort*)(src + 6);
-                    dst[6] = (byte)c;
-                    dst[7] = (byte)(c >> 8);
-                }
-
-                dst[8] = src[8];
-                dst[9] = src[9];
-                dst[10] = src[10];
-                dst[11] = src[11];
-                dst[12] = src[12];
-                dst[13] = src[13];
-                dst[14] = src[14];
-                dst[15] = src[15];
-            }
-#endif
         }
 
-        public static void WriteUTF8(this byte[] buffer, int start, char* charPtr, int charCount, int byteCount, bool allowUnpairedSurrogates)
+        public static unsafe void WriteUTF8(this byte[] buffer, int start, char* charPtr, int charCount, int byteCount, bool allowUnpairedSurrogates)
         {
             Debug.Assert(byteCount >= charCount);
             const char ReplacementCharacter = '\uFFFD';
@@ -128,44 +75,65 @@ namespace System.Reflection
                 {
                     while (charPtr < strEnd)
                     {
-                        Debug.Assert(*charPtr <= 0x7f);
-                        *ptr++ = unchecked((byte)*charPtr++);
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Debug.Assert(*charPtr <= 0x7f);
+                            *ptr++ = unchecked((byte)*charPtr++);
+                        }
                     }
                 }
                 else
                 {
                     while (charPtr < strEnd)
                     {
-                        char c = *charPtr++;
+                        char c;
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            c = *charPtr++;
+                        }
 
                         if (c < 0x80)
                         {
-                            *ptr++ = (byte)c;
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                *ptr++ = (byte)c;
+                            }
                             continue;
                         }
 
                         if (c < 0x800)
                         {
-                            ptr[0] = (byte)(((c >> 6) & 0x1F) | 0xC0);
-                            ptr[1] = (byte)((c & 0x3F) | 0x80);
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                ptr[0] = (byte)(((c >> 6) & 0x1F) | 0xC0);
+                                ptr[1] = (byte)((c & 0x3F) | 0x80);
+                            }
                             ptr += 2;
                             continue;
                         }
 
-                        if (IsSurrogateChar(c))
+                        if (char.IsSurrogate(c))
                         {
                             // surrogate pair
-                            if (IsHighSurrogateChar(c) && charPtr < strEnd && IsLowSurrogateChar(*charPtr))
+                            // SAFETY: To be audited
+                            unsafe
                             {
-                                int highSurrogate = c;
-                                int lowSurrogate = *charPtr++;
-                                int codepoint = (((highSurrogate - 0xd800) << 10) + lowSurrogate - 0xdc00) + 0x10000;
-                                ptr[0] = (byte)(((codepoint >> 18) & 0x7) | 0xF0);
-                                ptr[1] = (byte)(((codepoint >> 12) & 0x3F) | 0x80);
-                                ptr[2] = (byte)(((codepoint >> 6) & 0x3F) | 0x80);
-                                ptr[3] = (byte)((codepoint & 0x3F) | 0x80);
-                                ptr += 4;
-                                continue;
+                                if (char.IsHighSurrogate(c) && charPtr < strEnd && char.IsLowSurrogate(*charPtr))
+                                {
+                                    int highSurrogate = c;
+                                    int lowSurrogate = *charPtr++;
+                                    int codepoint = (((highSurrogate - 0xd800) << 10) + lowSurrogate - 0xdc00) + 0x10000;
+                                    ptr[0] = (byte)(((codepoint >> 18) & 0x7) | 0xF0);
+                                    ptr[1] = (byte)(((codepoint >> 12) & 0x3F) | 0x80);
+                                    ptr[2] = (byte)(((codepoint >> 6) & 0x3F) | 0x80);
+                                    ptr[3] = (byte)((codepoint & 0x3F) | 0x80);
+                                    ptr += 4;
+                                    continue;
+                                }
                             }
 
                             // unpaired high/low surrogate
@@ -175,9 +143,13 @@ namespace System.Reflection
                             }
                         }
 
-                        ptr[0] = (byte)(((c >> 12) & 0xF) | 0xE0);
-                        ptr[1] = (byte)(((c >> 6) & 0x3F) | 0x80);
-                        ptr[2] = (byte)((c & 0x3F) | 0x80);
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            ptr[0] = (byte)(((c >> 12) & 0xF) | 0xE0);
+                            ptr[1] = (byte)(((c >> 6) & 0x3F) | 0x80);
+                            ptr[2] = (byte)((c & 0x3F) | 0x80);
+                        }
                         ptr += 3;
                     }
                 }
@@ -187,20 +159,16 @@ namespace System.Reflection
             }
         }
 
-        internal static unsafe int GetUTF8ByteCount(string str)
+        internal static unsafe int GetUTF8ByteCount(char* str, int charCount)
         {
-            fixed (char* ptr = str)
+            // SAFETY: To be audited
+            unsafe
             {
-                return GetUTF8ByteCount(ptr, str.Length);
+                return GetUTF8ByteCount(str, charCount, int.MaxValue, out _);
             }
         }
 
-        internal static unsafe int GetUTF8ByteCount(char* str, int charCount)
-        {
-            return GetUTF8ByteCount(str, charCount, int.MaxValue, out _);
-        }
-
-        internal static int GetUTF8ByteCount(char* str, int charCount, int byteLimit, out char* remainder)
+        internal static unsafe int GetUTF8ByteCount(char* str, int charCount, int byteLimit, out char* remainder)
         {
             char* end = str + charCount;
 
@@ -209,24 +177,33 @@ namespace System.Reflection
             while (ptr < end)
             {
                 int characterSize;
-                char c = *ptr++;
-                if (c < 0x80)
+                char c;
+                // SAFETY: To be audited
+                unsafe
                 {
-                    characterSize = 1;
+                    c = *ptr++;
                 }
-                else if (c < 0x800)
+                // SAFETY: To be audited
+                unsafe
                 {
-                    characterSize = 2;
-                }
-                else if (IsHighSurrogateChar(c) && ptr < end && IsLowSurrogateChar(*ptr))
-                {
-                    // surrogate pair:
-                    characterSize = 4;
-                    ptr++;
-                }
-                else
-                {
-                    characterSize = 3;
+                    if (c < 0x80)
+                    {
+                        characterSize = 1;
+                    }
+                    else if (c < 0x800)
+                    {
+                        characterSize = 2;
+                    }
+                    else if (char.IsHighSurrogate(c) && ptr < end && char.IsLowSurrogate(*ptr))
+                    {
+                        // surrogate pair:
+                        characterSize = 4;
+                        ptr++;
+                    }
+                    else
+                    {
+                        characterSize = 3;
+                    }
                 }
 
                 if (byteCount + characterSize > byteLimit)
@@ -240,21 +217,6 @@ namespace System.Reflection
 
             remainder = ptr;
             return byteCount;
-        }
-
-        internal static bool IsSurrogateChar(int c)
-        {
-            return unchecked((uint)(c - 0xD800)) <= 0xDFFF - 0xD800;
-        }
-
-        internal static bool IsHighSurrogateChar(int c)
-        {
-            return unchecked((uint)(c - 0xD800)) <= 0xDBFF - 0xD800;
-        }
-
-        internal static bool IsLowSurrogateChar(int c)
-        {
-            return unchecked((uint)(c - 0xDC00)) <= 0xDFFF - 0xDC00;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

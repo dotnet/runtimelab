@@ -26,11 +26,16 @@ namespace System.Net
             if (!chainBuildResult       // Build failed on handle or on policy.
                 && chain.SafeHandle!.DangerousGetHandle() == IntPtr.Zero)   // Build failed to generate a valid handle.
             {
+#if NETFRAMEWORK
+                throw new CryptographicException(Marshal.GetLastWin32Error());
+#else
                 throw new CryptographicException(Marshal.GetLastPInvokeError());
+#endif
             }
 
             if (checkCertName)
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     uint status = 0;
@@ -76,17 +81,22 @@ namespace System.Net
             return sslPolicyErrors;
         }
 
-        private static unsafe uint Verify(SafeX509ChainHandle chainContext, ref Interop.Crypt32.CERT_CHAIN_POLICY_PARA cpp)
+        private static uint Verify(SafeX509ChainHandle chainContext, ref Interop.Crypt32.CERT_CHAIN_POLICY_PARA cpp)
         {
             Interop.Crypt32.CERT_CHAIN_POLICY_STATUS status = default;
             status.cbSize = (uint)sizeof(Interop.Crypt32.CERT_CHAIN_POLICY_STATUS);
 
-            bool errorCode =
-                Interop.Crypt32.CertVerifyCertificateChainPolicy(
-                    (IntPtr)Interop.Crypt32.CertChainPolicy.CERT_CHAIN_POLICY_SSL,
-                    chainContext,
-                    ref cpp,
-                    ref status);
+            bool errorCode;
+            // SAFETY: To be audited
+            unsafe
+            {
+                errorCode =
+                    Interop.Crypt32.CertVerifyCertificateChainPolicy(
+                        (IntPtr)Interop.Crypt32.CertChainPolicy.CERT_CHAIN_POLICY_SSL,
+                        chainContext,
+                        ref cpp,
+                        ref status);
+            }
 
             if (NetEventSource.Log.IsEnabled()) NetEventSource.Info(chainContext, $"CertVerifyCertificateChainPolicy returned: {errorCode}. Status: {status.dwError}");
             return status.dwError;

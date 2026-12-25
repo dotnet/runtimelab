@@ -4,12 +4,13 @@
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 #pragma warning disable IDE0060
 
 namespace System
 {
-    internal sealed unsafe class LogcatStream : CachedConsoleStream
+    internal sealed class LogcatStream : CachedConsoleStream
     {
         public LogcatStream(Encoding encoding) : base(encoding) { }
 
@@ -29,6 +30,12 @@ namespace System
         public static Stream OpenStandardOutput() => new LogcatStream(OutputEncoding);
 
         public static Stream OpenStandardError() => new LogcatStream(OutputEncoding);
+
+        public static SafeFileHandle OpenStandardInputHandle() => throw new PlatformNotSupportedException();
+
+        public static SafeFileHandle OpenStandardOutputHandle() => throw new PlatformNotSupportedException();
+
+        public static SafeFileHandle OpenStandardErrorHandle() => throw new PlatformNotSupportedException();
 
         public static Encoding InputEncoding => throw new PlatformNotSupportedException();
 

@@ -18,6 +18,8 @@
 {
 }
 .assembly extern xunit.core {}
+.assembly extern Microsoft.DotNet.XUnitExtensions { .publickeytoken = (31 BF 38 56 AD 36 4E 35 ) }
+.assembly extern TestLibrary { .ver 0:0:0:0 }
 .namespace JitTest_lcs_refany_il
 {
   .class public auto ansi LCS
@@ -203,16 +205,24 @@
                int32[] V_6,
                int32 V_7)
 
-		ldarg.0 refanytype
+		ldarg.0
+		refanytype
 		call class [mscorlib]System.Type [mscorlib]System.Type::GetTypeFromHandle(valuetype [mscorlib]System.RuntimeTypeHandle )
-		ldarg.1 refanytype
+
+		ldarg.1
+		refanytype
 		call class [mscorlib]System.Type [mscorlib]System.Type::GetTypeFromHandle(valuetype [mscorlib]System.RuntimeTypeHandle )
-		ldarg.2 refanytype
-		call class [mscorlib]System.Type [mscorlib]System.Type::GetTypeFromHandle(valuetype [mscorlib]System.RuntimeTypeHandle )
-		ldarg.3 refanytype
-		call class [mscorlib]System.Type [mscorlib]System.Type::GetTypeFromHandle(valuetype [mscorlib]System.RuntimeTypeHandle )
-		ceq		
 		ceq
+
+		ldarg.2
+		refanytype
+		call class [mscorlib]System.Type [mscorlib]System.Type::GetTypeFromHandle(valuetype [mscorlib]System.RuntimeTypeHandle )
+
+		ldarg.3
+		refanytype
+		call class [mscorlib]System.Type [mscorlib]System.Type::GetTypeFromHandle(valuetype [mscorlib]System.RuntimeTypeHandle )
+		ceq
+
 		ceq
 		pop
 
@@ -591,7 +601,7 @@
       .custom instance void [xunit.core]Xunit.FactAttribute::.ctor() = (
           01 00 00 00
       )
-      .entrypoint
+    .entrypoint
       .maxstack  5
       .locals (string[] V_0,
                int32[] V_1,

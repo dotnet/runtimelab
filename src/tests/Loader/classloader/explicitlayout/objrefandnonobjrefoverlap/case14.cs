@@ -9,6 +9,7 @@
 using System;
 using System.Runtime.InteropServices;
 using Xunit;
+using TestLibrary;
 
 public enum MyEnum {nil, alpha, beta};
 
@@ -35,7 +36,6 @@ public struct WrapBar { public Bar o; }
 }
 
 public class Test{
-
   [Fact]
   public static int TestEntryPoint(){
       bool caught=false;

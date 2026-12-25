@@ -12,9 +12,10 @@ internal static partial class Interop
         internal const int AUTHZ_RM_FLAG_INITIALIZE_UNDER_IMPERSONATION = 0x2;
         internal const int AUTHZ_VALID_RM_INIT_FLAGS = (AUTHZ_RM_FLAG_NO_AUDIT | AUTHZ_RM_FLAG_INITIALIZE_UNDER_IMPERSONATION);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.Authz, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        internal static partial bool AuthzInitializeContextFromSid(
+        internal static unsafe partial bool AuthzInitializeContextFromSid(
             int Flags,
             IntPtr UserSid,
             IntPtr AuthzResourceManager,
@@ -23,8 +24,9 @@ internal static partial class Interop
             IntPtr DynamicGroupArgs,
             out IntPtr pAuthzClientContext);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.Authz)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        internal static partial bool AuthzFreeContext(IntPtr AuthzClientContext);
+        internal static unsafe partial bool AuthzFreeContext(IntPtr AuthzClientContext);
     }
 }

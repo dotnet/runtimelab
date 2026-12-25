@@ -14,9 +14,10 @@ internal static partial class Interop
             CRYPT_DECRYPT_RSA_NO_PADDING_CHECK = 0x00000020
         }
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Advapi32, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        public static partial bool CryptDecrypt(
+        public static unsafe partial bool CryptDecrypt(
             SafeCapiKeyHandle hKey,
             SafeHashHandle hHash,
             [MarshalAs(UnmanagedType.Bool)] bool Final,

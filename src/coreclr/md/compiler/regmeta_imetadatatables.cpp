@@ -38,6 +38,8 @@
 #include "stdafx.h"
 #include "regmeta.h"
 
+#ifdef FEATURE_METADATA_PUBLIC_INTERFACES
+
 // --------------------------------------------------------------------------------------
 //
 // Fills size (*pcbStringsHeapSize) of internal strings heap (#String).
@@ -174,7 +176,7 @@ HRESULT RegMeta::GetGuid(
     if (ixGuid == 0)
     {
         // Return zeros
-        *ppGuid = GetPublicApiCompatibilityZeros<const GUID>();
+        *ppGuid = &GUID_NULL;
         hr = S_OK;
     }
     else
@@ -646,3 +648,5 @@ RegMeta::GetMetaDataStreamInfo(
 
     return m_pStgdb->GetRawStreamInfo(ix, ppchName, ppv, pcb);
 } // RegMeta::GetMetaDataStreamInfo
+
+#endif // FEATURE_METADATA_PUBLIC_INTERFACES

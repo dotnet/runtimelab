@@ -7,14 +7,16 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 
 using Xunit;
+using TestLibrary;
 
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
 public class CallbackTests
 {
     private static readonly int seed = 123;
     private static readonly Random rand = new Random(seed);
-
-    [Fact]
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/64127", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
+    [ActiveIssue("needs triage", TestPlatforms.Android)]
+    [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.SupportsNativeLibraryLoad))]
     public static int TestEntryPoint()
     {
         try

@@ -16,13 +16,13 @@ namespace System.Security.Cryptography
     public sealed partial class CngKey : IDisposable
     {
         private const int CachedKeySizeUninitializedSentinel = -1;
-        private volatile int _cachedKeySize = CachedKeySizeUninitializedSentinel;
+        private int _cachedKeySize = CachedKeySizeUninitializedSentinel;
 
-        private volatile CngAlgorithm? _cachedAlgorithm;
+        private CngAlgorithm? _cachedAlgorithm;
         private volatile bool _hasCachedAlgorithmGroup;
-        private volatile CngAlgorithmGroup? _cachedAlgorithmGroup;
+        private CngAlgorithmGroup? _cachedAlgorithmGroup;
         private volatile bool _hasCachedProvider;
-        private volatile CngProvider? _cachedProvider;
+        private CngProvider? _cachedProvider;
 
         /// <summary>
         ///     Algorithm group this key can be used with
@@ -114,6 +114,7 @@ namespace System.Security.Cryptography
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     byte propertyValue;
@@ -139,6 +140,7 @@ namespace System.Security.Cryptography
 
             private set
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     byte isEphemeral = value ? (byte)1 : (byte)0;
@@ -278,6 +280,7 @@ namespace System.Security.Cryptography
 
             set
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     Interop.NCrypt.NCryptSetProperty(_keyHandle, KeyPropertyName.ParentWindowHandle, &value, IntPtr.Size, CngPropertyOptions.None);
@@ -331,6 +334,7 @@ namespace System.Security.Cryptography
                 string? friendlyName;
                 string? description;
                 string? creationTitle;
+                // SAFETY: To be audited
                 unsafe
                 {
                     int numBytesNeeded;

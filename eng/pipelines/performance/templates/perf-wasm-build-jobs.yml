@@ -1,0 +1,20 @@
+jobs:
+# Build CoreCLR runtime for browser-wasm (used by --wasm-coreclr benchmarks)
+- template: /eng/pipelines/common/platform-matrix.yml
+  parameters:
+    jobTemplate: /eng/pipelines/common/global-build-job.yml
+    buildConfig: Release
+    platforms:
+    - browser_wasm
+    jobParameters:
+      buildArgs: -s clr+libs+host+packs -c $(_BuildConfig) /p:AotHostArchitecture=x64 /p:AotHostOS=$(_hostedOS) /p:BuildHostTools=true /p:CrossBuildHostTools=true
+      nameSuffix: wasm_coreclr
+      isOfficialBuild: false
+      postBuildSteps:
+        - template: /eng/pipelines/performance/templates/perf-wasm-prepare-artifacts-steps.yml
+          parameters:
+            configForBuild: Release
+            artifactName: BrowserWasmCoreCLR
+            sdkDirName: dotnet-none
+            includeRefPack: false
+            includeCoreClrToolchainPacks: true

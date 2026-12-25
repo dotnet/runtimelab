@@ -1,27 +1,24 @@
-Fixes Issue <!-- Issue Number -->
-
 main PR <!-- Link to PR if any that fixed this in the main branch. -->
 
-# Description
+## Customer Impact
 
-<!-- Give a brief summary of the issue and how the pull request is fixing it. -->
+- [ ] Customer reported
+- [ ] Found internally
 
-# Customer Impact
+[Select one or both of the boxes. Describe how this issue impacts customers, citing the expected and actual behaviors and scope of the issue. If customer-reported, provide the issue number.]
 
-<!-- What is the impact to customers of not taking this fix? -->
+## Regression
 
-# Regression
+- [ ] Yes
+- [ ] No
 
-<!-- Is this fixing a problem that was introduced in the most recent release, ie., fixing a regression? -->
+[If yes, specify when the regression was introduced. Provide the PR or commit if known.]
 
-# Testing
+## Testing
 
-<!-- What kind of testing has been done with the fix. -->
+[How was the fix verified? How was the issue missed previously? What tests were added?]
 
-# Risk
+## Risk
 
-<!-- Please assess the risk of taking this fix. Provide details backing up your assessment. -->
-
-# Package authoring signed off?
-
-IMPORTANT: If this change touches code that ships in a NuGet package, please make certain that you have added any necessary [package authoring](../../docs/project/library-servicing.md) and gotten it explicitly reviewed.
+[High/Medium/Low. Justify the indication by mentioning how risks were measured and addressed.]
+.

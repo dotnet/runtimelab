@@ -8,6 +8,8 @@
 
 .assembly ASSEMBLY_NAME { }
 .assembly extern xunit.core {}
+.assembly extern Microsoft.DotNet.XUnitExtensions { .publickeytoken = (31 BF 38 56 AD 36 4E 35 ) }
+.assembly extern TestLibrary { .ver 0:0:0:0 }
 .namespace JitTest_test_switch
 {
   .class public auto ansi beforefieldinit Test

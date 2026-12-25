@@ -49,7 +49,7 @@ internal static partial class Interop
 
                 public static void Free(Native native) => native.FreeNative();
 
-                internal unsafe struct Native
+                internal struct Native
                 {
                     private uint dwSize;
                     private IntPtr hwndParent;
@@ -95,32 +95,40 @@ internal static partial class Interop
 
                     public void FreeNative()
                     {
-                        Marshal.FreeCoTaskMem(szTitle);
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeCoTaskMem(szTitle);
+                        }
                     }
 
                     public CRYPTUI_VIEWCERTIFICATE_STRUCTW ToManaged()
                     {
-                        return new()
+                        // SAFETY: To be audited
+                        unsafe
                         {
-                            dwSize = dwSize,
-                            hwndParent = hwndParent,
-                            dwFlags = dwFlags,
-                            szTitle = Marshal.PtrToStringUni(szTitle),
-                            pCertContext = pCertContext,
-                            rgszPurposes = rgszPurposes,
-                            cPurposes = cPurposes,
-                            pCryptProviderData = pCryptProviderData,
-                            fpCryptProviderDataTrustedUsage = fpCryptProviderDataTrustedUsage,
-                            idxSigner = idxSigner,
-                            idxCert = idxCert,
-                            fCounterSigner = fCounterSigner,
-                            idxCounterSigner = idxCounterSigner,
-                            cStores = cStores,
-                            rghStores = rghStores,
-                            cPropSheetPages = cPropSheetPages,
-                            rgPropSheetPages = rgPropSheetPages,
-                            nStartPage = nStartPage
-                        };
+                            return new()
+                            {
+                                dwSize = dwSize,
+                                hwndParent = hwndParent,
+                                dwFlags = dwFlags,
+                                szTitle = Marshal.PtrToStringUni(szTitle),
+                                pCertContext = pCertContext,
+                                rgszPurposes = rgszPurposes,
+                                cPurposes = cPurposes,
+                                pCryptProviderData = pCryptProviderData,
+                                fpCryptProviderDataTrustedUsage = fpCryptProviderDataTrustedUsage,
+                                idxSigner = idxSigner,
+                                idxCert = idxCert,
+                                fCounterSigner = fCounterSigner,
+                                idxCounterSigner = idxCounterSigner,
+                                cStores = cStores,
+                                rghStores = rghStores,
+                                cPropSheetPages = cPropSheetPages,
+                                rgPropSheetPages = rgPropSheetPages,
+                                nStartPage = nStartPage
+                            };
+                        }
                     }
                 }
             }
@@ -161,7 +169,7 @@ internal static partial class Interop
 
                 public static void Free(Native native) => native.FreeNative();
 
-                internal unsafe struct Native
+                internal struct Native
                 {
                     private uint dwSize;
                     private IntPtr hwndParent;
@@ -202,43 +210,53 @@ internal static partial class Interop
 
                     public void FreeNative()
                     {
-                        Marshal.FreeCoTaskMem(szTitle);
-                        Marshal.FreeCoTaskMem(szDisplayString);
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeCoTaskMem(szTitle);
+                            Marshal.FreeCoTaskMem(szDisplayString);
+                        }
                     }
 
                     public CRYPTUI_SELECTCERTIFICATE_STRUCTW ToManaged()
                     {
-                        return new()
+                        // SAFETY: To be audited
+                        unsafe
                         {
-                            dwSize = dwSize,
-                            hwndParent = hwndParent,
-                            dwFlags = dwFlags,
-                            szTitle = Marshal.PtrToStringUni(szTitle),
-                            dwDontUseColumn = dwDontUseColumn,
-                            szDisplayString = Marshal.PtrToStringUni(szDisplayString),
-                            pFilterCallback = pFilterCallback,
-                            pDisplayCallback = pDisplayCallback,
-                            pvCallbackData = pvCallbackData,
-                            cDisplayStores = cDisplayStores,
-                            rghDisplayStores = rghDisplayStores,
-                            cStores = cStores,
-                            rghStores = rghStores,
-                            cPropSheetPages = cPropSheetPages,
-                            rgPropSheetPages = rgPropSheetPages,
-                            hSelectedCertStore = hSelectedCertStore
-                        };
+                            return new()
+                            {
+                                dwSize = dwSize,
+                                hwndParent = hwndParent,
+                                dwFlags = dwFlags,
+                                szTitle = Marshal.PtrToStringUni(szTitle),
+                                dwDontUseColumn = dwDontUseColumn,
+                                szDisplayString = Marshal.PtrToStringUni(szDisplayString),
+                                pFilterCallback = pFilterCallback,
+                                pDisplayCallback = pDisplayCallback,
+                                pvCallbackData = pvCallbackData,
+                                cDisplayStores = cDisplayStores,
+                                rghDisplayStores = rghDisplayStores,
+                                cStores = cStores,
+                                rghStores = rghStores,
+                                cPropSheetPages = cPropSheetPages,
+                                rgPropSheetPages = rgPropSheetPages,
+                                hSelectedCertStore = hSelectedCertStore
+                            };
+                        }
                     }
                 }
             }
 #endif
         }
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.CryptUI, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        internal static partial bool CryptUIDlgViewCertificateW(
+        internal static unsafe partial bool CryptUIDlgViewCertificateW(
             in CRYPTUI_VIEWCERTIFICATE_STRUCTW ViewInfo, IntPtr pfPropertiesChanged);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.CryptUI, SetLastError = true)]
-        internal static partial SafeCertContextHandle CryptUIDlgSelectCertificateW(ref CRYPTUI_SELECTCERTIFICATE_STRUCTW csc);
+        internal static unsafe partial SafeCertContextHandle CryptUIDlgSelectCertificateW(ref CRYPTUI_SELECTCERTIFICATE_STRUCTW csc);
     }
 }

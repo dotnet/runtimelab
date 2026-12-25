@@ -36,7 +36,6 @@ namespace System.Reflection.Tests
         }
 
         [Fact]
-        [ActiveIssue("https://github.com/mono/mono/issues/15024", TestRuntimes.Mono)]
         public void Invoke_StaticConstructor_ThrowsMemberAccessException()
         {
             ConstructorInfo[] constructors = GetConstructors(typeof(ClassWithStaticConstructor));
@@ -138,7 +137,6 @@ namespace System.Reflection.Tests
         }
 
         [Fact]
-        [ActiveIssue("https://github.com/mono/mono/issues/15026", TestRuntimes.Mono)]
         public void Invoke_AbstractClass_ThrowsMemberAccessException()
         {
             ConstructorInfo[] constructors = GetConstructors(typeof(ConstructorInfoAbstractBase));
@@ -162,6 +160,22 @@ namespace System.Reflection.Tests
             obj = (StructWith1Constructor)Invoke(constructors[0], new object[] { 1, 2 });
             Assert.Equal(1, obj.x);
             Assert.Equal(2, obj.y);
+        }
+
+        [Fact]
+        public static void VerifyInnerException()
+        {
+            ConstructorInfo ctor = typeof(TestClassThatThrows).GetConstructor(Type.EmptyTypes)!;
+            TargetInvocationException ex = Assert.Throws<TargetInvocationException>(() => ctor.Invoke(null));
+            Assert.Contains("Here", ex.InnerException.ToString());
+        }
+
+        private class TestClassThatThrows
+        {
+            public TestClassThatThrows()
+            {
+                throw new Exception("Here");
+            }
         }
     }
 }

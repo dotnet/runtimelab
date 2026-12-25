@@ -117,13 +117,25 @@ namespace System.Text.Encodings.Web
             => _innerEncoder.GetIndexOfFirstCharToEncode(text);
 
         public override unsafe int FindFirstCharacterToEncode(char* text, int textLength)
-            => _innerEncoder.FindFirstCharacterToEncode(text, textLength);
+        {
+            // SAFETY: To be audited
+            unsafe
+            {
+                return _innerEncoder.FindFirstCharacterToEncode(text, textLength);
+            }
+        }
 
         public override int FindFirstCharacterToEncodeUtf8(ReadOnlySpan<byte> utf8Text)
             => _innerEncoder.GetIndexOfFirstByteToEncode(utf8Text);
 
         public override unsafe bool TryEncodeUnicodeScalar(int unicodeScalar, char* buffer, int bufferLength, out int numberOfCharactersWritten)
-            => _innerEncoder.TryEncodeUnicodeScalar(unicodeScalar, buffer, bufferLength, out numberOfCharactersWritten);
+        {
+            // SAFETY: To be audited
+            unsafe
+            {
+                return _innerEncoder.TryEncodeUnicodeScalar(unicodeScalar, buffer, bufferLength, out numberOfCharactersWritten);
+            }
+        }
 
         public override bool WillEncode(int unicodeScalar)
             => !_innerEncoder.IsScalarValueAllowed(new Rune(unicodeScalar));
@@ -143,22 +155,22 @@ namespace System.Text.Encodings.Web
             {
                 uint utf8lsb = (uint)UnicodeHelpers.GetUtf8RepresentationForScalarValue((uint)value.Value);
 
-                if (!SpanUtility.IsValidIndex(destination, 2)) { goto OutOfSpace; }
+                if ((uint)destination.Length <= 2) { goto OutOfSpace; }
                 destination[0] = (byte)'%';
                 HexConverter.ToBytesBuffer((byte)utf8lsb, destination, startingIndex: 1);
                 if ((utf8lsb >>= 8) == 0) { return 3; } // "%XX"
 
-                if (!SpanUtility.IsValidIndex(destination, 5)) { goto OutOfSpace; }
+                if ((uint)destination.Length <= 5) { goto OutOfSpace; }
                 destination[3] = (byte)'%';
                 HexConverter.ToBytesBuffer((byte)utf8lsb, destination, startingIndex: 4);
                 if ((utf8lsb >>= 8) == 0) { return 6; } // "%XX%YY"
 
-                if (!SpanUtility.IsValidIndex(destination, 8)) { goto OutOfSpace; }
+                if ((uint)destination.Length <= 8) { goto OutOfSpace; }
                 destination[6] = (byte)'%';
                 HexConverter.ToBytesBuffer((byte)utf8lsb, destination, startingIndex: 7);
                 if ((utf8lsb >>= 8) == 0) { return 9; } // "%XX%YY%ZZ"
 
-                if (!SpanUtility.IsValidIndex(destination, 11)) { goto OutOfSpace; }
+                if ((uint)destination.Length <= 11) { goto OutOfSpace; }
                 destination[9] = (byte)'%';
                 HexConverter.ToBytesBuffer((byte)utf8lsb, destination, startingIndex: 10);
                 return 12;  // "%XX%YY%ZZ%WW"
@@ -172,22 +184,22 @@ namespace System.Text.Encodings.Web
             {
                 uint utf8lsb = (uint)UnicodeHelpers.GetUtf8RepresentationForScalarValue((uint)value.Value);
 
-                if (!SpanUtility.IsValidIndex(destination, 2)) { goto OutOfSpace; }
+                if ((uint)destination.Length <= 2) { goto OutOfSpace; }
                 destination[0] = '%';
                 HexConverter.ToCharsBuffer((byte)utf8lsb, destination, startingIndex: 1);
                 if ((utf8lsb >>= 8) == 0) { return 3; } // "%XX"
 
-                if (!SpanUtility.IsValidIndex(destination, 5)) { goto OutOfSpace; }
+                if ((uint)destination.Length <= 5) { goto OutOfSpace; }
                 destination[3] = '%';
                 HexConverter.ToCharsBuffer((byte)utf8lsb, destination, startingIndex: 4);
                 if ((utf8lsb >>= 8) == 0) { return 6; } // "%XX%YY"
 
-                if (!SpanUtility.IsValidIndex(destination, 8)) { goto OutOfSpace; }
+                if ((uint)destination.Length <= 8) { goto OutOfSpace; }
                 destination[6] = '%';
                 HexConverter.ToCharsBuffer((byte)utf8lsb, destination, startingIndex: 7);
                 if ((utf8lsb >>= 8) == 0) { return 9; } // "%XX%YY%ZZ"
 
-                if (!SpanUtility.IsValidIndex(destination, 11)) { goto OutOfSpace; }
+                if ((uint)destination.Length <= 11) { goto OutOfSpace; }
                 destination[9] = '%';
                 HexConverter.ToCharsBuffer((byte)utf8lsb, destination, startingIndex: 10);
                 return 12;  // "%XX%YY%ZZ%WW"

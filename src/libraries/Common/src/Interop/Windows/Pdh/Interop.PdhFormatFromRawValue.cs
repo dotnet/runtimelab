@@ -7,8 +7,9 @@ internal static partial class Interop
 {
     internal static partial class Pdh
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Pdh)]
-        public static partial int PdhFormatFromRawValue(
+        public static unsafe partial int PdhFormatFromRawValue(
             uint dwCounterType,
             uint dwFormat,
             ref long pTimeBase,

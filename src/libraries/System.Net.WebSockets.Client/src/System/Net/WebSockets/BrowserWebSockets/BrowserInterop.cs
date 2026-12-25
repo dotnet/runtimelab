@@ -26,12 +26,12 @@ namespace System.Net.WebSockets
             {
                 return null;
             }
-            if (!webSocket.HasProperty("close_status"))
+            if (!webSocket.HasProperty("closeStatus"))
             {
                 return null;
             }
 
-            int status = webSocket.GetPropertyAsInt32("close_status");
+            int status = webSocket.GetPropertyAsInt32("closeStatus");
             return (WebSocketCloseStatus)status;
         }
 
@@ -42,7 +42,7 @@ namespace System.Net.WebSockets
                 return null;
             }
 
-            string? description = webSocket.GetPropertyAsString("close_status_description");
+            string? description = webSocket.GetPropertyAsString("closeStatusDescription");
             return description;
         }
 
@@ -56,29 +56,33 @@ namespace System.Net.WebSockets
             return BrowserInterop.WebSocketGetState(webSocket);
         }
 
-        [JSImport("INTERNAL.ws_get_state")]
+        [JSImport("INTERNAL.wsGetState")]
         public static partial int WebSocketGetState(
             JSObject webSocket);
 
-        [JSImport("INTERNAL.ws_wasm_create")]
+        [JSImport("INTERNAL.wsCreate")]
         public static partial JSObject WebSocketCreate(
             string uri,
             string?[]? subProtocols,
             IntPtr responseStatusPtr);
 
-        public static unsafe JSObject UnsafeCreate(
+        public static JSObject UnsafeCreate(
             string uri,
             string?[]? subProtocols,
             MemoryHandle responseHandle)
         {
-            return WebSocketCreate(uri, subProtocols, (IntPtr)responseHandle.Pointer);
+            // SAFETY: To be audited
+            unsafe
+            {
+                return WebSocketCreate(uri, subProtocols, (IntPtr)responseHandle.Pointer);
+            }
         }
 
-        [JSImport("INTERNAL.ws_wasm_open")]
+        [JSImport("INTERNAL.wsOpen")]
         public static partial Task WebSocketOpen(
             JSObject webSocket);
 
-        [JSImport("INTERNAL.ws_wasm_send")]
+        [JSImport("INTERNAL.wsSend")]
         public static partial Task? WebSocketSend(
             JSObject webSocket,
             IntPtr bufferPtr,
@@ -86,30 +90,38 @@ namespace System.Net.WebSockets
             int messageType,
             bool endOfMessage);
 
-        public static unsafe Task? UnsafeSend(JSObject jsWs, MemoryHandle pinBuffer, int length, WebSocketMessageType messageType, bool endOfMessage)
+        public static Task? UnsafeSend(JSObject jsWs, MemoryHandle pinBuffer, int length, WebSocketMessageType messageType, bool endOfMessage)
         {
-            return WebSocketSend(jsWs, (IntPtr)pinBuffer.Pointer, length, (int)messageType, endOfMessage);
+            // SAFETY: To be audited
+            unsafe
+            {
+                return WebSocketSend(jsWs, (IntPtr)pinBuffer.Pointer, length, (int)messageType, endOfMessage);
+            }
         }
 
-        [JSImport("INTERNAL.ws_wasm_receive")]
+        [JSImport("INTERNAL.wsReceive")]
         public static partial Task? WebSocketReceive(
             JSObject webSocket,
             IntPtr bufferPtr,
             int bufferLength);
 
-        public static unsafe Task? ReceiveUnsafe(JSObject jsWs, MemoryHandle pinBuffer, int length)
+        public static Task? ReceiveUnsafe(JSObject jsWs, MemoryHandle pinBuffer, int length)
         {
-            return WebSocketReceive(jsWs, (IntPtr)pinBuffer.Pointer, length);
+            // SAFETY: To be audited
+            unsafe
+            {
+                return WebSocketReceive(jsWs, (IntPtr)pinBuffer.Pointer, length);
+            }
         }
 
-        [JSImport("INTERNAL.ws_wasm_close")]
+        [JSImport("INTERNAL.wsClose")]
         public static partial Task? WebSocketClose(
             JSObject webSocket,
             int code,
             string? reason,
             bool waitForCloseReceived);
 
-        [JSImport("INTERNAL.ws_wasm_abort")]
+        [JSImport("INTERNAL.wsAbort")]
         public static partial void WebSocketAbort(
             JSObject webSocket);
 

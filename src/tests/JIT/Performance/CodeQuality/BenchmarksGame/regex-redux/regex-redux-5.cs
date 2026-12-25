@@ -7,8 +7,9 @@
 // Best-scoring C# .NET Core version as of 2017-09-01
 
 /* The Computer Language Benchmarks Game
+using TestLibrary;
    http://benchmarksgame.alioth.debian.org/
- 
+
    Regex-Redux by Josh Goldfoot
    order variants by execution time by Anthony Lloyd
 */
@@ -18,6 +19,7 @@ using System.IO;
 using System.Threading.Tasks;
 using System.Text.RegularExpressions;
 using Xunit;
+using TestLibrary;
 
 namespace BenchmarksGame
 {
@@ -37,6 +39,9 @@ namespace BenchmarksGame
             return r + " " + c;
         }
 
+        [ActiveIssue("https://github.com/dotnet/runtime/issues/86772", TestPlatforms.Browser | TestPlatforms.iOS | TestPlatforms.tvOS | TestPlatforms.MacCatalyst)]
+        [ActiveIssue("https://github.com/dotnet/runtime/issues/41472", typeof(PlatformDetection), nameof(PlatformDetection.IsNotMultithreadingSupported))]
+        [ActiveIssue("https://github.com/dotnet/runtime/issues/54906", TestPlatforms.Android)]
         [Fact]
         public static int TestEntryPoint()
         {

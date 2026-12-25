@@ -1,11 +1,10 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
-//*****************************************************************************
-// MetaModel.h -- header file for compressed COM+ metadata.
-//
 
-//
 //*****************************************************************************
+// MetaModel.h -- header file for compressed CLR metadata.
+//*****************************************************************************
+
 #ifndef _METAMODEL_H_
 #define _METAMODEL_H_
 
@@ -16,16 +15,13 @@
 #include <cor.h>
 #include <stgpool.h>
 #include <metamodelpub.h>
+#include "cdacdata.h"
 
 #include "../datablob.h"
 #include "../debug_metadata.h"
 
 #include<minipal/utils.h>
 
-#ifdef FEATURE_METADATA_EMIT_PORTABLE_PDB
-#include "portablepdbmdds.h"
-#include "portablepdbmdi.h"
-#endif
 
 #define ALLOCATED_MEMORY_MARKER 0xff
 
@@ -39,11 +35,6 @@
 
 #define METAMODEL_MAJOR_VER 2
 #define METAMODEL_MINOR_VER 0
-
-// Metadata version number up through Whidbey Beta2
-#define METAMODEL_MAJOR_VER_B1 1
-#define METAMODEL_MINOR_VER_B1 1
-
 
 typedef enum MetadataVersion
 {
@@ -256,7 +247,8 @@ public:
 
         DELTA_ONLY      =   0x20,       // If set, only deltas were persisted.
         EXTRA_DATA      =   0x40,       // If set, schema persists an extra 4 bytes of data.
-        HAS_DELETE      =   0x80,       // If set, this metadata can contain _Delete tokens.
+        HAS_DELETE      =   0x80,       // No longer in use; reserved. Historically indicated that the metadata could contain
+                                        // _Deleted records. The runtime ignores it; System.Reflection.Metadata still sets it on EnC deltas.
     };
 
     uint64_t    m_maskvalid;            // Bit mask of present table counts.
@@ -285,7 +277,7 @@ public:
 private:
     FORCEINLINE uint64_t BIT(ULONG ixBit)
     {   _ASSERTE(ixBit < (sizeof(int64_t)*CHAR_BIT));
-        return UI64(1) << ixBit; }
+        return 1ULL << ixBit; }
 
 };
 
@@ -404,10 +396,12 @@ public:
 //     To make that happen would be a substantial refactoring job as RegMeta
 //     always embeds CMiniMdRW even when it was opened for ReadOnly.
 //*****************************************************************************
+class DacDbiInterfaceImpl;
 class CMiniMdBase : public IMetaModelCommonRO
 {
 
-    friend class VerifyLayoutsMD; // verifies class layout doesn't accidentally change
+    friend struct ::cdac_data<CMiniMdBase>;
+    friend class ::DacDbiInterfaceImpl;
 
 public:
     CMiniMdBase();
@@ -435,14 +429,6 @@ public:
         CMiniColDef sColumn,            // the column def containing search value
         ULONG       ulTarget,           // target for search
         RID        *pRid) = 0;
-
-    // Search for a custom value with a given type.
-    __checkReturn
-    HRESULT FindCustomAttributeFor(// RID of custom value, or 0.
-        RID         rid,                // The object's rid.
-        mdToken     tkOjb,              // The object's type.
-        mdToken     tkType,             // Type of custom value.
-        RID        *pFoundRid);
 
     // Search for the specified Column Definition array in the global cache
     BOOL FindSharedColDefs(// TRUE if we found a match in the global cache and updated pTable, FALSE otherwise
@@ -530,23 +516,6 @@ public:
         return m_fVerifiedByTrustedSource && CommonIsRo();
     }
 
-    void SetVerifiedByTrustedSource(BOOL fVerifiedByTrustedSource)
-    {
-        m_fVerifiedByTrustedSource = fVerifiedByTrustedSource;
-    }
-
-    STDMETHODIMP GetRvaOffsetData(// S_OK or error
-        DWORD   *pFirstMethodRvaOffset,     // [OUT] Offset (from start of metadata) to the first RVA field in MethodDef table.
-        DWORD   *pMethodDefRecordSize,      // [OUT] Size of each record in MethodDef table.
-        DWORD   *pMethodDefCount,           // [OUT] Number of records in MethodDef table.
-        DWORD   *pFirstFieldRvaOffset,      // [OUT] Offset (from start of metadata) to the first RVA field in FieldRVA table.
-        DWORD   *pFieldRvaRecordSize,       // [OUT] Size of each record in FieldRVA table.
-        DWORD   *pFieldRvaCount)            // [OUT] Number of records in FieldRVA table.
-    {
-        _ASSERTE("Not implemented");
-        return E_NOTIMPL;
-    }
-
     //*****************************************************************************
     // Some of the tables need coded tokens, not just rids (ie, the column can
     //  refer to more than one other table).  Code the tokens into as few bits
@@ -593,7 +562,7 @@ protected:
     ULONG       m_iBlobsMask;
 
     __checkReturn
-    HRESULT SchemaPopulate(const void *pvData, ULONG cbData, ULONG *pcbUsed);
+    HRESULT SchemaPopulate(const void *pvData, ULONG cbData, ULONG *pcbUsed, bool fIsDelta = false);
     __checkReturn
     HRESULT SchemaPopulate(const CMiniMdBase &that);
     __checkReturn
@@ -607,6 +576,13 @@ protected:
 private:
 
     BOOL UsesAllocatedMemory(CMiniColDef* pCols);
+};
+
+template<>
+struct cdac_data<CMiniMdBase>
+{
+    static constexpr size_t Schema = offsetof(CMiniMdBase, m_Schema);
+    static constexpr size_t TableCount = offsetof(CMiniMdBase, m_TblCount);
 };
 
 
@@ -1576,9 +1552,6 @@ public:
 #undef MiniMdTable
 #define MiniMdTable(tbl) ULONG getCount##tbl##s() { return _TBLCNT(tbl); }
     MiniMdTables();
-#ifdef FEATURE_METADATA_EMIT_PORTABLE_PDB
-    PortablePdbMiniMdTables();
-#endif
     // macro misspells some names.
     ULONG getCountProperties() {return getCountPropertys();}
     ULONG getCountMethodSemantics() {return getCountMethodSemanticss();}
@@ -1591,9 +1564,6 @@ public:
 #define MiniMdTable(tbl) __checkReturn HRESULT Get##tbl##Record(RID rid, tbl##Rec **ppRecord) { \
         return getRow(TBL_##tbl, rid, reinterpret_cast<void **>(ppRecord)); }
     MiniMdTables();
-#ifdef FEATURE_METADATA_EMIT_PORTABLE_PDB
-    PortablePdbMiniMdTables();
-#endif
 
     //*************************************************************************
     // These are specialized searching functions.  Mostly generic (ie, find
@@ -1998,9 +1968,8 @@ public:
 
     BOOL SupportsGenerics()
     {
-        // Only 2.0 of the metadata (and 1.1) support generics
-        return (m_Schema.m_major >= METAMODEL_MAJOR_VER_V2_0 ||
-                (m_Schema.m_major == METAMODEL_MAJOR_VER_B1 && m_Schema.m_minor == METAMODEL_MINOR_VER_B1));
+        // Only 2.0 of the metadata support generics
+        return (m_Schema.m_major >= METAMODEL_MAJOR_VER_V2_0);
     }// SupportGenerics
 
     protected:

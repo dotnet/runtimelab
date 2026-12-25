@@ -26,6 +26,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 
+using Internal.Reflection.Core.Execution;
 using Internal.Runtime.CompilerHelpers;
 using Internal.Runtime.CompilerServices;
 
@@ -70,6 +71,20 @@ namespace Internal.Runtime.Augments
             return RuntimeImports.RhNewObject(typeHandle.ToMethodTable());
         }
 
+        internal static void EnsureMethodTableSafeToAllocate(MethodTable* mt)
+        {
+            // We might be dealing with a "necessary" MethodTable (in the ILCompiler terms).
+            // This MethodTable is okay for casting, but must not be allocated on the GC heap.
+            Debug.Assert(MethodTable.Of<object>()->NumVtableSlots > 0);
+            if (mt->NumVtableSlots == 0)
+            {
+                // This is a type without a vtable or GCDesc. We must not allow creating an instance of it
+                throw ReflectionCoreExecution.ExecutionEnvironment.CreateMissingMetadataException(Type.GetTypeFromMethodTable(mt));
+            }
+            // Paranoid check: not-meant-for-GC-heap types should be reliably identifiable by empty vtable.
+            Debug.Assert(!mt->ContainsGCPointers || RuntimeImports.RhGetGCDescSize(mt) != 0);
+        }
+
         //
         // Perform the equivalent of a "newarr" The resulting array is zero-initialized.
         //
@@ -77,7 +92,12 @@ namespace Internal.Runtime.Augments
         {
             // Don't make the easy mistake of passing in the element MethodTable rather than the "array of element" MethodTable.
             Debug.Assert(typeHandleForArrayType.ToMethodTable()->IsSzArray);
-            return RuntimeImports.RhNewArray(typeHandleForArrayType.ToMethodTable(), count);
+
+            MethodTable* mt = typeHandleForArrayType.ToMethodTable();
+
+            EnsureMethodTableSafeToAllocate(mt);
+
+            return RuntimeImports.RhNewArray(mt, count);
         }
 
         //
@@ -109,7 +129,7 @@ namespace Internal.Runtime.Augments
                 // We just checked above that all lower bounds are zero. In that case, we should actually allocate
                 // a new SzArray instead.
                 Type elementType = Type.GetTypeFromHandle(new RuntimeTypeHandle(typeHandleForArrayType.ToMethodTable()->RelatedParameterType))!;
-                return RuntimeImports.RhNewArray(elementType.MakeArrayType().TypeHandle.ToMethodTable(), lengths[0]);
+                return NewArray(elementType.MakeArrayType().TypeHandle, lengths[0]);
             }
 
             // Create a local copy of the lengths that cannot be modified by the caller
@@ -148,7 +168,7 @@ namespace Internal.Runtime.Augments
 
         public static IntPtr GetAllocateObjectHelperForType(RuntimeTypeHandle type)
         {
-            return RuntimeImports.RhGetRuntimeHelperForType(type.ToMethodTable(), RuntimeHelperKind.AllocateObject);
+            return RuntimeImports.RhGetNewObjectHelper(type.ToMethodTable());
         }
 
         public static IntPtr GetFallbackDefaultConstructor()
@@ -216,7 +236,7 @@ namespace Internal.Runtime.Augments
 
         public static unsafe object LoadValueTypeField(IntPtr address, RuntimeTypeHandle fieldType)
         {
-            return RuntimeImports.RhBox(fieldType.ToMethodTable(), ref *(byte*)address);
+            return RuntimeExports.RhBox(fieldType.ToMethodTable(), ref *(byte*)address);
         }
 
         public static unsafe object LoadPointerTypeField(IntPtr address, RuntimeTypeHandle fieldType)
@@ -236,7 +256,7 @@ namespace Internal.Runtime.Augments
         public static unsafe object LoadValueTypeField(object obj, int fieldOffset, RuntimeTypeHandle fieldType)
         {
             ref byte address = ref Unsafe.AddByteOffset(ref obj.GetRawData(), new IntPtr(fieldOffset - ObjectHeaderSize));
-            return RuntimeImports.RhBox(fieldType.ToMethodTable(), ref address);
+            return RuntimeExports.RhBox(fieldType.ToMethodTable(), ref address);
         }
 
         public static unsafe object LoadPointerTypeField(object obj, int fieldOffset, RuntimeTypeHandle fieldType)
@@ -244,7 +264,7 @@ namespace Internal.Runtime.Augments
             ref byte address = ref Unsafe.AddByteOffset(ref obj.GetRawData(), new IntPtr(fieldOffset - ObjectHeaderSize));
 
             if (fieldType.ToMethodTable()->IsFunctionPointer)
-                return RuntimeImports.RhBox(MethodTable.Of<IntPtr>(), ref address);
+                return RuntimeExports.RhBox(MethodTable.Of<IntPtr>(), ref address);
 
             return ReflectionPointer.Box((void*)Unsafe.As<byte, IntPtr>(ref address), Type.GetTypeFromHandle(fieldType));
         }
@@ -285,7 +305,7 @@ namespace Internal.Runtime.Augments
             Debug.Assert(TypedReference.TargetTypeToken(typedReference).ToMethodTable()->IsValueType);
             Debug.Assert(fieldTypeHandle.ToMethodTable()->IsValueType);
 
-            return RuntimeImports.RhBox(fieldTypeHandle.ToMethodTable(), ref Unsafe.Add<byte>(ref typedReference.Value, fieldOffset));
+            return RuntimeExports.RhBox(fieldTypeHandle.ToMethodTable(), ref Unsafe.Add<byte>(ref typedReference.Value, fieldOffset));
         }
 
         [CLSCompliant(false)]
@@ -316,6 +336,7 @@ namespace Internal.Runtime.Augments
             return ReflectionPointer.Box((void*)ptrValue, Type.GetTypeFromHandle(fieldTypeHandle));
         }
 
+#if FEATURE_MULTITHREADING
         public static unsafe object GetThreadStaticBase(IntPtr cookie)
         {
             return ThreadStatics.GetThreadStaticBaseForType(*(TypeManagerSlot**)cookie, (int)*((IntPtr*)(cookie) + 1));
@@ -326,6 +347,7 @@ namespace Internal.Runtime.Augments
             RuntimeImports.RhGetModuleSection(typeManager, ReadyToRunSectionType.ThreadStaticRegion, out int length);
             return length / IntPtr.Size;
         }
+#endif
 
         public static unsafe int ObjectHeaderSize => sizeof(ObjHeader);
 
@@ -333,38 +355,6 @@ namespace Internal.Runtime.Augments
         {
             StaticClassConstructionContext* context = (StaticClassConstructionContext*)staticClassConstructionContext;
             ClassConstructorRunner.EnsureClassConstructorRun(context);
-        }
-
-        public static Type GetEnumUnderlyingType(RuntimeTypeHandle enumTypeHandle)
-        {
-            Debug.Assert(enumTypeHandle.ToMethodTable()->IsEnum);
-
-            EETypeElementType elementType = enumTypeHandle.ToMethodTable()->ElementType;
-            switch (elementType)
-            {
-                case EETypeElementType.Boolean:
-                    return typeof(bool);
-                case EETypeElementType.Char:
-                    return typeof(char);
-                case EETypeElementType.SByte:
-                    return typeof(sbyte);
-                case EETypeElementType.Byte:
-                    return typeof(byte);
-                case EETypeElementType.Int16:
-                    return typeof(short);
-                case EETypeElementType.UInt16:
-                    return typeof(ushort);
-                case EETypeElementType.Int32:
-                    return typeof(int);
-                case EETypeElementType.UInt32:
-                    return typeof(uint);
-                case EETypeElementType.Int64:
-                    return typeof(long);
-                case EETypeElementType.UInt64:
-                    return typeof(ulong);
-                default:
-                    throw new NotSupportedException();
-            }
         }
 
         public static RuntimeTypeHandle GetRelatedParameterTypeHandle(RuntimeTypeHandle parameterTypeHandle)
@@ -391,7 +381,7 @@ namespace Internal.Runtime.Augments
 
         public static unsafe object Box(RuntimeTypeHandle type, IntPtr address)
         {
-            return RuntimeImports.RhBox(type.ToMethodTable(), ref *(byte*)address);
+            return RuntimeExports.RhBox(type.ToMethodTable(), ref *(byte*)address);
         }
 
         //==============================================================================================
@@ -454,16 +444,8 @@ namespace Internal.Runtime.Augments
             return new RuntimeTypeHandle(typeHandle.ToMethodTable()->InterfaceMap[index]);
         }
 
-        public static IntPtr NewInterfaceDispatchCell(RuntimeTypeHandle interfaceTypeHandle, int slotNumber)
-        {
-            IntPtr cell = RuntimeImports.RhNewInterfaceDispatchCell(interfaceTypeHandle.ToMethodTable(), slotNumber);
-            if (cell == IntPtr.Zero)
-                throw new OutOfMemoryException();
-            return cell;
-        }
-
         [Intrinsic]
-        public static RuntimeTypeHandle GetCanonType(CanonTypeKind kind)
+        public static RuntimeTypeHandle GetCanonType()
         {
             // Compiler needs to expand this. This is not expressible in IL.
             throw new NotSupportedException();
@@ -525,6 +507,11 @@ namespace Internal.Runtime.Augments
             else
                 genericContext = default;
             return result;
+        }
+
+        public static unsafe IntPtr ResolveDispatchOnType(RuntimeTypeHandle instanceType, RuntimeTypeHandle interfaceType, int slot)
+        {
+            return RuntimeImports.RhResolveDispatchOnType(instanceType.ToMethodTable(), interfaceType.ToMethodTable(), checked((ushort)slot));
         }
 
         public static bool IsUnmanagedPointerType(RuntimeTypeHandle typeHandle)
@@ -589,6 +576,11 @@ namespace Internal.Runtime.Augments
             return InvokeUtils.CheckArgument(srcObject, dstType.ToMethodTable(), InvokeUtils.CheckArgumentSemantics.DynamicInvoke, binderBundle);
         }
 
+        public static object CheckArgument(object srcObject, RuntimeTypeHandle dstType, BinderBundle? binderBundle, out bool copyBack)
+        {
+            return InvokeUtils.CheckArgument(srcObject, dstType.ToMethodTable(), InvokeUtils.CheckArgumentSemantics.DynamicInvoke, binderBundle, out copyBack);
+        }
+
         // FieldInfo.SetValueDirect() has a completely different set of rules on how to coerce the argument from
         // the other Reflection api.
         public static object CheckArgumentForDirectFieldAccess(object srcObject, RuntimeTypeHandle dstType)
@@ -626,30 +618,40 @@ namespace Internal.Runtime.Augments
             moduleBase = RuntimeImports.RhGetOSModuleFromPointer(ip);
             if (moduleBase == IntPtr.Zero)
                 return null;
-#if TARGET_UNIX
+#if TARGET_WINDOWS
+            char* pModuleName;
+            int numChars = RuntimeImports.RhGetModuleFileName(moduleBase, out pModuleName);
+            string modulePath = new string(pModuleName, 0, numChars);
+#else
             // RhGetModuleFileName on Unix calls dladdr that accepts any ip. Avoid the redundant lookup
             // and pass the ip into RhGetModuleFileName directly. Also, older versions of Musl have a bug
             // that leads to crash with the redundant lookup.
             byte* pModuleNameUtf8;
             int numUtf8Chars = RuntimeImports.RhGetModuleFileName(ip, out pModuleNameUtf8);
             string modulePath = System.Text.Encoding.UTF8.GetString(pModuleNameUtf8, numUtf8Chars);
-#else // TARGET_UNIX
-            char* pModuleName;
-            int numChars = RuntimeImports.RhGetModuleFileName(moduleBase, out pModuleName);
-            string modulePath = new string(pModuleName, 0, numChars);
-#endif // TARGET_UNIX
+#endif
             return modulePath;
         }
 
-        // if functionPointer points at an import or unboxing stub, find the target of the stub
-        public static IntPtr GetCodeTarget(IntPtr functionPointer)
-        {
-            return RuntimeImports.RhGetCodeTarget(functionPointer);
-        }
+        // Resolve wrapper stubs, optionally including unboxing stubs that supply an instantiation argument.
+        // Return the original pointer if no matching wrapper is found.
+        public static IntPtr GetTargetOfWrapperStub(IntPtr functionPointer, bool includeInstantiatingStubs)
+            => GetTargetOfWrapperStub(functionPointer, includeInstantiatingStubs, out _);
 
-        public static IntPtr GetTargetOfUnboxingAndInstantiatingStub(IntPtr functionPointer)
+        public static IntPtr GetTargetOfWrapperStub(IntPtr functionPointer, bool includeInstantiatingStubs, out bool isInstantiatingStub)
         {
-            return RuntimeImports.RhGetTargetOfUnboxingAndInstantiatingStub(functionPointer);
+#if TARGET_WASMARCH
+            return UnboxingStubMap.GetTarget(functionPointer, includeInstantiatingStubs, out isInstantiatingStub);
+#else
+            isInstantiatingStub = false;
+            IntPtr target = RuntimeImports.RhGetCodeTarget(functionPointer);
+            if (target != functionPointer || !includeInstantiatingStubs)
+                return target;
+
+            target = RuntimeImports.RhGetTargetOfUnboxingAndInstantiatingStub(functionPointer);
+            isInstantiatingStub = target != IntPtr.Zero;
+            return isInstantiatingStub ? target : functionPointer;
+#endif
         }
 
         //==============================================================================================
@@ -674,35 +676,16 @@ namespace Internal.Runtime.Augments
             }
         }
 
-        public static string TryGetMethodDisplayStringFromIp(IntPtr ip)
-        {
-            StackTraceMetadataCallbacks callbacks = StackTraceCallbacksIfAvailable;
-            if (callbacks == null)
-                return null;
-
-            ip = RuntimeImports.RhFindMethodStartAddress(ip);
-            if (ip == IntPtr.Zero)
-                return null;
-
-            return callbacks.TryGetMethodNameFromStartAddress(ip, out _);
-        }
-
         private static TypeLoaderCallbacks s_typeLoaderCallbacks;
 
-        public static object CreateThunksHeap(IntPtr commonStubAddress)
+        public static object CreateThunksHeap()
         {
-            object? newHeap = ThunksHeap.CreateThunksHeap(commonStubAddress);
-            if (newHeap == null)
-                throw new OutOfMemoryException();
-            return newHeap;
+            return ThunksHeap.CreateThunksHeap();
         }
 
         public static IntPtr AllocateThunk(object thunksHeap)
         {
-            IntPtr newThunk = ((ThunksHeap)thunksHeap).AllocateThunk();
-            if (newThunk == IntPtr.Zero)
-                throw new OutOfMemoryException();
-            return newThunk;
+            return ((ThunksHeap)thunksHeap).AllocateThunk();
         }
 
         public static void FreeThunk(object thunksHeap, IntPtr thunkAddress)
@@ -722,12 +705,12 @@ namespace Internal.Runtime.Augments
 
         public static IntPtr RhHandleAlloc(object value, GCHandleType type)
         {
-            return RuntimeImports.RhHandleAlloc(value, type);
+            return GCHandle.AllocHandle(value, type);
         }
 
         public static void RhHandleFree(IntPtr handle)
         {
-            RuntimeImports.RhHandleFree(handle);
+            GCHandle.FreeHandle(handle);
         }
 
         public static void ThrowTypeLoadExceptionWithArgument(ExceptionStringID id, string className, string typeName, string messageArg)

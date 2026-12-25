@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
 using System.Text;
@@ -18,7 +19,6 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
     {
         private ConcurrentBag<(TypeDesc type, string reason)> _typeLoadValidationErrors = new ConcurrentBag<(TypeDesc type, string reason)>();
         private ConcurrentDictionary<TypeDesc, Task<bool>> _firstStageValidationChecks = new ConcurrentDictionary<TypeDesc, Task<bool>>();
-        private ConcurrentDictionary<TypeDesc, (TypeDesc dependendOnType, string reason)[]> _crossTypeValidationDependencies = new ConcurrentDictionary<TypeDesc, (TypeDesc dependendOnType, string reason)[]>();
         private ConcurrentQueue<Task<bool>> _tasksThatMustFinish = new ConcurrentQueue<Task<bool>>();
 
         private TypeValidationChecker() { }
@@ -26,7 +26,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
         private void LogErrors(Action<string> loggingFunction)
         {
             var typeLoadValidationErrors = _typeLoadValidationErrors.ToArray();
-            Array.Sort(typeLoadValidationErrors, (ValueTuple<TypeDesc, string> left, ValueTuple<TypeDesc, string> right) =>
+            Array.Sort(typeLoadValidationErrors, ((TypeDesc, string) left, (TypeDesc, string) right) =>
             {
                 return TypeSystemComparer.Instance.Compare(left.Item1, right.Item1);
             });
@@ -57,12 +57,12 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                 if (type is EcmaType ecmaType)
                     _tasksThatMustFinish.Enqueue(ValidateType(this, ecmaType));
             }
-            _tasksThatMustFinish.Enqueue(ValidateType(this, (EcmaType)module.GetGlobalModuleType()));
+            _tasksThatMustFinish.Enqueue(ValidateType(this, module.GetGlobalModuleType()));
 
             bool failAtEnd = false;
             while (_tasksThatMustFinish.TryDequeue(out var taskToComplete))
             {
-                if (!await taskToComplete)
+                if (!await taskToComplete.ConfigureAwait(false))
                     failAtEnd = true;
             }
 
@@ -72,7 +72,8 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                 // Spot check that the system module ALWAYS succeeds
                 if (failAtEnd)
                 {
-                    throw new InternalCompilerErrorException("System module failed to validate all types");
+                    throw new InternalCompilerErrorException("System module failed to validate all types:" + Environment.NewLine
+                        + string.Join(Environment.NewLine, _typeLoadValidationErrors.Select(e => e.type.ToString())));
                 }
             }
 #endif
@@ -83,7 +84,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
         public static async Task<(bool canSkipValidation, string[] reasonsWhyItFailed)> CanSkipValidation(EcmaModule module)
         {
             TypeValidationChecker checker = new TypeValidationChecker();
-            bool canSkipValidation = await checker.CanSkipValidationInstance(module);
+            bool canSkipValidation = await checker.CanSkipValidationInstance(module).ConfigureAwait(false);
             List<string> reasons = new List<string>();
             checker.LogErrors(reasons.Add);
             return (canSkipValidation, reasons.ToArray());
@@ -102,7 +103,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
         {
             Task<bool> ValidateTypeWorkerHelper(TypeDesc typeToCheckForSkipValidation)
             {
-                return ValidateTypeHelper(typeToCheckForSkipValidation.InstantiateSignature(type.Instantiation, new Instantiation()));
+                return ValidateTypeHelper(typeToCheckForSkipValidation.InstantiateSignature(type.Instantiation, default(Instantiation)));
             }
             // The runtime has a number of checks in the type loader which it will skip running if the SkipValidation flag is set
             // This function attempts to document all of them, and implement *some* of them.
@@ -116,7 +117,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                 // Validate that the base type is loadable
                 if (type.BaseType != null)
                 {
-                    if (!await ValidateTypeWorkerHelper(type.BaseType))
+                    if (!await ValidateTypeWorkerHelper(type.BaseType).ConfigureAwait(false))
                     {
                         AddTypeValidationError(type, "BaseType failed validation");
                         return false;
@@ -128,10 +129,22 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                 foreach (var interfaceType in type.RuntimeInterfaces)
                 {
                     // Validate that the all referenced interface types are loadable
-                    if (!await ValidateTypeWorkerHelper(interfaceType))
+                    if (!await ValidateTypeWorkerHelper(interfaceType).ConfigureAwait(false))
                     {
                         AddTypeValidationError(type, $"Interface type {interfaceType} failed validation");
                         return false;
+                    }
+
+                    if (!interfaceType.IsInterface)
+                    {
+                        AddTypeValidationError(type, $"Runtime interface {interfaceType} is not an interface");
+                        return false;
+                    }
+
+                    if (interfaceType.HasInstantiation)
+                    {
+                        // Interfaces behave covariantly
+                        ValidateVarianceInType(type.Instantiation, interfaceType, Internal.TypeSystem.GenericVariance.Covariant);
                     }
                 }
 
@@ -139,9 +152,9 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                 foreach (var field in type.GetFields())
                 {
                     // Validate that all fields on the type are both loadable
-                    if (!await ValidateTypeWorkerHelper(field.FieldType))
+                    if (!await ValidateTypeWorkerHelper(field.FieldType).ConfigureAwait(false))
                     {
-                        AddTypeValidationError(type, $"Field {field.Name}'s type failed validation");
+                        AddTypeValidationError(type, $"Field {field.GetName()}'s type failed validation");
                         return false;
                     }
 
@@ -151,7 +164,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                 // Per method rules
                 foreach (var methodDesc in type.GetMethods())
                 {
-                    var method = (EcmaMethod)methodDesc;
+                    var method = methodDesc;
                     var methodDef = method.MetadataReader.GetMethodDefinition(method.Handle);
                     // Validate that the validateTokenSig algorithm on all methods defined on the type
                     // The validateTokenSig algorithm simply validates the phyical structure of the signature. Getting a MethodSignature object is a more complete check
@@ -161,7 +174,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                     }
                     catch
                     {
-                        AddTypeValidationError(type, $"Signature could not be loaded for method {method.Name}");
+                        AddTypeValidationError(type, $"Signature could not be loaded for method {method.GetName()}");
                         return false;
                     }
 
@@ -215,7 +228,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                     {
                         if (methodDef.Attributes.HasFlag(MethodAttributes.RTSpecialName))
                         {
-                            if ((method.Name != ".cctor") && !method.Name.StartsWith("_VtblGap"))
+                            if (method.Name != ".cctor"u8 && !method.Name.StartsWith("_VtblGap"u8))
                             {
                                 AddTypeValidationError(type, $"Special name method {method} defined on interface");
                                 return false;
@@ -253,7 +266,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                         }
                     }
                     // validate that the global class cannot have instance methods
-                    if (type.EcmaModule.GetGlobalModuleType() == type && !methodDef.Attributes.HasFlag(MethodAttributes.Static))
+                    if (type.Module.GetGlobalModuleType() == type && !methodDef.Attributes.HasFlag(MethodAttributes.Static))
                     {
                         AddTypeValidationError(type, $"'{method}' is an instance method defined on the global <module> type");
                         return false;
@@ -293,14 +306,65 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                         AddTypeValidationError(type, $"'{method}' is an runtime-impl generic method");
                         return false;
                     }
-                    // Validate that generic variance is properly respected in method signatures -- UNIMPLEMENTED
-                    // Validate that there are no cyclical method constraints -- UNIMPLEMENTED
+
+
+                    // Validate that generic variance is properly respected in method signatures
+                    if (type.IsInterface && type.HasInstantiation && (method.IsVirtual || !method.Signature.IsStatic))
+                    {
+                        if (!ValidateVarianceInSignature(type.Instantiation, method.Signature, Internal.TypeSystem.GenericVariance.Covariant, Internal.TypeSystem.GenericVariance.Contravariant))
+                        {
+                            AddTypeValidationError(type, $"'{method}' has invalid variance in signature");
+                            return false;
+                        }
+                    }
+
+                    foreach (var genericParameterType in method.Instantiation)
+                    {
+                        foreach (var constraint in ((GenericParameterDesc)genericParameterType).TypeConstraints)
+                        {
+                            if (!ValidateVarianceInType(type.Instantiation, constraint, Internal.TypeSystem.GenericVariance.Contravariant))
+                            {
+                                AddTypeValidationError(type, $"'{method}' has invalid variance in generic parameter constraint {constraint} on type {genericParameterType}");
+                                return false;
+                            }
+                        }
+                    }
+
+                    if (!BoundedCheckForInstantiation(method.Instantiation))
+                    {
+                        AddTypeValidationError(type, $"'{method}' has cyclical generic parameter constraints");
+                        return false;
+                    }
                     // Validate that constraints are all acccessible to the method using them -- UNIMPLEMENTED
                 }
 
                 // Generic class special rules
                 // Validate that a generic class cannot be a ComImport class, or a ComEventInterface class -- UNIMPLEMENTED
-                // Validate that there are no cyclical class or method constraints, and that constraints are all acccessible to the type using them -- UNIMPLEMENTED
+                // A generic type's own parameter constraints have no variance restrictions (ECMA-335 II.9.7).
+
+                // Validate that generic variance is properly respected in interface signatures
+                if (type.HasInstantiation && type.IsInterface)
+                {
+                    foreach (var interfaceType in type.ExplicitlyImplementedInterfaces)
+                    {
+                        if (interfaceType.HasInstantiation)
+                        {
+                            // Interfaces behave covariantly
+                            if (!ValidateVarianceInType(type.Instantiation, interfaceType, Internal.TypeSystem.GenericVariance.Covariant))
+                            {
+                                AddTypeValidationError(type, $"'{type}' has invalid variance in in interface impl of {interfaceType}");
+                                return false;
+                            }
+                        }
+                    }
+                }
+
+                // Validate that there are no cyclical class or method constraints, and that constraints are all acccessible to the type using them
+                if (!BoundedCheckForInstantiation(type.Instantiation))
+                {
+                    AddTypeValidationError(type, $"'{type}' has cyclical generic parameter constraints");
+                    return false;
+                }
 
                 // Override rules
                 // Validate that each override results does not violate accessibility rules -- UNIMPLEMENTED
@@ -310,8 +374,8 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                 foreach (var methodImplHandle in typeDef.GetMethodImplementations())
                 {
                     var methodImpl = type.MetadataReader.GetMethodImplementation(methodImplHandle);
-                    var methodBody = type.EcmaModule.GetMethod(methodImpl.MethodBody);
-                    var methodDecl = type.EcmaModule.GetMethod(methodImpl.MethodDeclaration);
+                    var methodBody = type.Module.GetMethod(methodImpl.MethodBody);
+                    var methodDecl = type.Module.GetMethod(methodImpl.MethodDeclaration);
 
                     // Validate that all MethodImpls actually match signatures closely enough
                     if (!methodBody.Signature.ApplySubstitution(type.Instantiation).EquivalentWithCovariantReturnType(methodDecl.Signature.ApplySubstitution(type.Instantiation)))
@@ -419,40 +483,43 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                     }
                 }
 
-                foreach (var virtualMethod in type.EnumAllVirtualSlots())
+                if (!type.IsInterface)
                 {
-                    var implementationMethod = virtualMethodAlgorithm.FindVirtualFunctionTargetMethodOnObjectType(virtualMethod, type);
-
-                    if (implementationMethod != null)
+                    foreach (var virtualMethod in type.EnumAllVirtualSlots())
                     {
-                        // Validate that for every override involving generic methods that the generic method constraints are matching
-                        if (!CompareMethodConstraints(virtualMethod, implementationMethod))
-                        {
-                            AddTypeValidationError(type, $"Virtual method '{virtualMethod}' overridden by method '{implementationMethod}' which does not have matching generic constraints");
-                            return false;
-                        }
+                        var implementationMethod = virtualMethodAlgorithm.FindVirtualFunctionTargetMethodOnObjectType(virtualMethod, type);
 
-                        // Validate that if the decl method for the virtual is not on the immediate base type, that the intermediate type did not establish a
-                        // covariant return type which requires the implementation method to specify a more specific base type
-                        if ((virtualMethod.OwningType != type.BaseType) && (virtualMethod.OwningType != type) && (baseTypeVirtualMethodAlgorithm != null))
+                        if (implementationMethod != null)
                         {
-                            var implementationOnBaseType = baseTypeVirtualMethodAlgorithm.FindVirtualFunctionTargetMethodOnObjectType(virtualMethod, type.BaseType);
-                            if (!implementationMethod.Signature.ApplySubstitution(type.Instantiation).EquivalentWithCovariantReturnType(implementationOnBaseType.Signature.ApplySubstitution(type.Instantiation)))
+                            // Validate that for every override involving generic methods that the generic method constraints are matching
+                            if (!CompareMethodConstraints(virtualMethod, implementationMethod))
                             {
-                                AddTypeValidationError(type, $"Virtual method '{virtualMethod}' overridden by method '{implementationMethod}' does not satisfy the covariant return type introduced with '{implementationOnBaseType}'");
+                                AddTypeValidationError(type, $"Virtual method '{virtualMethod}' overridden by method '{implementationMethod}' which does not have matching generic constraints");
                                 return false;
                             }
-                        }
-                    }
 
-                    // Validate that all virtual static methods are actually implemented if the type is not abstract
-                    // Validate that all virtual instance methods are actually implemented if the type is not abstract
-                    if (!type.IsAbstract)
-                    {
-                        if (implementationMethod == null || implementationMethod.IsAbstract)
+                            // Validate that if the decl method for the virtual is not on the immediate base type, that the intermediate type did not establish a
+                            // covariant return type which requires the implementation method to specify a more specific base type
+                            if ((virtualMethod.OwningType != type.BaseType) && (virtualMethod.OwningType != type) && (baseTypeVirtualMethodAlgorithm != null))
+                            {
+                                var implementationOnBaseType = baseTypeVirtualMethodAlgorithm.FindVirtualFunctionTargetMethodOnObjectType(virtualMethod, type.BaseType);
+                                if (!implementationMethod.Signature.ApplySubstitution(type.Instantiation).EquivalentWithCovariantReturnType(implementationOnBaseType.Signature.ApplySubstitution(type.Instantiation)))
+                                {
+                                    AddTypeValidationError(type, $"Virtual method '{virtualMethod}' overridden by method '{implementationMethod}' does not satisfy the covariant return type introduced with '{implementationOnBaseType}'");
+                                    return false;
+                                }
+                            }
+                        }
+
+                        // Validate that all virtual static methods are actually implemented if the type is not abstract
+                        // Validate that all virtual instance methods are actually implemented if the type is not abstract
+                        if (!type.IsAbstract)
                         {
-                            AddTypeValidationError(type, $"Interface method '{virtualMethod}' does not have implementation");
-                            return false;
+                            if (implementationMethod == null || implementationMethod.IsAbstract)
+                            {
+                                AddTypeValidationError(type, $"Interface method '{virtualMethod}' does not have implementation");
+                                return false;
+                            }
                         }
                     }
                 }
@@ -496,7 +563,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                 HashSet<TypeDesc> constraintsOnDecl = new HashSet<TypeDesc>();
                 foreach (var constraint in parameterOfDecl.TypeConstraints)
                 {
-                    constraintsOnDecl.Add(constraint.InstantiateSignature(declMethod.OwningType.Instantiation, implMethod.Instantiation).InstantiateSignature(implMethod.OwningType.Instantiation, new Instantiation()));
+                    constraintsOnDecl.Add(constraint.InstantiateSignature(declMethod.OwningType.Instantiation, implMethod.Instantiation).InstantiateSignature(implMethod.OwningType.Instantiation, default(Instantiation)));
                 }
 
                 foreach (var constraint in parameterOfImpl.TypeConstraints)
@@ -570,13 +637,121 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
 
             async Task<bool> ValidateTypeHelperFunctionPointerType(FunctionPointerType functionPointerType)
             {
-                if (!await ValidateTypeHelper(functionPointerType.Signature.ReturnType))
+                if (!await ValidateTypeHelper(functionPointerType.Signature.ReturnType).ConfigureAwait(false))
                     return false;
                 foreach (var type in functionPointerType.Signature)
                 {
-                    if (!await ValidateTypeHelper(type))
+                    if (!await ValidateTypeHelper(type).ConfigureAwait(false))
                         return false;
                 }
+                return true;
+            }
+
+            static bool BoundedCheckForInstantiation(Instantiation instantiation)
+            {
+                foreach (var type in instantiation)
+                {
+                    Debug.Assert(type.IsGenericParameter);
+                    GenericParameterDesc genericParameter = (GenericParameterDesc)type;
+
+                    if (!BoundedCheckForType(genericParameter, instantiation.Length))
+                        return false;
+                }
+                return true;
+            }
+
+            static bool BoundedCheckForType(GenericParameterDesc genericParameter, int maxDepth)
+            {
+                if (maxDepth <= 0)
+                    return false;
+                foreach (var type in genericParameter.TypeConstraints)
+                {
+                    if (type is GenericParameterDesc possiblyCircularGenericParameter)
+                    {
+                        if (possiblyCircularGenericParameter.Kind == genericParameter.Kind)
+                        {
+                            if (!BoundedCheckForType(possiblyCircularGenericParameter, maxDepth - 1))
+                                return false;
+                        }
+                    }
+                }
+                return true;
+            }
+
+            static bool ValidateVarianceInSignature(Instantiation associatedTypeInstantiation, MethodSignature signature, Internal.TypeSystem.GenericVariance returnTypePosition, Internal.TypeSystem.GenericVariance argTypePosition)
+            {
+                for (int i = 0; i < signature.Length; i++)
+                {
+                    if (!ValidateVarianceInType(associatedTypeInstantiation, signature[i], argTypePosition))
+                        return false;
+                }
+
+                if (!ValidateVarianceInType(associatedTypeInstantiation, signature.ReturnType, returnTypePosition))
+                    return false;
+
+                return true;
+            }
+
+            static bool ValidateVarianceInType(Instantiation associatedTypeInstantiation, TypeDesc type, Internal.TypeSystem.GenericVariance position)
+            {
+                if (type is SignatureTypeVariable signatureTypeVar)
+                {
+                    GenericParameterDesc gp = (GenericParameterDesc)associatedTypeInstantiation[signatureTypeVar.Index];
+                    if (gp.Variance != Internal.TypeSystem.GenericVariance.None)
+                    {
+                        if (position != gp.Variance)
+                        {
+                            // Covariant and contravariant parameters can *only* appear in resp. covariant and contravariant positions
+                            return false;
+                        }
+                    }
+                }
+                else if (type is InstantiatedType instantiatedType)
+                {
+                    var typeDef = instantiatedType.GetTypeDefinition();
+                    if (typeDef.IsValueType || position == Internal.TypeSystem.GenericVariance.None)
+                    {
+                        // Value types and non-variant positions require all parameters to be non-variant
+                        foreach (TypeDesc instType in instantiatedType.Instantiation)
+                        {
+                            if (!ValidateVarianceInType(associatedTypeInstantiation, instType, Internal.TypeSystem.GenericVariance.None))
+                                return false;
+                        }
+                    }
+                    else
+                    {
+                        int index = 0;
+                        for (index = 0; index < typeDef.Instantiation.Length; index++)
+                        {
+                            Internal.TypeSystem.GenericVariance positionForParameter = ((GenericParameterDesc)typeDef.Instantiation[index]).Variance;
+                            // If the surrounding context is contravariant then we need to flip the variance of this parameter
+                            if (position == Internal.TypeSystem.GenericVariance.Contravariant)
+                            {
+                                if (positionForParameter == Internal.TypeSystem.GenericVariance.Covariant)
+                                    positionForParameter = Internal.TypeSystem.GenericVariance.Contravariant;
+                                else if (positionForParameter == Internal.TypeSystem.GenericVariance.Contravariant)
+                                    positionForParameter = Internal.TypeSystem.GenericVariance.Covariant;
+                                else
+                                    positionForParameter = Internal.TypeSystem.GenericVariance.None;
+                            }
+
+                            if (!ValidateVarianceInType(associatedTypeInstantiation, instantiatedType.Instantiation[index], positionForParameter))
+                                return false;
+                        }
+                    }
+                }
+                else if (type is ParameterizedType parameterizedType)
+                {
+                    // Arrays behave as covariant, byref and pointer types are non-variant
+                    if (!ValidateVarianceInType(associatedTypeInstantiation, parameterizedType.ParameterType, (parameterizedType.IsByRef || parameterizedType.IsPointer) ? Internal.TypeSystem.GenericVariance.None : position))
+                        return false;
+                }
+                else if (type is FunctionPointerType functionPointerType)
+                {
+                    if (!ValidateVarianceInSignature(associatedTypeInstantiation, functionPointerType.Signature, Internal.TypeSystem.GenericVariance.None, Internal.TypeSystem.GenericVariance.None))
+                        return false;
+                }
+
                 return true;
             }
         }

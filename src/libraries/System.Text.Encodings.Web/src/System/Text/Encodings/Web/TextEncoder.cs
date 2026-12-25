@@ -39,11 +39,15 @@ namespace System.Text.Encodings.Web
         public abstract unsafe bool TryEncodeUnicodeScalar(int unicodeScalar, char* buffer, int bufferLength, out int numberOfCharactersWritten);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private unsafe bool TryEncodeUnicodeScalar(uint unicodeScalar, Span<char> buffer, out int charsWritten)
+        private bool TryEncodeUnicodeScalar(uint unicodeScalar, Span<char> buffer, out int charsWritten)
         {
-            fixed (char* pBuffer = &MemoryMarshal.GetReference(buffer))
+            // SAFETY: To be audited
+            unsafe
             {
-                return TryEncodeUnicodeScalar((int)unicodeScalar, pBuffer, buffer.Length, out charsWritten);
+                fixed (char* pBuffer = &MemoryMarshal.GetReference(buffer))
+                {
+                    return TryEncodeUnicodeScalar((int)unicodeScalar, pBuffer, buffer.Length, out charsWritten);
+                }
             }
         }
 
@@ -73,7 +77,7 @@ namespace System.Text.Encodings.Web
                 uint utf8lsb = (uint)UnicodeHelpers.GetUtf8RepresentationForScalarValue((uint)nextScalarValue.Value);
                 do
                 {
-                    if (SpanUtility.IsValidIndex(utf8Destination, dstIdx))
+                    if ((uint)utf8Destination.Length > (uint)dstIdx)
                     {
                         utf8Destination[dstIdx++] = (byte)utf8lsb;
                     }
@@ -536,13 +540,17 @@ namespace System.Text.Encodings.Web
             ArrayPool<char>.Shared.Return(rentedArray);
         }
 
-        private protected virtual unsafe int FindFirstCharacterToEncode(ReadOnlySpan<char> text)
+        private protected virtual int FindFirstCharacterToEncode(ReadOnlySpan<char> text)
         {
             // Default implementation calls the unsafe overload
 
-            fixed (char* pText = &MemoryMarshal.GetReference(text))
+            // SAFETY: To be audited
+            unsafe
             {
-                return FindFirstCharacterToEncode(pText, text.Length);
+                fixed (char* pText = &MemoryMarshal.GetReference(text))
+                {
+                    return FindFirstCharacterToEncode(pText, text.Length);
+                }
             }
         }
 

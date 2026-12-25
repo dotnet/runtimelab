@@ -20,7 +20,6 @@ namespace System.Reflection.Emit
     {
         #region Data Members
         #region Fields need to be kept in order
-        // For Mono runtime its important to keep this declaration order in sync with MonoReflectionSymbolType struct in object-internals.h
         internal Type _baseType = null!;
         internal TypeKind _typeKind;
         internal int _rank;        // count of dimension
@@ -259,7 +258,11 @@ namespace System.Reflection.Emit
 
         public override bool IsTypeDefinition => false;
 
+        public override bool IsByRefLike => false;
+
         public override bool IsSZArray => _rank <= 1 && _isSzArray;
+
+        public override Type? GetNullableUnderlyingType() => null;
 
         public override Type MakePointerType()
         {
@@ -305,7 +308,10 @@ namespace System.Reflection.Emit
 
         public override Guid GUID => throw new NotSupportedException(SR.NotSupported_NonReflectedType);
 
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.NonPublicFields |
+            DynamicallyAccessedMemberTypes.PublicMethods | DynamicallyAccessedMemberTypes.NonPublicMethods |
+            DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.NonPublicProperties |
+            DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.NonPublicConstructors)]
         public override object InvokeMember(string name, BindingFlags invokeAttr, Binder? binder, object? target,
             object?[]? args, ParameterModifier[]? modifiers, CultureInfo? culture, string[]? namedParameters)
         {

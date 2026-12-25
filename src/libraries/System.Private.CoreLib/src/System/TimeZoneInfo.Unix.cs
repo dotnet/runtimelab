@@ -1,4 +1,4 @@
-// Licensed to the .NET Foundation under one or more agreements.
+﻿// Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Buffers.Binary;
@@ -62,7 +62,7 @@ namespace System
             if (IsUtcAlias(id))
             {
                 _baseUtcOffset = TimeSpan.Zero;
-                _adjustmentRules = Array.Empty<AdjustmentRule>();
+                _adjustmentRules = [];
                 return;
             }
 
@@ -145,7 +145,7 @@ namespace System
         {
             if (_adjustmentRules == null)
             {
-                return Array.Empty<AdjustmentRule>();
+                return [];
             }
 
             // The rules we use in Unix care mostly about the start and end dates but don't fill the transition start and end info.
@@ -228,7 +228,7 @@ namespace System
                 HasIanaId ? Id :
                 (_equivalentZones is not null && _equivalentZones.Count > 0 ? _equivalentZones[0].Id : (GetAlternativeId(Id, out _) ?? Id));
 
-        private string? PopulateDisplayName()
+        private unsafe string? PopulateDisplayName()
         {
             if (IsUtcAlias(Id))
                 return GetUtcFullDisplayName(Id, StandardName);
@@ -284,14 +284,38 @@ namespace System
             return daylightDisplayName;
         }
 
-        private static void PopulateAllSystemTimeZones(CachedData cachedData)
+        private static Dictionary<string, TimeZoneInfo> PopulateAllSystemTimeZones(CachedData cachedData)
         {
             Debug.Assert(Monitor.IsEntered(cachedData));
 
+            cachedData._systemTimeZones ??= new Dictionary<string, TimeZoneInfo>(StringComparer.OrdinalIgnoreCase)
+            {
+                { UtcId, s_utcTimeZone }
+            };
+
+            if (Invariant)
+            {
+                return cachedData._systemTimeZones;
+            }
+
+            const int initialCapacity = 430; // Should be enough for all time zones
+
+            // The filtered list that shouldn't have any duplicates.
+            Dictionary<string, TimeZoneInfo> filteredTimeZones = new Dictionary<string, TimeZoneInfo>(capacity: initialCapacity, comparer: StringComparer.OrdinalIgnoreCase)
+            {
+                { UtcId, s_utcTimeZone }
+            };
+
             foreach (string timeZoneId in GetTimeZoneIds())
             {
-                TryGetTimeZone(timeZoneId, false, out _, out _, cachedData, alwaysFallbackToLocalMachine: true);  // populate the cache
+                if (TryGetTimeZone(timeZoneId, false, out TimeZoneInfo? timeZone, out _, cachedData, alwaysFallbackToLocalMachine: true) == TimeZoneInfoResult.Success &&
+                    timeZone is not null)
+                {
+                    filteredTimeZones[timeZoneId] = timeZone;
+                }
             }
+
+            return filteredTimeZones;
         }
 
         /// <summary>
@@ -343,13 +367,6 @@ namespace System
         /// </summary>
         private static TimeZoneInfoResult TryGetTimeZone(string id, out TimeZoneInfo? timeZone, out Exception? e, CachedData cachedData)
             => TryGetTimeZone(id, false, out timeZone, out e, cachedData, alwaysFallbackToLocalMachine: true);
-
-        // DateTime.Now fast path that avoids allocating an historically accurate TimeZoneInfo.Local and just creates a 1-year (current year) accurate time zone
-        internal static TimeSpan GetDateTimeNowUtcOffsetFromUtc(DateTime time, out bool isAmbiguousLocalDst)
-        {
-            // Use the standard code path for Unix since there isn't a faster way of handling current-year-only time zones
-            return GetUtcOffsetFromUtc(time, Local, out _, out isAmbiguousLocalDst);
-        }
 
         // TZFILE(5)                   BSD File Formats Manual                  TZFILE(5)
         //
@@ -1252,19 +1269,16 @@ namespace System
             // which uses SQL DATETIMEOFFSET field type which was originally designed to be
             // bit-for-bit compatible with DateTimeOffset.
 
-            TimeSpan utcOffset = GetUtcOffset(baseUtcOffset, adjustmentRule);
+            // Clamp the standard offset so that both it and the daylight offset are within range.
+            TimeSpan standardOffset = baseUtcOffset + adjustmentRule.BaseUtcOffsetDelta;
+            TimeSpan daylightDelta = adjustmentRule.HasDaylightSaving ? adjustmentRule.DaylightDelta : TimeSpan.Zero;
+            TimeSpan maxStandardOffset = daylightDelta > TimeSpan.Zero ? MaxOffset - daylightDelta : MaxOffset;
+            TimeSpan minStandardOffset = daylightDelta < TimeSpan.Zero ? MinOffset - daylightDelta : MinOffset;
 
-            // utc base offset delta increment
-            TimeSpan adjustment = TimeSpan.Zero;
-
-            if (utcOffset > MaxOffset)
-            {
-                adjustment = MaxOffset - utcOffset;
-            }
-            else if (utcOffset < MinOffset)
-            {
-                adjustment = MinOffset - utcOffset;
-            }
+            TimeSpan adjustment =
+                standardOffset > maxStandardOffset ? maxStandardOffset - standardOffset :
+                standardOffset < minStandardOffset ? minStandardOffset - standardOffset :
+                TimeSpan.Zero;
 
             if (adjustment != TimeSpan.Zero)
             {

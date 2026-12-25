@@ -59,8 +59,7 @@ public:
     : m_deadlock(description),
         m_pList(pList),
         m_data(data),
-        m_Crst(CrstListLock,
-        (CrstFlags)(CRST_REENTRANCY | (pList->IsHostBreakable() ? CRST_HOST_BREAKABLE : 0))),
+        m_Crst(CrstListLock, CRST_REENTRANCY),
         m_pszDescription(description),
         m_pNext(NULL),
         m_dwRefCount(1),
@@ -78,7 +77,6 @@ public:
     DEBUG_NOINLINE void Enter()
     {
         WRAPPER_NO_CONTRACT;
-        ANNOTATION_SPECIAL_HOLDER_CALLER_NEEDS_DYNAMIC_CONTRACT;
 
         m_deadlock.BeginEnterLock();
         DeadlockAwareLock::BlockingLockHolder dlLock;
@@ -96,7 +94,6 @@ public:
     DEBUG_NOINLINE BOOL DeadlockAwareEnter()
     {
         WRAPPER_NO_CONTRACT;
-        ANNOTATION_SPECIAL_HOLDER_CALLER_NEEDS_DYNAMIC_CONTRACT;
 
         if (!m_deadlock.TryBeginEnterLock())
             return FALSE;
@@ -111,7 +108,6 @@ public:
     DEBUG_NOINLINE void Leave()
     {
         WRAPPER_NO_CONTRACT;
-        ANNOTATION_SPECIAL_HOLDER_CALLER_NEEDS_DYNAMIC_CONTRACT;
 
         m_deadlock.LeaveLock();
         m_Crst.Leave();
@@ -167,7 +163,7 @@ public:
         }
         CONTRACTL_END;
 
-        ListLockHolder lock(m_pList);
+        ListLockHolder lock = m_pList->TakeLock();
 
         if (InterlockedDecrement((LONG*)&m_dwRefCount) == 0)
         {
@@ -185,56 +181,59 @@ public:
     }
 #endif
 
-    // LockHolder holds the lock of the element, not the element itself
-
-    DEBUG_NOINLINE static void LockHolderEnter(Entry_t *pThis)
-    {
-        WRAPPER_NO_CONTRACT;
-        ANNOTATION_SPECIAL_HOLDER_CALLER_NEEDS_DYNAMIC_CONTRACT;
-        pThis->Enter();
-    }
-
-    DEBUG_NOINLINE static void LockHolderLeave(Entry_t *pThis)
-    {
-        WRAPPER_NO_CONTRACT;
-        ANNOTATION_SPECIAL_HOLDER_CALLER_NEEDS_DYNAMIC_CONTRACT;
-        pThis->Leave();
-    }
-
+private:
     DEBUG_NOINLINE void FinishDeadlockAwareEnter()
     {
-        ANNOTATION_SPECIAL_HOLDER_CALLER_NEEDS_DYNAMIC_CONTRACT;
         DeadlockAwareLock::BlockingLockHolder dlLock;
         m_Crst.Enter();
         m_deadlock.EndEnterLock();
     }
 
-    typedef Wrapper<Entry_t *, LockHolderEnter, LockHolderLeave> LockHolderBase;
-
-    class LockHolder : public LockHolderBase
+public:
+    // LockHolder releases an acquired entry lock but does not own the entry.
+    class LockHolder final
     {
-    public:
-
-        LockHolder()
-          : LockHolderBase(NULL, FALSE)
+        struct LockHolderTraits final
         {
-        }
-
-        LockHolder(Entry_t *value, BOOL take = TRUE)
-          : LockHolderBase(value, take)
-        {
-        }
-
-        BOOL DeadlockAwareAcquire()
-        {
-            if (!this->m_acquired && this->m_value != NULL)
+            using Type = Entry_t*;
+            static constexpr Type Default() { return NULL; }
+            static void Free(Type value) noexcept
             {
-                if (!this->m_value->m_deadlock.TryBeginEnterLock())
-                    return FALSE;
-                this->m_value->FinishDeadlockAwareEnter();
-                this->m_acquired = TRUE;
+                WRAPPER_NO_CONTRACT;
+                if (value != NULL)
+                    value->Leave();
             }
-            return TRUE;
+        };
+
+        LifetimeHolder<LockHolderTraits> m_lock;
+
+    public:
+        LockHolder() = default;
+
+        LockHolder(const LockHolder&) = delete;
+        LockHolder& operator=(const LockHolder&) = delete;
+
+        void Free()
+        {
+            WRAPPER_NO_CONTRACT;
+
+            m_lock.Free();
+        }
+
+        bool DeadlockAwareAcquire(Entry_t* value)
+        {
+            WRAPPER_NO_CONTRACT;
+
+            _ASSERTE(m_lock == NULL || m_lock == value);
+
+            if (m_lock == NULL && value != NULL)
+            {
+                if (!value->m_deadlock.TryBeginEnterLock())
+                    return false;
+                value->FinishDeadlockAwareEnter();
+                m_lock = value;
+            }
+            return true;
         }
     };
 };
@@ -248,7 +247,6 @@ class ListLockBase
  protected:
     CrstStatic          m_Crst;
     BOOL                m_fInited;
-    BOOL                m_fHostBreakable;        // Lock can be broken by a host for deadlock detection
     Entry_t *           m_pHead;
 
  public:
@@ -265,32 +263,25 @@ class ListLockBase
     }
 
     // DO NOT MAKE A CONSTRUCTOR FOR THIS CLASS - There are global instances
-    void Init(CrstType crstType, CrstFlags flags, BOOL fHostBreakable = FALSE)
+    void Init(CrstType crstType, CrstFlags flags)
     {
 	 WRAPPER_NO_CONTRACT;
         PreInit();
         m_Crst.Init(crstType, flags);
         m_fInited = TRUE;
-        m_fHostBreakable = fHostBreakable;
     }
 
     void Destroy()
     {
         WRAPPER_NO_CONTRACT;
         // There should not be any of these around
-        _ASSERTE(m_pHead == NULL || dbg_fDrasticShutdown || g_fInControlC);
+        _ASSERTE(m_pHead == NULL);
 
         if (m_fInited)
         {
             m_fInited = FALSE;
             m_Crst.Destroy();
         }
-    }
-
-    BOOL IsHostBreakable () const
-    {
-        LIMITED_METHOD_CONTRACT;
-        return m_fHostBreakable;
     }
 
     void AddElement(Entry_t* pElement)
@@ -304,7 +295,7 @@ class ListLockBase
     DEBUG_NOINLINE void Enter()
     {
         CANNOT_HAVE_CONTRACT; // See below
-        ANNOTATION_SPECIAL_HOLDER_CALLER_NEEDS_DYNAMIC_CONTRACT;
+
 #if 0 // The cleanup logic contract will cause any forbid GC state from the Crst to
       // get deleted.  This causes asserts from Leave.  We probably should make the contract
       // implementation tolerant of this pattern, or else ensure that the state the contract
@@ -325,7 +316,6 @@ class ListLockBase
     DEBUG_NOINLINE void Leave()
     {
         WRAPPER_NO_CONTRACT;
-        ANNOTATION_SPECIAL_HOLDER_CALLER_NEEDS_DYNAMIC_CONTRACT;
         m_Crst.Leave();
     }
 
@@ -422,21 +412,27 @@ class ListLockBase
     }
 #endif
 
-    DEBUG_NOINLINE static void HolderEnter(List_t *pThis)
+    struct LockHolderTraits final
+    {
+        using Type = List_t*;
+        static constexpr Type Default() { return NULL; }
+        static void Free(Type value) noexcept
+        {
+            WRAPPER_NO_CONTRACT;
+            if (value != NULL)
+                value->Leave();
+        }
+    };
+
+    using LockHolder = LifetimeHolder<LockHolderTraits>;
+
+    LockHolder TakeLock()
     {
         WRAPPER_NO_CONTRACT;
-        ANNOTATION_SPECIAL_HOLDER_CALLER_NEEDS_DYNAMIC_CONTRACT;
-        pThis->Enter();
-    }
 
-    DEBUG_NOINLINE static void HolderLeave(List_t *pThis)
-    {
-        WRAPPER_NO_CONTRACT;
-        ANNOTATION_SPECIAL_HOLDER_CALLER_NEEDS_DYNAMIC_CONTRACT;
-        pThis->Leave();
+        Enter();
+        return LockHolder(this);
     }
-
-    typedef Wrapper<List_t*, List_t::HolderEnter, List_t::HolderLeave> LockHolder;
 };
 
 class WaitingThreadListElement
@@ -452,8 +448,26 @@ typedef class ListLockEntryBase<void*> ListLockEntry;
 // Holds the lock of the ListLock
 typedef ListLock::LockHolder ListLockHolder;
 
+struct ListLockEntryHolderTraits final
+{
+    using Type = ListLockEntry*;
+    static constexpr Type Default() { return NULL; }
+    static void Free(Type value)
+    {
+        CONTRACTL
+        {
+            NOTHROW;
+            GC_TRIGGERS;
+            MODE_ANY;
+        } CONTRACTL_END;
+
+        if (value != NULL)
+            value->Release();
+    }
+};
+
 // Holds the ownership of the lock element
-typedef ReleaseHolder<ListLockEntry> ListLockEntryHolder;
+typedef LifetimeHolder<ListLockEntryHolderTraits> ListLockEntryHolder;
 
 // Holds the lock of the lock element
 typedef ListLockEntry::LockHolder ListLockEntryLockHolder;

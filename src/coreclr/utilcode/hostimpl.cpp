@@ -3,6 +3,9 @@
 
 #include "stdafx.h"
 
+#include <minipal/mutex.h>
+#include <minipal.h>
+
 #include "mscoree.h"
 #include "clrinternal.h"
 #include "clrhost.h"
@@ -12,53 +15,28 @@ thread_local size_t t_ThreadType;
 
 CRITSEC_COOKIE ClrCreateCriticalSection(CrstType crstType, CrstFlags flags)
 {
-    CRITICAL_SECTION *cs = (CRITICAL_SECTION*)malloc(sizeof(CRITICAL_SECTION));
-    InitializeCriticalSection(cs);
-    return (CRITSEC_COOKIE)cs;
+    minipal_mutex* mt = (minipal_mutex*)malloc(sizeof(minipal_mutex));
+    minipal_mutex_init(mt);
+    return (CRITSEC_COOKIE)mt;
 }
 
 void ClrDeleteCriticalSection(CRITSEC_COOKIE cookie)
 {
     _ASSERTE(cookie);
-    DeleteCriticalSection((CRITICAL_SECTION*)cookie);
+    minipal_mutex_destroy((minipal_mutex*)cookie);
     free(cookie);
 }
 
 void ClrEnterCriticalSection(CRITSEC_COOKIE cookie)
 {
     _ASSERTE(cookie);
-    EnterCriticalSection((CRITICAL_SECTION*)cookie);
+    minipal_mutex_enter((minipal_mutex*)cookie);
 }
 
-void ClrLeaveCriticalSection(CRITSEC_COOKIE cookie)
+void ClrLeaveCriticalSection(CRITSEC_COOKIE cookie) noexcept
 {
     _ASSERTE(cookie);
-    LeaveCriticalSection((CRITICAL_SECTION*)cookie);
-}
-
-DWORD ClrSleepEx(DWORD dwMilliseconds, BOOL bAlertable)
-{
-    return SleepEx(dwMilliseconds, bAlertable);
-}
-
-LPVOID ClrVirtualAlloc(LPVOID lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect)
-{
-    return VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect);
-}
-
-BOOL ClrVirtualFree(LPVOID lpAddress, SIZE_T dwSize, DWORD dwFreeType)
-{
-    return VirtualFree(lpAddress, dwSize, dwFreeType);
-}
-
-SIZE_T ClrVirtualQuery(LPCVOID lpAddress, PMEMORY_BASIC_INFORMATION lpBuffer, SIZE_T dwLength)
-{
-    return VirtualQuery(lpAddress, lpBuffer, dwLength);
-}
-
-BOOL ClrVirtualProtect(LPVOID lpAddress, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect)
-{
-    return VirtualProtect(lpAddress, dwSize, flNewProtect, lpflOldProtect);
+    minipal_mutex_leave((minipal_mutex*)cookie);
 }
 
 //------------------------------------------------------------------------------

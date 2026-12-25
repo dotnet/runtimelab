@@ -14,11 +14,16 @@ namespace System.Text
 {
     internal static class StringBuilderExtensions
     {
-        public static unsafe StringBuilder Append(this StringBuilder stringBuilder, ReadOnlySpan<char> span)
+        public static StringBuilder Append(this StringBuilder stringBuilder, ReadOnlySpan<char> span)
         {
-            fixed (char* ptr = &MemoryMarshal.GetReference(span))
+            // There is no StringBuilder.Append(ReadOnlySpan<char>) overload in the NS2.0
+            // SAFETY: To be audited
+            unsafe
             {
-                return stringBuilder.Append(ptr, span.Length);
+                fixed (char* ptr = &MemoryMarshal.GetReference(span))
+                {
+                    return stringBuilder.Append(ptr, span.Length);
+                }
             }
         }
 
@@ -89,7 +94,12 @@ namespace System.Threading
             while (true)
             {
                 uint newValue = current | value;
-                uint oldValue = (uint)Interlocked.CompareExchange(ref Unsafe.As<uint, int>(ref location1), (int)newValue, (int)current);
+                uint oldValue;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    oldValue = (uint)Interlocked.CompareExchange(ref Unsafe.As<uint, int>(ref location1), (int)newValue, (int)current);
+                }
                 if (oldValue == current)
                 {
                     return oldValue;

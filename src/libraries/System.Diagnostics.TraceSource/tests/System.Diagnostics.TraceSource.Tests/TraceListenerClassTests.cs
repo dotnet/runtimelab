@@ -313,7 +313,6 @@ namespace System.Diagnostics.TraceSourceTests
         }
 
         [Fact]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/50957", typeof(PlatformDetection), nameof(PlatformDetection.IsBrowser), nameof(PlatformDetection.IsMonoAOT))]
         [MethodImpl(MethodImplOptions.NoInlining)]
         public void WriteFooterTest_Callstack()
         {
@@ -358,7 +357,7 @@ namespace System.Diagnostics.TraceSourceTests
                     listener.Flush();
 
                     Assert.Contains("LogicalOperationStack=", listener.Output);
-                    Assert.Contains(string.Join(", ", items.Reverse()), listener.Output);
+                    Assert.Contains(string.Join(", ", Enumerable.Reverse(items)), listener.Output);
                 }
                 finally
                 {

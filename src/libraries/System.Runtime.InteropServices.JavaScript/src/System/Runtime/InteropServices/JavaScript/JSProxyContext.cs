@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using static System.Runtime.InteropServices.JavaScript.JSHostImplementation;
@@ -13,7 +14,8 @@ namespace System.Runtime.InteropServices.JavaScript
         internal bool _isDisposed;
 
         // we use this to maintain identity of JSHandle for a JSObject proxy
-        private readonly Dictionary<nint, WeakReference<JSObject>> ThreadCsOwnedObjects = new();
+        // Both references must stay rooted here, even while the proxy is only reachable for finalization.
+        private readonly Dictionary<nint, JSObjectReference> ThreadCsOwnedObjects = new();
         // we use this to maintain identity of GCHandle for a managed object
         private readonly Dictionary<object, nint> ThreadJsOwnedObjects = new(ReferenceEqualityComparer.Instance);
         // this is similar to GCHandle, but the GCVHandle is allocated on JS side and this keeps the C# proxy alive
@@ -23,6 +25,35 @@ namespace System.Runtime.InteropServices.JavaScript
         // they have negative values, so that they don't collide with JSHandles.
         private nint NextJSVHandle = -2;
         private readonly List<nint> JSVHandleFreeList = new();
+        // Guarded by lock (this) in the multi-threaded build: BindManagedFunction can register an export
+        // into another thread's context via BindingContextOrMain, concurrently with CallJSExport reading it.
+        private readonly Dictionary<int, Action<IntPtr>> JSExportByHandle = new Dictionary<int, Action<IntPtr>>();
+        private int NextJSExportHandle = 1;
+
+        private readonly struct JSObjectReference
+        {
+            public readonly WeakReference<JSObject> LongReference;
+            public readonly WeakReference<JSObject> ShortReference;
+
+            public JSObjectReference(JSObject target)
+            {
+                LongReference = new WeakReference<JSObject>(target, trackResurrection: true);
+                ShortReference = new WeakReference<JSObject>(target);
+            }
+        }
+
+        public int PromiseHolderCount
+        {
+            get
+            {
+#if FEATURE_WASM_MANAGED_THREADS
+                lock (this)
+#endif
+                {
+                    return ThreadJsOwnedHolders.Count;
+                }
+            }
+        }
 
 #if !FEATURE_WASM_MANAGED_THREADS
         private JSProxyContext()
@@ -259,6 +290,42 @@ namespace System.Runtime.InteropServices.JavaScript
 #endif
         }
 
+        // Selects the context to bind a [JSExport] into. BindManagedFunction can be reached from an
+        // assembly module initializer running on a thread without JS interop (see the documented
+        // contract on JSFunctionBinding.BindManagedFunction), so fall back to the main/UI thread
+        // context rather than rejecting that supported path.
+        public static JSProxyContext BindingContextOrMain()
+        {
+#if FEATURE_WASM_MANAGED_THREADS
+            return CurrentThreadContext ?? MainThreadContext;
+#else
+            return MainThreadContext;
+#endif
+        }
+
+        // Registration can run on a thread other than the one owning this context, see BindingContextOrMain.
+        public int AllocJSExportHandle(Action<IntPtr> wrapper)
+        {
+#if FEATURE_WASM_MANAGED_THREADS
+            lock (this)
+#endif
+            {
+                int methodHandle = NextJSExportHandle++;
+                JSExportByHandle[methodHandle] = wrapper;
+                return methodHandle;
+            }
+        }
+
+        public bool TryGetJSExport(int methodHandle, [MaybeNullWhen(false)] out Action<IntPtr> wrapper)
+        {
+#if FEATURE_WASM_MANAGED_THREADS
+            lock (this)
+#endif
+            {
+                return JSExportByHandle.TryGetValue(methodHandle, out wrapper);
+            }
+        }
+
         #endregion
 
         #region Handles
@@ -277,7 +344,9 @@ namespace System.Runtime.InteropServices.JavaScript
 
         public nint AllocJSVHandle()
         {
+#if FEATURE_WASM_MANAGED_THREADS
             lock (this)
+#endif
             {
                 ObjectDisposedException.ThrowIf(_isDisposed, this);
 
@@ -293,7 +362,9 @@ namespace System.Runtime.InteropServices.JavaScript
 
         public void FreeJSVHandle(nint jsvHandle)
         {
+#if FEATURE_WASM_MANAGED_THREADS
             lock (this)
+#endif
             {
                 JSVHandleFreeList.Add(jsvHandle);
             }
@@ -313,7 +384,9 @@ namespace System.Runtime.InteropServices.JavaScript
                 return IntPtr.Zero;
             }
 
+#if FEATURE_WASM_MANAGED_THREADS
             lock (this)
+#endif
             {
                 if (ThreadJsOwnedObjects.TryGetValue(obj, out IntPtr gcHandle))
                 {
@@ -328,15 +401,21 @@ namespace System.Runtime.InteropServices.JavaScript
 
         public PromiseHolder CreatePromiseHolder()
         {
+#if FEATURE_WASM_MANAGED_THREADS
             lock (this)
+#endif
             {
-                return new PromiseHolder(this);
+                var holder = new PromiseHolder(this);
+                ThreadJsOwnedHolders.Add(holder.GCHandle, holder);
+                return holder;
             }
         }
 
         public PromiseHolder GetPromiseHolder(nint gcHandle)
         {
+#if FEATURE_WASM_MANAGED_THREADS
             lock (this)
+#endif
             {
                 PromiseHolder? holder;
                 if (IsGCVHandle(gcHandle))
@@ -355,9 +434,11 @@ namespace System.Runtime.InteropServices.JavaScript
             }
         }
 
-        public unsafe void ReleasePromiseHolder(nint holderGCHandle)
+        public void ReleasePromiseHolder(nint holderGCHandle)
         {
+#if FEATURE_WASM_MANAGED_THREADS
             lock (this)
+#endif
             {
                 PromiseHolder? holder;
                 if (IsGCVHandle(holderGCHandle))
@@ -380,12 +461,16 @@ namespace System.Runtime.InteropServices.JavaScript
                     {
                         throw new InvalidOperationException("ReleasePromiseHolder expected PromiseHolder" + holderGCHandle);
                     }
+                    ThreadJsOwnedHolders.Remove(holderGCHandle);
                     holder.IsDisposed = true;
                     handle.Free();
                 }
 #if FEATURE_WASM_MANAGED_THREADS
-                Marshal.FreeHGlobal((IntPtr)holder.State);
-                holder.State = null;
+                unsafe
+                {
+                    NativeMemory.Free(holder.State);
+                    holder.State = null;
+                }
 #endif
             }
         }
@@ -393,7 +478,9 @@ namespace System.Runtime.InteropServices.JavaScript
         public unsafe void ReleaseJSOwnedObjectByGCHandle(nint gcHandle)
         {
             ToManagedCallback? holderCallback = null;
+#if FEATURE_WASM_MANAGED_THREADS
             lock (this)
+#endif
             {
                 PromiseHolder? holder = null;
                 if (IsGCVHandle(gcHandle))
@@ -410,6 +497,7 @@ namespace System.Runtime.InteropServices.JavaScript
                     if (target is PromiseHolder holder2)
                     {
                         holder = holder2;
+                        ThreadJsOwnedHolders.Remove(gcHandle);
                     }
                     else
                     {
@@ -425,7 +513,7 @@ namespace System.Runtime.InteropServices.JavaScript
                     holderCallback = holder.Callback;
                     holder.IsDisposed = true;
 #if FEATURE_WASM_MANAGED_THREADS
-                    Marshal.FreeHGlobal((IntPtr)holder.State);
+                    NativeMemory.Free(holder.State);
                     holder.State = null;
 #endif
                 }
@@ -435,21 +523,28 @@ namespace System.Runtime.InteropServices.JavaScript
 
         public JSObject CreateCSOwnedProxy(nint jsHandle)
         {
+#if FEATURE_WASM_MANAGED_THREADS
             lock (this)
+#endif
             {
                 JSObject? res;
-                if (!ThreadCsOwnedObjects.TryGetValue(jsHandle, out WeakReference<JSObject>? reference) ||
-                    !reference.TryGetTarget(out res) ||
+                if (!ThreadCsOwnedObjects.TryGetValue(jsHandle, out JSObjectReference reference) ||
+                    !reference.LongReference.TryGetTarget(out res) ||
                     res.IsDisposed)
                 {
                     res = new JSObject(jsHandle, this);
-                    ThreadCsOwnedObjects[jsHandle] = new WeakReference<JSObject>(res, trackResurrection: true);
+                    ThreadCsOwnedObjects[jsHandle] = new JSObjectReference(res);
+                }
+                else if (!reference.ShortReference.TryGetTarget(out _))
+                {
+                    // The long reference can return a proxy whose finalizer is already queued.
+                    reference.ShortReference.SetTarget(res);
                 }
                 return res;
             }
         }
 
-        public static void ReleaseCSOwnedObject(JSObject jso, bool skipJS)
+        public static void ReleaseCSOwnedObject(JSObject jso, bool skipJS, bool isFinalizing = false)
         {
             if (jso.IsDisposed)
             {
@@ -457,10 +552,20 @@ namespace System.Runtime.InteropServices.JavaScript
             }
             var ctx = jso.ProxyContext;
 
+#if FEATURE_WASM_MANAGED_THREADS
             lock (ctx)
+#endif
             {
                 if (jso.IsDisposed || ctx._isDisposed)
                 {
+                    return;
+                }
+                if (isFinalizing &&
+                    ctx.ThreadCsOwnedObjects.TryGetValue(jso.JSHandle, out JSObjectReference reference) &&
+                    reference.ShortReference.TryGetTarget(out _))
+                {
+                    // Reacquiring a proxy does not cancel its queued finalizer.
+                    GC.ReRegisterForFinalize(jso);
                     return;
                 }
                 var jsHandle = jso.JSHandle;
@@ -470,7 +575,7 @@ namespace System.Runtime.InteropServices.JavaScript
                 if (!ctx.ThreadCsOwnedObjects.Remove(jsHandle))
                 {
                     Environment.FailFast($"ReleaseCSOwnedObject expected to find registration for JSHandle: {jsHandle}, ManagedThreadId: {Environment.CurrentManagedThreadId}. {Environment.NewLine} {Environment.StackTrace}");
-                };
+                }
                 if (!skipJS)
                 {
 #if FEATURE_WASM_MANAGED_THREADS
@@ -506,7 +611,9 @@ namespace System.Runtime.InteropServices.JavaScript
 
         private void Dispose(bool disposing)
         {
+#if FEATURE_WASM_MANAGED_THREADS
             lock (this)
+#endif
             {
                 if (!_isDisposed)
                 {
@@ -517,10 +624,10 @@ namespace System.Runtime.InteropServices.JavaScript
                     }
 #endif
 
-                    List<WeakReference<JSObject>> copy = new(ThreadCsOwnedObjects.Values);
-                    foreach (var jsObjectWeak in copy)
+                    List<JSObjectReference> copy = new(ThreadCsOwnedObjects.Values);
+                    foreach (var reference in copy)
                     {
-                        if (jsObjectWeak.TryGetTarget(out var jso))
+                        if (reference.LongReference.TryGetTarget(out var jso))
                         {
                             jso.Dispose();
                         }
@@ -536,17 +643,35 @@ namespace System.Runtime.InteropServices.JavaScript
                         GCHandle gcHandle = (GCHandle)gch;
                         gcHandle.Free();
                     }
-                    foreach (var holder in ThreadJsOwnedHolders.Values)
+                    // the callback can re-enter and release a holder, which would mutate the
+                    // dictionary, so walk a snapshot and skip whatever it already took
+                    List<PromiseHolder> holders = new(ThreadJsOwnedHolders.Values);
+                    foreach (var holder in holders)
                     {
+                        if (holder.IsDisposed)
+                        {
+                            continue;
+                        }
+                        holder.IsDisposed = true;
                         unsafe
                         {
-                            holder.Callback!.Invoke(null);
+                            // a pre-created holder has no callback until JS adopts it
+                            holder.Callback?.Invoke(null);
+#if FEATURE_WASM_MANAGED_THREADS
+                            NativeMemory.Free(holder.State);
+                            holder.State = null;
+#endif
                         }
-                        ((GCHandle)holder.GCHandle).Free();
+                        // a GCVHandle is a synthetic index, not a real GCHandle, so it must not be freed
+                        if (!IsGCVHandle(holder.GCHandle))
+                        {
+                            ((GCHandle)holder.GCHandle).Free();
+                        }
                     }
 
                     ThreadCsOwnedObjects.Clear();
                     ThreadJsOwnedObjects.Clear();
+                    ThreadJsOwnedHolders.Clear();
                     JSVHandleFreeList.Clear();
                     NextJSVHandle = IntPtr.Zero;
 

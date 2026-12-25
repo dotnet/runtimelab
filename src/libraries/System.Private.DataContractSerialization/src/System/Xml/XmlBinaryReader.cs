@@ -1,6 +1,7 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
@@ -1011,19 +1012,10 @@ namespace System.Xml
 
         private void InsertNode(XmlBinaryNodeType nodeType, int length)
         {
-            byte[] buffer = new byte[5];
+            Span<byte> buffer = stackalloc byte[1 + sizeof(int)];
             buffer[0] = (byte)nodeType;
-            unchecked
-            {
-                buffer[1] = (byte)length;
-                length >>= 8;
-                buffer[2] = (byte)length;
-                length >>= 8;
-                buffer[3] = (byte)length;
-            }
-            length >>= 8;
-            buffer[4] = (byte)length;
-            BufferReader.InsertBytes(buffer, 0, buffer.Length);
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(1), length);
+            BufferReader.InsertBytes(buffer);
         }
 
         private void ReadAttributeText(XmlAttributeTextNode textNode)
@@ -1234,7 +1226,7 @@ namespace System.Xml
                 throw new ArgumentOutOfRangeException(nameof(count), SR.Format(SR.SizeExceedsRemainingBufferSpace, array.Length - offset));
         }
 
-        private unsafe int ReadArray(bool[] array, int offset, int count)
+        private int ReadArray(bool[] array, int offset, int count)
         {
             CheckArray(array, offset, count);
             int actual = Math.Min(count, _arrayCount);
@@ -1257,7 +1249,7 @@ namespace System.Xml
             return base.ReadArray(localName, namespaceUri, array, offset, count);
         }
 
-        private unsafe int ReadArray(short[] array, int offset, int count)
+        private int ReadArray(short[] array, int offset, int count)
         {
             CheckArray(array, offset, count);
             int actual = Math.Min(count, _arrayCount);
@@ -1280,7 +1272,7 @@ namespace System.Xml
             return base.ReadArray(localName, namespaceUri, array, offset, count);
         }
 
-        private unsafe int ReadArray(int[] array, int offset, int count)
+        private int ReadArray(int[] array, int offset, int count)
         {
             CheckArray(array, offset, count);
             int actual = Math.Min(count, _arrayCount);
@@ -1303,7 +1295,7 @@ namespace System.Xml
             return base.ReadArray(localName, namespaceUri, array, offset, count);
         }
 
-        private unsafe int ReadArray(long[] array, int offset, int count)
+        private int ReadArray(long[] array, int offset, int count)
         {
             CheckArray(array, offset, count);
             int actual = Math.Min(count, _arrayCount);
@@ -1326,7 +1318,7 @@ namespace System.Xml
             return base.ReadArray(localName, namespaceUri, array, offset, count);
         }
 
-        private unsafe int ReadArray(float[] array, int offset, int count)
+        private int ReadArray(float[] array, int offset, int count)
         {
             CheckArray(array, offset, count);
             int actual = Math.Min(count, _arrayCount);
@@ -1349,7 +1341,7 @@ namespace System.Xml
             return base.ReadArray(localName, namespaceUri, array, offset, count);
         }
 
-        private unsafe int ReadArray(double[] array, int offset, int count)
+        private int ReadArray(double[] array, int offset, int count)
         {
             CheckArray(array, offset, count);
             int actual = Math.Min(count, _arrayCount);
@@ -1372,7 +1364,7 @@ namespace System.Xml
             return base.ReadArray(localName, namespaceUri, array, offset, count);
         }
 
-        private unsafe int ReadArray(decimal[] array, int offset, int count)
+        private int ReadArray(decimal[] array, int offset, int count)
         {
             CheckArray(array, offset, count);
             int actual = Math.Min(count, _arrayCount);

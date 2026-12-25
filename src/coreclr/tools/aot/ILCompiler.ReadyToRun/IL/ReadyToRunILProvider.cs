@@ -14,6 +14,8 @@ using Internal.IL.Stubs;
 using System.Buffers.Binary;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
+using ILCompiler.ReadyToRun.TypeSystem;
+using ILCompiler.DependencyAnalysis.ReadyToRun;
 
 namespace Internal.IL
 {
@@ -27,7 +29,7 @@ namespace Internal.IL
     {
         private CompilationModuleGroup _compilationModuleGroup;
         private MutableModule _manifestMutableModule;
-        private int _version = 0;
+        private int _version;
 
         public ReadyToRunILProvider(CompilationModuleGroup compilationModuleGroup)
         {
@@ -39,7 +41,7 @@ namespace Internal.IL
             _manifestMutableModule = module;
         }
 
-        void IncrementVersion()
+        private void IncrementVersion()
         {
             _version++;
         }
@@ -50,13 +52,13 @@ namespace Internal.IL
         {
             if (method.Instantiation.Length == 1
                 && method.Signature.Length == 0
-                && method.Name == "CreateInstance")
+                && method.Name == "CreateInstance"u8)
             {
                 TypeDesc type = method.Instantiation[0];
                 if (type.IsValueType && type.GetParameterlessConstructor() == null)
                 {
                     // Replace the body with implementation that just returns "default"
-                    MethodDesc createDefaultInstance = method.OwningType.GetKnownMethod("CreateDefaultInstance", method.GetTypicalMethodDefinition().Signature);
+                    MethodDesc createDefaultInstance = method.OwningType.GetKnownMethod("CreateDefaultInstance"u8, method.GetTypicalMethodDefinition().Signature);
                     return GetMethodIL(createDefaultInstance.MakeInstantiatedMethod(type));
                 }
             }
@@ -69,20 +71,25 @@ namespace Internal.IL
         /// It can return null if it's not an intrinsic recognized by the compiler,
         /// but an intrinsic e.g. recognized by codegen.
         /// </summary>
-        private MethodIL TryGetIntrinsicMethodIL(MethodDesc method)
+        private static MethodIL TryGetIntrinsicMethodIL(MethodDesc method)
         {
             var mdType = method.OwningType as MetadataType;
             if (mdType == null)
                 return null;
 
-            if (mdType.Name == "RuntimeHelpers" && mdType.Namespace == "System.Runtime.CompilerServices")
+            if (mdType.Name == "RuntimeHelpers"u8 && mdType.Namespace == "System.Runtime.CompilerServices"u8)
             {
                 return RuntimeHelpersIntrinsics.EmitIL(method);
             }
 
-            if (mdType.Name == "Unsafe" && mdType.Namespace == "System.Runtime.CompilerServices")
+            if (mdType.Name == "Unsafe"u8 && mdType.Namespace == "System.Runtime.CompilerServices"u8)
             {
                 return UnsafeIntrinsics.EmitIL(method);
+            }
+
+            if (mdType.Name == "InstanceCalliHelper"u8 && mdType.Namespace == "System.Reflection"u8)
+            {
+                return InstanceCalliHelperIntrinsics.EmitIL(method);
             }
 
             return null;
@@ -95,58 +102,121 @@ namespace Internal.IL
         /// </summary>
         private MethodIL TryGetPerInstantiationIntrinsicMethodIL(MethodDesc method)
         {
+            // Per-instantiation intrinsics inspect compile-time metadata (fields, interfaces, constructors)
+            // of their generic arguments without emitting runtime layout or interface checks, so every
+            // non-canonical instantiation argument must version with the current compilation.
+            foreach (TypeDesc t in method.Instantiation)
+            {
+                if (!t.IsCanonicalSubtype(CanonicalFormKind.Any) && !_compilationModuleGroup.VersionsWithType(t))
+                    return null;
+            }
+
+            foreach (TypeDesc t in method.OwningType.Instantiation)
+            {
+                if (!t.IsCanonicalSubtype(CanonicalFormKind.Any) && !_compilationModuleGroup.VersionsWithType(t))
+                    return null;
+            }
+
             var mdType = method.OwningType as MetadataType;
             if (mdType == null)
                 return null;
 
-            if (mdType.Name == "RuntimeHelpers" && mdType.Namespace == "System.Runtime.CompilerServices")
+            if (mdType.Name == "RuntimeHelpers"u8 && mdType.Namespace == "System.Runtime.CompilerServices"u8)
             {
                 return RuntimeHelpersIntrinsics.EmitIL(method);
             }
 
-            if (mdType.Name == "Activator" && mdType.Namespace == "System")
+            if (mdType.Name == "Activator"u8 && mdType.Namespace == "System"u8)
             {
                 return TryGetIntrinsicMethodILForActivator(method);
             }
 
-            if (mdType.Name == "Interlocked" && mdType.Namespace == "System.Threading")
+            if (mdType.Name == "Interlocked"u8 && mdType.Namespace == "System.Threading"u8)
             {
                 return InterlockedIntrinsics.EmitIL(_compilationModuleGroup, method);
+            }
+
+            if (mdType.Namespace == "System.Collections.Generic"u8)
+            {
+                if (mdType.Name == "Comparer`1"u8)
+                {
+                    if (method.Name == "Create"u8)
+                        return ComparerIntrinsics.EmitComparerCreate(method);
+                }
+                else if (mdType.Name == "EqualityComparer`1"u8)
+                {
+                    if (method.Name == "Create"u8)
+                        return ComparerIntrinsics.EmitEqualityComparerCreate(method);
+                }
             }
 
             return null;
         }
 
-        private Dictionary<EcmaMethod, MethodIL> _manifestModuleWrappedMethods = new Dictionary<EcmaMethod, MethodIL>();
+        private Dictionary<MethodDesc, MethodIL> _manifestModuleWrappedMethods = new Dictionary<MethodDesc, MethodIL>();
 
         // Create the cross module inlineable tokens for a method
         // This method is order dependent, and must be called during the single threaded portion of compilation
-        public void CreateCrossModuleInlineableTokensForILBody(EcmaMethod method)
+        public void CreateCrossModuleInlineableTokensForILBody(MethodDesc method)
         {
+            // This method accepts only method definitions, but accepts non-primary method definitions.
+            // That is, it must not be generic, but it may represent an AsyncVariant
+            Debug.Assert(method.IsTypicalMethodDefinition);
             Debug.Assert(_manifestMutableModule != null);
+            var wrappedMethodIL = new ManifestModuleWrappedMethodIL();
+
             Debug.Assert(!_compilationModuleGroup.VersionsWithMethodBody(method) &&
                     _compilationModuleGroup.CrossModuleInlineable(method));
-            var wrappedMethodIL = new ManifestModuleWrappedMethodIL();
-            if (!wrappedMethodIL.Initialize(_manifestMutableModule, EcmaMethodIL.Create(method)))
+
+            if (!wrappedMethodIL.Initialize(_manifestMutableModule, EcmaMethodIL.Create((EcmaMethod)method.GetPrimaryMethodDesc().GetTypicalMethodDefinition())))
             {
                 // If we could not initialize the wrapped method IL, we should store a null.
                 // That will result in the IL code for the method being unavailable for use in
                 // the compilation, which is version safe.
                 wrappedMethodIL = null;
             }
+
             _manifestModuleWrappedMethods.Add(method, wrappedMethodIL);
             IncrementVersion();
         }
 
-        public bool NeedsCrossModuleInlineableTokens(EcmaMethod method)
+        public bool NeedsCrossModuleInlineableTokens(MethodDesc method)
         {
-            if (!_compilationModuleGroup.VersionsWithMethodBody(method) &&
-                    _compilationModuleGroup.CrossModuleInlineable(method) &&
-                    !_manifestModuleWrappedMethods.ContainsKey(method))
+            bool regularCrossModuleInlineable = (!_compilationModuleGroup.VersionsWithMethodBody(method)
+                    && _compilationModuleGroup.CrossModuleInlineable(method));
+            if ((regularCrossModuleInlineable)
+                && !_manifestModuleWrappedMethods.ContainsKey(method))
             {
                 return true;
             }
             return false;
+        }
+
+        internal static bool NeedsTaskReturningThunk(EcmaMethod method)
+        {
+            Debug.Assert(method.IsTypicalMethodDefinition);
+            if (!method.IsAsync)
+                return false;
+
+            if (method.Signature.ReturnsTaskOrValueTask())
+                return true;
+
+            if (method.OwningType.Module != method.Context.SystemModule)
+                return true;
+
+            return false;
+        }
+
+        private static MethodIL GetMethodILForAsyncMethod(EcmaMethod method)
+        {
+            Debug.Assert(method.IsAsync);
+            if (method.Signature.ReturnsTaskOrValueTask())
+            {
+                return AsyncThunkILEmitter.EmitTaskReturningThunk(method, method.GetAsyncVariant());
+            }
+            // We only allow non-Task returning runtime async methods in CoreLib
+            // Skip this method
+            return null;
         }
 
         public override MethodIL GetMethodIL(MethodDesc method)
@@ -167,15 +237,26 @@ namespace Internal.IL
                 // portion of compilation, and CreateCrossModuleInlineableTokensForILBody
                 // will produce tokens which are order dependent thus violating the determinism
                 // principles of the compiler.
-                if (!_manifestModuleWrappedMethods.TryGetValue(ecmaMethod, out var methodIL))
-                {
-                    methodIL = EcmaMethodIL.Create(ecmaMethod);
-                }
-
-                if (methodIL != null)
+                if (_manifestModuleWrappedMethods.TryGetValue(ecmaMethod, out var methodIL))
                     return methodIL;
 
-                return null;
+                return NeedsTaskReturningThunk(ecmaMethod) ?
+                    GetMethodILForAsyncMethod(ecmaMethod)
+                    : EcmaMethodIL.Create(ecmaMethod);
+            }
+            else if (method is AsyncMethodVariant amv)
+            {
+                if (_manifestModuleWrappedMethods.TryGetValue(amv, out var methodIL))
+                    return methodIL;
+
+                MethodIL asyncTargetMethodIL = amv.IsAsync
+                    ? EcmaMethodIL.Create(amv.Target)
+                    : GetMethodIL(amv.Target);
+
+                if (asyncTargetMethodIL == null)
+                    return null;
+
+                return AsyncMethodIL.Create(amv, asyncTargetMethodIL);
             }
             else if (method is MethodForInstantiatedType || method is InstantiatedMethod)
             {
@@ -192,6 +273,14 @@ namespace Internal.IL
                     return null;
                 return new InstantiatedMethodIL(method, methodDefinitionIL);
             }
+            else if (method is AsyncResumptionStub ars)
+            {
+                return ars.EmitIL();
+            }
+            else if (((CompilerTypeSystemContext)method.Context).IsUnboxingThunk(method))
+            {
+                return ((ILStubMethod)method).EmitIL();
+            }
             else
             {
                 return null;
@@ -202,16 +291,16 @@ namespace Internal.IL
         /// A MethodIL Provider which provides tokens relative to a MutableModule. Used to implement cross
         /// module inlining of code in ReadyToRun files.
         /// </summary>
-        class ManifestModuleWrappedMethodIL : MethodIL, IEcmaMethodIL, IMethodTokensAreUseableInCompilation
+        private class ManifestModuleWrappedMethodIL : MethodIL, IEcmaMethodIL, IMethodTokensAreUseableInCompilation
         {
-            int _maxStack;
-            bool _isInitLocals;
-            MethodDesc _owningMethod;
-            ILExceptionRegion[] _exceptionRegions;
-            byte[] _ilBytes;
-            LocalVariableDefinition[] _locals;
+            private int _maxStack;
+            private bool _isInitLocals;
+            private MethodDesc _owningMethod;
+            private ILExceptionRegion[] _exceptionRegions;
+            private byte[] _ilBytes;
+            private LocalVariableDefinition[] _locals;
 
-            MutableModule _mutableModule;
+            private MutableModule _mutableModule;
 
             public ManifestModuleWrappedMethodIL() {}
 
@@ -220,15 +309,16 @@ namespace Internal.IL
                 bool failedToReplaceToken = false;
                 try
                 {
+                    var owningMethod = wrappedMethod.OwningMethod;
                     Debug.Assert(mutableModule.ModuleThatIsCurrentlyTheSourceOfNewReferences == null);
-                    mutableModule.ModuleThatIsCurrentlyTheSourceOfNewReferences = ((EcmaMethod)wrappedMethod.OwningMethod).Module;
-                    var owningMethodHandle = mutableModule.TryGetEntityHandle(wrappedMethod.OwningMethod);
+                    mutableModule.ModuleThatIsCurrentlyTheSourceOfNewReferences = ((EcmaMethod)owningMethod.GetPrimaryMethodDesc().GetTypicalMethodDefinition()).Module;
+                    var owningMethodHandle = mutableModule.TryGetEntityHandle(owningMethod);
                     if (!owningMethodHandle.HasValue)
                         return false;
                     _mutableModule = mutableModule;
                     _maxStack = wrappedMethod.MaxStack;
                     _isInitLocals = wrappedMethod.IsInitLocals;
-                    _owningMethod = wrappedMethod.OwningMethod;
+                    _owningMethod = owningMethod;
                     _exceptionRegions = (ILExceptionRegion[])wrappedMethod.GetExceptionRegions().Clone();
                     _ilBytes = (byte[])wrappedMethod.GetILBytes().Clone();
                     _locals = (LocalVariableDefinition[])wrappedMethod.GetLocals();
@@ -249,7 +339,7 @@ namespace Internal.IL
 
                     ILTokenReplacer.Replace(_ilBytes, GetMutableModuleToken);
 #if DEBUG
-                    Debug.Assert(ReadyToRunStandaloneMethodMetadata.Compute((EcmaMethod)_owningMethod) != null);
+                    Debug.Assert(ReadyToRunStandaloneMethodMetadata.Compute((EcmaMethod)_owningMethod.GetPrimaryMethodDesc().GetTypicalMethodDefinition()) != null);
 #endif // DEBUG
                 }
                 finally
@@ -274,7 +364,7 @@ namespace Internal.IL
                     }
                     if (!newToken.HasValue)
                     {
-                        // Toekn replacement has failed. Do not attempt to use this IL.
+                        // Token replacement has failed. Do not attempt to use this IL.
                         failedToReplaceToken = true;
                         return 1;
                     }

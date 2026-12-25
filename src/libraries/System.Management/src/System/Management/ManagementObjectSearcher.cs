@@ -341,7 +341,7 @@ namespace System.Management
                     //The only flags not valid for enumerations are EnsureLocatable & PrototypeOnly.
                     enumOptions.EnsureLocatable = false; enumOptions.PrototypeOnly = false;
 
-                    if (((SelectQuery)query).IsSchemaQuery == false) //deep instance enumeration
+                    if (!((SelectQuery)query).IsSchemaQuery) //deep instance enumeration
                     {
                         status = scope.GetSecuredIWbemServicesHandler(scope.GetIWbemServices()).CreateInstanceEnum_(
                             ((SelectQuery)query).ClassName,
@@ -384,7 +384,11 @@ namespace System.Management
             }
             else if ((status & 0x80000000) != 0)
             {
-                Marshal.ThrowExceptionForHR(status, WmiNetUtilsHelper.GetErrorInfo_f());
+                // SAFETY: To be audited
+                unsafe
+                {
+                    Marshal.ThrowExceptionForHR(status, WmiNetUtilsHelper.GetErrorInfo_f());
+                }
             }
 
             //Create a new collection object for the results
@@ -434,7 +438,7 @@ namespace System.Management
                     //The only flags not valid for enumerations are EnsureLocatable & PrototypeOnly.
                     enumOptions.EnsureLocatable = false; enumOptions.PrototypeOnly = false;
 
-                    if (((SelectQuery)query).IsSchemaQuery == false) //deep instance enumeration
+                    if (!((SelectQuery)query).IsSchemaQuery) //deep instance enumeration
                     {
                         status = scope.GetSecuredIWbemServicesHandler(wbemServices).CreateInstanceEnumAsync_(((SelectQuery)query).ClassName,
                             enumOptions.Flags,
@@ -478,7 +482,11 @@ namespace System.Management
             }
             else if ((status & 0x80000000) != 0)
             {
-                Marshal.ThrowExceptionForHR(status, WmiNetUtilsHelper.GetErrorInfo_f());
+                // SAFETY: To be audited
+                unsafe
+                {
+                    Marshal.ThrowExceptionForHR(status, WmiNetUtilsHelper.GetErrorInfo_f());
+                }
             }
         }
 

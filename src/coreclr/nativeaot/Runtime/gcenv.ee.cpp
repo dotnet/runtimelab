@@ -28,7 +28,7 @@
 
 #include "daccess.h"
 
-GPTR_IMPL(MethodTable, g_pFreeObjectEEType);
+GPTR_IMPL(MethodTable, g_pFreeObjectMethodTable);
 
 #ifndef DACCESS_COMPILE
 
@@ -52,7 +52,7 @@ void GCToEEInterface::SuspendEE(SUSPEND_REASON reason)
     FireEtwGCSuspendEEEnd_V1(GetClrInstanceId());
 }
 
-void GCToEEInterface::RestartEE(bool /*bFinishedGC*/)
+void GCToEEInterface::RestartEE(bool /* bUnused */)
 {
     FireEtwGCRestartEEBegin_V1(GetClrInstanceId());
 
@@ -63,7 +63,7 @@ void GCToEEInterface::RestartEE(bool /*bFinishedGC*/)
     // This is needed to synchronize threads that were running in preemptive mode while
     // the runtime was suspended and that will return to cooperative mode after the runtime
     // is restarted.
-    ::FlushProcessWriteBuffers();
+    minipal_memory_barrier_process_wide();
 #endif // !defined(TARGET_X86) && !defined(TARGET_AMD64)
 
     SyncClean::CleanUp();
@@ -71,8 +71,6 @@ void GCToEEInterface::RestartEE(bool /*bFinishedGC*/)
     GetThreadStore()->ResumeAllThreads(true);
     GCHeapUtilities::GetGCHeap()->SetGCInProgress(FALSE);
     GetThreadStore()->UnlockThreadStore();
-
-    FireEtwGCRestartEEEnd_V1(GetClrInstanceId());
 }
 
 void GCToEEInterface::GcStartWork(int condemned, int /*max_gen*/)
@@ -103,6 +101,7 @@ void GCToEEInterface::GcScanRoots(ScanFunc* fn, int condemned, int max_gen, Scan
 
         if (GCHeapUtilities::GetGCHeap()->IsThreadUsingAllocationContextHeap(pThread->GetAllocContext(), sc->thread_number))
         {
+#ifdef FEATURE_MULTITHREADING
             InlinedThreadStaticRoot* pRoot = pThread->GetInlinedThreadStaticList();
             while (pRoot != NULL)
             {
@@ -113,6 +112,7 @@ void GCToEEInterface::GcScanRoots(ScanFunc* fn, int condemned, int max_gen, Scan
 
             STRESS_LOG1(LF_GC | LF_GCROOTS, LL_INFO100, "{ Scanning Thread's %p thread statics root. \n", pThread);
             EnumGcRef(pThread->GetThreadStaticStorage(), GCRK_Object, fn, sc);
+#endif // FEATURE_MULTITHREADING
 
             STRESS_LOG1(LF_GC | LF_GCROOTS, LL_INFO100, "{ Starting scan of Thread %p\n", pThread);
             sc->thread_under_crawl = pThread;
@@ -136,7 +136,17 @@ void GCToEEInterface::GcEnumAllocContexts(enum_alloc_context_func* fn, void* par
 {
     FOREACH_THREAD(thread)
     {
-        (*fn) (thread->GetAllocContext(), param);
+        ee_alloc_context* palloc_context = thread->GetEEAllocContext();
+        gc_alloc_context* ac = palloc_context->GetGCAllocContext();
+        (*fn) (ac, param);
+        // The GC may zero the alloc_ptr and alloc_limit fields of AC during enumeration and we need to keep
+        // combined_limit up-to-date. Note that the GC has multiple threads running this enumeration concurrently
+        // with no synchronization. If you need to change this code think carefully about how that concurrency
+        // may affect the results.
+        if (ac->alloc_limit == 0 && palloc_context->combined_limit != 0)
+        {
+            palloc_context->combined_limit = 0;
+        }
     }
     END_FOREACH_THREAD
 }
@@ -389,23 +399,23 @@ void GCToEEInterface::StompWriteBarrier(WriteBarrierParameters* args)
         //     On architectures with strong ordering, we only need to prevent compiler reordering.
         //     Otherwise we put a process-wide fence here (so that we could use an ordinary read in the barrier)
 
-#if defined(HOST_ARM64) || defined(HOST_ARM)
+#if defined(HOST_ARM64) || defined(HOST_ARM) || defined(HOST_LOONGARCH64) || defined(HOST_RISCV64)
         if (!is_runtime_suspended)
         {
             // If runtime is not suspended, force all threads to see the changed table before seeing updated heap boundaries.
             // See: http://vstfdevdiv:8080/DevDiv2/DevDiv/_workitems/edit/346765
-            FlushProcessWriteBuffers();
+            minipal_memory_barrier_process_wide();
         }
 #endif
 
         g_lowest_address = args->lowest_address;
         g_highest_address = args->highest_address;
 
-#if defined(HOST_ARM64) || defined(HOST_ARM)
+#if defined(HOST_ARM64) || defined(HOST_ARM) || defined(HOST_LOONGARCH64) || defined(HOST_RISCV64)
         if (!is_runtime_suspended)
         {
             // If runtime is not suspended, force all threads to see the changed state before observing future allocations.
-            FlushProcessWriteBuffers();
+            minipal_memory_barrier_process_wide();
         }
 #endif
         return;
@@ -529,6 +539,7 @@ bool GCToEEInterface::WasCurrentThreadCreatedByGC()
     return ThreadStore::RawGetCurrentThread()->IsGCSpecial();
 }
 
+#ifdef FEATURE_MULTITHREADING
 struct ThreadStubArguments
 {
     void (*m_pRealStartRoutine)(void*);
@@ -558,13 +569,15 @@ static bool CreateNonSuspendableThread(void (*threadStart)(void*), void* arg, co
             delete threadStubArgs;
             return false;
         }
-        strcpy(name_copy, name);
+
+        memcpy(name_copy, name, name_length);
+        name_copy[name_length] = '\0';
         threadStubArgs->m_name = name_copy;
     }
 
     // Helper used to wrap the start routine of GC threads so we can do things like initialize the
     // thread state which requires running in the new thread's context.
-    auto threadStub = [](void* argument) -> DWORD
+    auto threadStub = [](void* argument) -> uint32_t
         {
             ThreadStore::RawGetCurrentThread()->SetGCSpecial();
 
@@ -572,6 +585,8 @@ static bool CreateNonSuspendableThread(void (*threadStart)(void*), void* arg, co
             PalSetCurrentThreadName(pStartContext->m_name);
             auto realStartRoutine = pStartContext->m_pRealStartRoutine;
             void* realContext = pStartContext->m_pRealContext;
+
+            delete[] pStartContext->m_name;
             delete pStartContext;
 
             STRESS_LOG_RESERVE_MEM(GC_STRESSLOG_MULTIPLY);
@@ -590,9 +605,11 @@ static bool CreateNonSuspendableThread(void (*threadStart)(void*), void* arg, co
 
     return true;
 }
+#endif // FEATURE_MULTITHREADING
 
 bool GCToEEInterface::CreateThread(void (*threadStart)(void*), void* arg, bool is_suspendable, const char* name)
 {
+#ifdef FEATURE_MULTITHREADING
     if (!is_suspendable)
         return CreateNonSuspendableThread(threadStart, arg, name);
 
@@ -608,7 +625,7 @@ bool GCToEEInterface::CreateThread(void (*threadStart)(void*), void* arg, bool i
 
     // Helper used to wrap the start routine of background GC threads so we can do things like initialize the
     // thread state which requires running in the new thread's context.
-    auto threadStub = [](void* argument) -> DWORD
+    auto threadStub = [](void* argument) -> uint32_t
         {
             ThreadStubArguments* pStartContext = (ThreadStubArguments*)argument;
 
@@ -640,11 +657,14 @@ bool GCToEEInterface::CreateThread(void (*threadStart)(void*), void* arg, bool i
         return false;
     }
 
-    uint32_t res = threadStubArgs.m_ThreadStartedEvent.Wait(INFINITE, FALSE);
+    uint32_t res = threadStubArgs.m_ThreadStartedEvent.Wait(INFINITE, FALSE, false);
     threadStubArgs.m_ThreadStartedEvent.CloseEvent();
     ASSERT(res == WAIT_OBJECT_0);
 
     return true;
+#else
+    return false;
+#endif // FEATURE_MULTITHREADING
 }
 
 // NativeAOT does not use async pinned handles
@@ -710,8 +730,8 @@ void GCToEEInterface::DiagAddNewRegion(int generation, uint8_t* rangeStart, uint
 
 MethodTable* GCToEEInterface::GetFreeObjectMethodTable()
 {
-    assert(g_pFreeObjectEEType != nullptr);
-    return (MethodTable*)g_pFreeObjectEEType;
+    assert(g_pFreeObjectMethodTable != nullptr);
+    return (MethodTable*)g_pFreeObjectMethodTable;
 }
 
 bool GCToEEInterface::GetBooleanConfigValue(const char* privateKey, const char* publicKey, bool* value)
@@ -782,21 +802,43 @@ void GCToEEInterface::LogErrorToHost(const char *message)
 
 uint64_t GCToEEInterface::GetThreadOSThreadId(Thread* thread)
 {
-    return (uint64_t)thread->GetPalThreadIdForLogging();
+    return (uint64_t)thread->GetOSThreadId();
 }
 
 bool GCToEEInterface::GetStringConfigValue(const char* privateKey, const char* publicKey, const char** value)
 {
-    UNREFERENCED_PARAMETER(privateKey);
-    UNREFERENCED_PARAMETER(publicKey);
-    UNREFERENCED_PARAMETER(value);
+    if (g_pRhConfig->ReadStringConfigValue(privateKey, value))
+    {
+        return true;
+    }
+
+    if (publicKey)
+    {
+        return g_pRhConfig->ReadKnobStringValue(publicKey, value);
+    }
 
     return false;
 }
 
 void GCToEEInterface::FreeStringConfigValue(const char* value)
 {
-    delete[] value;
+    g_pRhConfig->FreeStringConfigValue(value);
+}
+
+void GCToEEInterface::TriggerClientBridgeProcessing(MarkCrossReferencesArgs* args)
+{
+#ifdef FEATURE_JAVAMARSHAL
+    JavaMarshalNative::TriggerClientBridgeProcessing(args);
+#endif
+}
+
+bool GCToEEInterface::IsClientBridgeProcessingActive()
+{
+#ifdef FEATURE_JAVAMARSHAL
+    return JavaMarshalNative::IsGCBridgeActive();
+#else
+    return false;
+#endif
 }
 
 #endif // !DACCESS_COMPILE

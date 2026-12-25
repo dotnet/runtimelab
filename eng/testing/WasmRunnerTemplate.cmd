@@ -40,24 +40,14 @@ if [%XHARNESS_COMMAND%] == [] (
 
 if /I [%XHARNESS_COMMAND%] == [test] (
     if [%JS_ENGINE%] == [] (
-        if /I [%SCENARIO%] == [WasmTestOnNodeJS] (
-            set "JS_ENGINE=--engine^=NodeJS"
-        ) else (
-            set "JS_ENGINE=--engine^=V8"
-        )
+        set "JS_ENGINE=--engine^=V8"
     )
     if [%MAIN_JS%] == [] (
-        set "MAIN_JS=--js-file^=test-main.js"
+        set "MAIN_JS=--js-file^=test-main.mjs"
     )
 
     if [%JS_ENGINE_ARGS%] == [] (
         set "JS_ENGINE_ARGS=--engine-arg^=--stack-trace-limit^=1000"
-        if /I NOT [%SCENARIO%] == [WasmTestOnNodeJS] (
-            set "JS_ENGINE_ARGS=%JS_ENGINE_ARGS% --engine-arg^=--module"
-        )
-        if /I [%SCENARIO%] == [WasmTestOnNodeJS] (
-            set "JS_ENGINE_ARGS=%JS_ENGINE_ARGS% --engine-arg^=--experimental-wasm-eh"
-        )
     )
 ) else (
     if /I [%SCENARIO%] == [WasmTestOnChrome] (
@@ -87,7 +77,15 @@ if [%XHARNESS_ARGS%] == [] (
 )
 
 if [%XUNIT_RANDOM_ORDER_SEED%] NEQ [] (
-    set "WasmXHarnessMonoArgs=%WasmXHarnessMonoArgs% --setenv=XUNIT_RANDOM_ORDER_SEED=%XUNIT_RANDOM_ORDER_SEED%"
+    set "WasmXHarnessRuntimeArgs=%WasmXHarnessRuntimeArgs% --setenv=XUNIT_RANDOM_ORDER_SEED=%XUNIT_RANDOM_ORDER_SEED%"
+)
+
+:: The app doesn't inherit the host environment, so tell it when it runs in CI ([SkipOnCI], PlatformDetection.IsNotBrowserOnCI).
+set "_IS_CI="
+if defined HELIX_WORKITEM_ROOT set "_IS_CI=1"
+if defined DOTNET_CI set "_IS_CI=1"
+if defined _IS_CI (
+    set "WasmXHarnessRuntimeArgs=%WasmXHarnessRuntimeArgs% --setenv=DOTNET_CI=true"
 )
 
 echo EXECUTION_DIR=%EXECUTION_DIR%

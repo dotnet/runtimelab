@@ -19,12 +19,10 @@ using Xunit.Abstractions;
 namespace SampleSynthesisTests
 {
     [ConditionalClass(typeof(PlatformDetection), nameof(PlatformDetection.IsNotWindowsNanoNorServerCore))] // No SAPI on Nano or Server Core
-    [SkipOnMono("No SAPI on Mono")]
     public class SynthesizeRecognizeTests : FileCleanupTestBase
     {
         // Our Windows 7 and Windows 8.1 queues seem to have no recognizers installed
-        public static bool HasInstalledRecognizers => PlatformDetection.IsNotMonoRuntime &&
-                                                      PlatformDetection.IsNotWindowsNanoNorServerCore &&
+        public static bool HasInstalledRecognizers => PlatformDetection.IsNotWindowsNanoNorServerCore &&
                                                       SpeechRecognitionEngine.InstalledRecognizers().Count > 0;
 
         private ITestOutputHelper _output;
@@ -34,21 +32,21 @@ namespace SampleSynthesisTests
             _output = output;
         }
 
-        [ConditionalFact(nameof(HasInstalledRecognizers))]
+        [ConditionalFact(typeof(SynthesizeRecognizeTests), nameof(HasInstalledRecognizers))]
         public void SpeechSynthesizerToSpeechRecognitionEngine1()
         {
             // word chosen to be recognized with high confidence
             SpeechSynthesizerToSpeechRecognitionEngine_Core("recognize", "recognize");
         }
 
-        [ConditionalFact(nameof(HasInstalledRecognizers))]
+        [ConditionalFact(typeof(SynthesizeRecognizeTests), nameof(HasInstalledRecognizers))]
         public void SpeechSynthesizerToSpeechRecognitionEngine2()
         {
             // word chosen to be recognized with high confidence
             SpeechSynthesizerToSpeechRecognitionEngine_Core("apple", "apple");
         }
 
-        [ConditionalFact(nameof(HasInstalledRecognizers))]
+        [ConditionalFact(typeof(SynthesizeRecognizeTests), nameof(HasInstalledRecognizers))]
         public void SpeechSynthesizerToSpeechRecognitionEngine_SilenceFails()
         {
             SpeechSynthesizerToSpeechRecognitionEngine_Core("    ", null);
@@ -56,9 +54,6 @@ namespace SampleSynthesisTests
 
         private void SpeechSynthesizerToSpeechRecognitionEngine_Core(string input, string output)
         {
-            if (PlatformDetection.IsWindows7 && PlatformDetection.IsX86Process)
-                return; // Flaky on this configuration
-
             RetryHelper.Execute(() => // Flaky in some cases
             {
                 if (Thread.CurrentThread.CurrentCulture.ToString() != "en-US")
@@ -148,7 +143,7 @@ namespace SampleSynthesisTests
             });
         }
 
-        [ConditionalFact(nameof(HasInstalledRecognizers))]
+        [ConditionalFact(typeof(SynthesizeRecognizeTests), nameof(HasInstalledRecognizers))]
         public void SpeechRecognitionEngineInvalidInput()
         {
             using var ms = new MemoryStream();
@@ -160,7 +155,7 @@ namespace SampleSynthesisTests
             }
         }
 
-        [ConditionalFact(nameof(HasInstalledRecognizers))]
+        [ConditionalFact(typeof(SynthesizeRecognizeTests), nameof(HasInstalledRecognizers))]
         public void SpeechRecognitionEngineProperties()
         {
             using (var rec = new SpeechRecognitionEngine())

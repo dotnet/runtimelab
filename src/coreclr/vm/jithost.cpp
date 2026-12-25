@@ -6,6 +6,7 @@
 #include "utilcode.h"
 #include "corjit.h"
 #include "jithost.h"
+#include "minipal/time.h"
 
 void* JitHost::allocateMemory(size_t size)
 {
@@ -21,33 +22,69 @@ void JitHost::freeMemory(void* block)
     delete [] (BYTE*)block;
 }
 
-int JitHost::getIntConfigValue(const WCHAR* name, int defaultValue)
+int JitHost::getIntConfigValue(const char* name, int defaultValue)
 {
     WRAPPER_NO_CONTRACT;
 
+    if (!strcmp(name, "EnableHWIntrinsic"))
+    {
+        return g_pConfig->EnableHWIntrinsic() ? 1 : 0;
+    }
+
+    StackSString str;
+    SString(SString::Utf8Literal, name).ConvertToUnicode(str);
+
     // Translate JIT call into runtime configuration query
-    CLRConfig::ConfigDWORDInfo info{ name, (DWORD)defaultValue, CLRConfig::LookupOptions::Default };
+    CLRConfig::ConfigDWORDInfo info{ str.GetUnicode(), (DWORD)defaultValue, CLRConfig::LookupOptions::Default };
 
     // Perform a CLRConfig look up on behalf of the JIT.
     return CLRConfig::GetConfigValue(info);
 }
 
-const WCHAR* JitHost::getStringConfigValue(const WCHAR* name)
+const char* JitHost::getStringConfigValue(const char* name)
 {
     WRAPPER_NO_CONTRACT;
+
+    StackSString str;
+    SString(SString::Utf8Literal, name).ConvertToUnicode(str);
 
     // Translate JIT call into runtime configuration query
-    CLRConfig::ConfigStringInfo info{ name, CLRConfig::LookupOptions::Default };
+    CLRConfig::ConfigStringInfo info{ str.GetUnicode(), CLRConfig::LookupOptions::Default };
 
     // Perform a CLRConfig look up on behalf of the JIT.
-    return CLRConfig::GetConfigValue(info);
+    LPWSTR allocatedStr = CLRConfig::GetConfigValue(info);
+
+    if (allocatedStr == nullptr)
+    {
+        return nullptr;
+    }
+
+    size_t sourceLength = u16_strlen(allocatedStr) + 1;
+    size_t length = minipal_get_length_utf16_to_utf8((const CHAR16_T*)allocatedStr, sourceLength, 0);
+    if (length == 0)
+    {
+        CLRConfig::FreeConfigString(allocatedStr);
+        return nullptr;
+    }
+
+    AStringHolder utf8Result(new char[length]);
+    size_t converted = minipal_convert_utf16_to_utf8((const CHAR16_T*)allocatedStr, sourceLength, utf8Result, length, 0);
+
+    CLRConfig::FreeConfigString(allocatedStr);
+
+    if (converted == 0)
+    {
+        return nullptr;
+    }
+
+    return utf8Result.Detach();
 }
 
-void JitHost::freeStringConfigValue(const WCHAR* value)
+void JitHost::freeStringConfigValue(const char* value)
 {
     WRAPPER_NO_CONTRACT;
 
-    CLRConfig::FreeConfigString(const_cast<WCHAR*>(value));
+    delete[] value;
 }
 
 //
@@ -143,7 +180,7 @@ void JitHost::reclaim()
 {
     if (m_pCurrentCachedList != NULL || m_pPreviousCachedList != NULL)
     {
-        DWORD ticks = ::GetTickCount();
+        DWORD ticks = (DWORD)minipal_lowres_ticks();
 
         if (m_lastFlush == 0) // Just update m_lastFlush first time around
         {

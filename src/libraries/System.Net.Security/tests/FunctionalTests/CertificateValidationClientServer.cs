@@ -1,15 +1,19 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Net.Test.Common;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+using System.Threading;
 using System.Threading.Tasks;
 
+using Microsoft.DotNet.RemoteExecutor;
+using Microsoft.DotNet.XUnitExtensions;
 using Xunit;
 using Xunit.Abstractions;
-using Microsoft.DotNet.XUnitExtensions;
 
 namespace System.Net.Security.Tests
 {
@@ -36,7 +40,7 @@ namespace System.Net.Security.Tests
             _clientCertificate.Dispose();
         }
 
-        [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsNotWindows7))]
+        [ConditionalTheory]
         [InlineData(true, true)]
         [InlineData(false, true)]
         [InlineData(true, false)]
@@ -48,6 +52,15 @@ namespace System.Net.Security.Tests
                 throw new SkipTestException("Android does not support delayed certificate selection.");
             }
 
+            if (PlatformDetection.IsNetworkFrameworkEnabled() && !sendClientCertificate)
+            {
+                // Network.framework enforces ClientCertificateRequired itself and fails the handshake
+                // when the client presents no certificate, so RemoteCertificateValidationCallback never
+                // gets the chance to accept the absence that this case relies on. The resulting
+                // behavior is asserted by NetworkFramework_MissingClientCertificate_FailsHandshake.
+                throw new SkipTestException("Network.framework cannot request an optional client certificate.");
+            }
+
             X509Certificate? remoteCertificate = null;
 
             (SslStream client, SslStream server) = TestHelper.GetConnectedSslStreams();
@@ -55,8 +68,10 @@ namespace System.Net.Security.Tests
             using (server)
             {
                 int count = 0;
+                bool validationCallbackCalled = false;
                 SslClientAuthenticationOptions clientOptions = new SslClientAuthenticationOptions();
                 clientOptions.TargetHost = "localhost";
+                clientOptions.AllowTlsResume = false;
                 // Force Tls 1.2 to avoid issues with certain OpenSSL versions and Tls 1.3
                 // https://github.com/openssl/openssl/issues/7384
                 clientOptions.EnabledSslProtocols = SslProtocols.Tls12;
@@ -79,6 +94,7 @@ namespace System.Net.Security.Tests
                 serverOptions.ClientCertificateRequired = true;
                 serverOptions.RemoteCertificateValidationCallback = (sender, certificate, chain, sslPolicyErrors) =>
                 {
+                    validationCallbackCalled = true;
                     if (sendClientCertificate)
                     {
                         Assert.NotNull(certificate);
@@ -94,9 +110,13 @@ namespace System.Net.Security.Tests
                 };
 
 
+                Task clientTask = client.AuthenticateAsClientAsync(clientOptions);
+
                 await TestConfiguration.WhenAllOrAnyFailedWithTimeout(
-                                client.AuthenticateAsClientAsync(clientOptions),
-                                server.AuthenticateAsServerAsync(serverOptions));
+                    clientTask,
+                    server.AuthenticateAsServerAsync(serverOptions));
+
+                Assert.True(validationCallbackCalled);
 
                 // verify that the session is usable with or without client's certificate
                 await TestHelper.PingPong(client, server);
@@ -108,6 +128,65 @@ namespace System.Net.Security.Tests
                     Assert.NotNull(remoteCertificate);
                 }
             }
+        }
+
+        // Network.framework requires a client certificate once ClientCertificateRequired is set: it
+        // fails the handshake itself rather than surfacing SslPolicyErrors.RemoteCertificateNotAvailable
+        // to RemoteCertificateValidationCallback, because the API that would request a certificate
+        // optionally (sec_protocol_options_set_peer_authentication_optional) is unavailable on macOS.
+        // This documents that divergence: the handshake fails even when the callback accepts.
+        [ConditionalTheory(typeof(RemoteExecutor), nameof(RemoteExecutor.IsSupported))]
+        [PlatformSpecific(TestPlatforms.OSX)]
+        [InlineData(SslProtocols.Tls12, true)]
+        [InlineData(SslProtocols.Tls12, false)]
+        [InlineData(SslProtocols.Tls13, true)]
+        [InlineData(SslProtocols.Tls13, false)]
+        public async Task NetworkFramework_MissingClientCertificate_FailsHandshake(SslProtocols protocol, bool acceptMissingCertificate)
+        {
+            var psi = new ProcessStartInfo
+            {
+                Environment = { { "DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK", "1" } }
+            };
+
+            await RemoteExecutor.Invoke(static async (string protocolString, string acceptMissingCertificateString) =>
+            {
+                bool acceptMissingCertificate = bool.Parse(acceptMissingCertificateString);
+                bool validationCallbackInvoked = false;
+                (SslStream client, SslStream server) = TestHelper.GetConnectedSslStreams();
+                using (client)
+                using (server)
+                using (X509Certificate2 serverCertificate = Configuration.Certificates.GetServerCertificate())
+                using (CancellationTokenSource cts = new(TestConfiguration.PassingTestTimeout))
+                {
+                    var clientOptions = new SslClientAuthenticationOptions
+                    {
+                        TargetHost = "localhost",
+                        // Pin only the client: explicitly selecting TLS 1.2 on the server would use SecureTransport.
+                        EnabledSslProtocols = Enum.Parse<SslProtocols>(protocolString),
+                        RemoteCertificateValidationCallback = TestHelper.AllowAnyServerCertificate,
+                    };
+                    var serverOptions = new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = serverCertificate,
+                        ClientCertificateRequired = true,
+                        RemoteCertificateValidationCallback = (_, _, _, _) =>
+                        {
+                            validationCallbackInvoked = true;
+                            return acceptMissingCertificate;
+                        },
+                    };
+
+                    Task clientTask = client.AuthenticateAsClientAsync(clientOptions, cts.Token);
+
+                    // The verdict of the callback is irrelevant here - Network.framework has already
+                    // aborted the handshake by the time managed validation would run.
+                    await Assert.ThrowsAsync<AuthenticationException>(
+                        () => server.AuthenticateAsServerAsync(serverOptions, cts.Token));
+                    Assert.False(validationCallbackInvoked);
+
+                    await clientTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                }
+            }, protocol.ToString(), acceptMissingCertificate.ToString(), new RemoteInvokeOptions { StartInfo = psi }).DisposeAsync();
         }
 
         public enum ClientCertSource
@@ -128,21 +207,6 @@ namespace System.Net.Security.Tests
             server.Start();
 
             _clientCertificateRemovedByFilter = false;
-
-            if (PlatformDetection.IsWindows7 &&
-                clientCertSource == ClientCertSource.ClientCertificate &&
-                !Capability.IsTrustedRootCertificateInstalled())
-            {
-                // https://technet.microsoft.com/en-us/library/hh831771.aspx#BKMK_Changes2012R2
-                // Starting with Windows 8, the "Management of trusted issuers for client authentication" has changed:
-                // The behavior to send the Trusted Issuers List by default is off.
-                //
-                // In Windows 7 the Trusted Issuers List is sent within the Server Hello TLS record. This list is built
-                // by the server using certificates from the Trusted Root Authorities certificate store.
-                // The client side will use the Trusted Issuers List, if not empty, to filter proposed certificates.
-                // This filtering happens only when using the ClientCertificates collection
-                _clientCertificateRemovedByFilter = true;
-            }
 
             using (var clientConnection = new TcpClient())
             {
@@ -185,7 +249,10 @@ namespace System.Net.Security.Tests
                         TargetHost = Guid.NewGuid().ToString("N"),
                         ClientCertificates = clientCerts,
                         EnabledSslProtocols = SslProtocolSupport.DefaultSslProtocols,
-                        CertificateChainPolicy = new X509ChainPolicy(),
+                        CertificateChainPolicy = new X509ChainPolicy()
+                        {
+                            RevocationMode = X509RevocationMode.NoCheck,
+                        }
                     };
 
                     if (clientCertSource == ClientCertSource.CertificateContext)
@@ -301,6 +368,93 @@ namespace System.Net.Security.Tests
                     $"chain cert: subject={element.Certificate.Subject}, issuer={element.Certificate.Issuer}, thumbprint={element.Certificate.Thumbprint}");
             }
             Assert.Equal(cert.Issuer, trustedChain.ChainElements[1].Certificate.Subject);
+        }
+
+        [Fact]
+        public async Task RemoteCertificateValidationCallback_ExtraStoreCertificates_NotDisposed()
+        {
+            // Test that certificates added to ExtraStore during RemoteCertificateValidationCallback
+            // are not disposed by SslStream, avoiding NullReferenceException on subsequent uses.
+            // Also verify that certificates from ChainElements are not disposed.
+
+            // Create a shared certificate that will be reused across multiple connections
+            using X509Certificate2 sharedCertificate = Configuration.Certificates.GetServerCertificate();
+
+            int connectionCount = 0;
+            List<X509Certificate2> chainElementCertificates = new List<X509Certificate2>();
+
+            // Perform multiple connections to ensure the certificate can be reused
+            for (int i = 0; i < 2; i++)
+            {
+                (SslStream client, SslStream server) = TestHelper.GetConnectedSslStreams();
+                using (client)
+                using (server)
+                {
+                    bool shouldRebuildChain = i == 1;
+                    
+                    SslClientAuthenticationOptions clientOptions = new SslClientAuthenticationOptions
+                    {
+                        TargetHost = "localhost",
+                        AllowTlsResume = false,
+                        RemoteCertificateValidationCallback = (sender, cert, chain, errors) =>
+                        {
+                            connectionCount++;
+                            // Add a shared certificate to ExtraStore, simulating user code that
+                            // adds custom CA certificates for validation
+                            chain!.ChainPolicy.ExtraStore.Add(sharedCertificate);
+
+                            // The certificate should remain valid for subsequent uses
+                            Assert.NotEqual(IntPtr.Zero, sharedCertificate.Handle);
+
+                            // On second iteration, rebuild the chain to ensure no NullReferenceException
+                            if (shouldRebuildChain)
+                            {
+                                chain.Reset();
+                                _ = chain.Build((X509Certificate2)cert!);
+                            }
+
+                            // Save certificates from ChainElements to verify they're not disposed later
+                            if (i == 0)
+                            {
+                                foreach (X509ChainElement element in chain.ChainElements)
+                                {
+                                    chainElementCertificates.Add(element.Certificate);
+                                }
+                            }
+
+                            return true;
+                        }
+                    };
+
+                    SslServerAuthenticationOptions serverOptions = new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _serverCertificate
+                    };
+
+                    await TestConfiguration.WhenAllOrAnyFailedWithTimeout(
+                        client.AuthenticateAsClientAsync(clientOptions, CancellationToken.None),
+                        server.AuthenticateAsServerAsync(serverOptions, CancellationToken.None));
+                }
+
+                // Verify the certificate was not disposed after the connection closed
+                Assert.Equal(i + 1, connectionCount);
+                Assert.NotEqual(IntPtr.Zero, sharedCertificate.Handle);
+
+                // On first iteration, verify ChainElements certificates are not disposed
+                if (i == 0)
+                {
+                    foreach (X509Certificate2 chainCert in chainElementCertificates)
+                    {
+                        Assert.NotEqual(IntPtr.Zero, chainCert.Handle);
+                    }
+                }
+            }
+
+            // After all connections, verify ChainElements certificates are still valid
+            foreach (X509Certificate2 chainCert in chainElementCertificates)
+            {
+                Assert.NotEqual(IntPtr.Zero, chainCert.Handle);
+            }
         }
     }
 }

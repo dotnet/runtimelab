@@ -1,192 +1,48 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
-.macro NESTED_ENTRY Name, Section, Handler
-        LEAF_ENTRY \Name, \Section
-        .ifnc \Handler, NoHandler
-#if defined(__APPLE__)
-        .cfi_personality 0x9b, C_FUNC(\Handler) // 0x9b == DW_EH_PE_indirect | DW_EH_PE_pcrel | DW_EH_PE_sdata4
+#include <arm64/AsmMacros_Unix.inc>
+
+// Inlined version of GetThreadEEAllocContext. Target cannot be x0 or x1.
+.macro INLINE_GET_ALLOC_CONTEXT_BASE target
+        .ifc  \target, x0
+                .error "target cannot be x0"
+        .endif
+        .ifc  \target, x1
+                .error "target cannot be x1"
+        .endif
+        .ifc  \target, x2
+                .error "target cannot be x2"
+        .endif
+
+#ifdef FEATURE_EMULATED_TLS
+        PROLOG_SAVE_REG_PAIR_INDEXED      fp, lr, -0x30
+        PROLOG_SAVE_REG_PAIR              x0, x1, 0x10
+        PROLOG_SAVE_REG                   x2, 0x20
+
+        bl      C_FUNC(GetThreadEEAllocContext)
+        mov     \target, x0
+
+        EPILOG_RESTORE_REG                x2, 0x20
+        EPILOG_RESTORE_REG_PAIR           x0, x1, 0x10
+        EPILOG_RESTORE_REG_PAIR_INDEXED   fp, lr, 0x30
 #else
-        .cfi_personality 0x1b, C_FUNC(\Handler) // 0x1b == DW_EH_PE_pcrel | DW_EH_PE_sdata4
-#endif
+        PROLOG_SAVE_REG_PAIR_INDEXED      x0, lr, -0x10
+        INLINE_GET_TLS_VAR \target, C_FUNC(t_runtime_thread_locals)
+
+        .ifnc OFFSETOF__RuntimeThreadLocals__ee_alloc_context, 0
+                add     \target, \target, OFFSETOF__RuntimeThreadLocals__ee_alloc_context
         .endif
-.endm
 
-.macro NESTED_END Name, Section
-        LEAF_END \Name, \Section
-.endm
-
-.macro PATCH_LABEL Name
-#if defined(__APPLE__)
-        .alt_entry C_FUNC(\Name)
-        .private_extern C_FUNC(\Name)
-#else
-        .global C_FUNC(\Name)
-#endif
-C_FUNC(\Name):
-.endm
-
-.macro LEAF_ENTRY Name, Section
-        .global C_FUNC(\Name)
-#if defined(__APPLE__)
-        .text
-        .p2align        2
-#else
-        .type \Name, %function
-#endif
-C_FUNC(\Name):
-        .cfi_startproc
-.endm
-
-.macro LEAF_END Name, Section
-#if !defined(__APPLE__)
-        .size \Name, .-\Name
-#endif
-        .cfi_endproc
-.endm
-
-.macro LEAF_END_MARKED Name, Section
-C_FUNC(\Name\()_End):
-        .global C_FUNC(\Name\()_End)
-        LEAF_END \Name, \Section
-        // make sure this symbol gets its own address
-        nop
-.endm
-
-.macro PREPARE_EXTERNAL_VAR Name, HelperReg
-#if defined(__APPLE__)
-        adrp    \HelperReg, C_FUNC(\Name)@GOTPAGE
-        ldr     \HelperReg, [\HelperReg, C_FUNC(\Name)@GOTPAGEOFF]
-#else
-        adrp    \HelperReg, C_FUNC(\Name)
-        add     \HelperReg, \HelperReg, :lo12:C_FUNC(\Name)
+        EPILOG_RESTORE_REG_PAIR_INDEXED   x0, lr, 0x10
 #endif
 .endm
 
-.macro PROLOG_STACK_ALLOC Size
-        sub sp, sp, \Size
-.endm
-
-.macro EPILOG_STACK_FREE Size
-        add sp, sp, \Size
-        .cfi_adjust_cfa_offset -\Size
-.endm
-
-.macro EPILOG_STACK_RESTORE
-        mov sp, fp
-        .cfi_restore sp
-.endm
-
-.macro PROLOG_SAVE_REG reg, ofs
-        str \reg, [sp, \ofs]
-        .cfi_rel_offset \reg, \ofs
-.endm
-
-.macro PROLOG_SAVE_REG_PAIR reg1, reg2, ofs
-        stp \reg1, \reg2, [sp, \ofs]
-        .cfi_rel_offset \reg1, \ofs
-        .cfi_rel_offset \reg2, \ofs + 8
-        .ifc \reg1, fp
-        mov fp, sp
-        .cfi_def_cfa_register fp
-        .endif
-.endm
-
-.macro PROLOG_SAVE_REG_PAIR_INDEXED reg1, reg2, ofs
-        stp \reg1, \reg2, [sp, \ofs]!
-        .cfi_adjust_cfa_offset -\ofs
-        .cfi_rel_offset \reg1, 0
-        .cfi_rel_offset \reg2, 8
-        .ifc \reg1, fp
-        mov fp, sp
-        .cfi_def_cfa_register fp
-        .endif
-.endm
-
-.macro EPILOG_RESTORE_REG reg, ofs
-        ldr \reg, [sp, \ofs]
-        .cfi_restore \reg
-.endm
-
-.macro EPILOG_RESTORE_REG_PAIR reg1, reg2, ofs
-        ldp \reg1, \reg2, [sp, \ofs]
-        .cfi_restore \reg1
-        .cfi_restore \reg2
-.endm
-
-.macro EPILOG_RESTORE_REG_PAIR_INDEXED reg1, reg2, ofs
-        ldp \reg1, \reg2, [sp], \ofs
-        .cfi_restore \reg1
-        .cfi_restore \reg2
-        .cfi_adjust_cfa_offset -\ofs
-.endm
-
-.macro EPILOG_RETURN
-        ret
-.endm
-
-.macro EMIT_BREAKPOINT
-        brk #0
-.endm
-
-//-----------------------------------------------------------------------------
-// Define the prolog for a TransitionFrame-based method. This macro should be called first in the method and
-// comprises the entire prolog (i.e. don't modify SP after calling this).The locals must be 8 byte aligned
-//
-// Stack layout:
-//
-// (stack parameters)
-// ...
-// fp
-// lr
-// CalleeSavedRegisters::x28
-// CalleeSavedRegisters::x27
-// CalleeSavedRegisters::x26
-// CalleeSavedRegisters::x25
-// CalleeSavedRegisters::x24
-// CalleeSavedRegisters::x23
-// CalleeSavedRegisters::x22
-// CalleeSavedRegisters::x21
-// CalleeSavedRegisters::x20
-// CalleeSavedRegisters::x19
-// CalleeSavedRegisters::x30 (Lr)
-// CalleeSavedRegisters::x29 (Fp)
-// ArgumentRegisters::x7
-// ArgumentRegisters::x6
-// ArgumentRegisters::x5
-// ArgumentRegisters::x4
-// ArgumentRegisters::x3
-// ArgumentRegisters::x2
-// ArgumentRegisters::x1
-// ArgumentRegisters::x0
-// FloatRegisters::q7
-// FloatRegisters::q6
-// FloatRegisters::q5
-// FloatRegisters::q4
-// FloatRegisters::q3
-// FloatRegisters::q2
-// FloatRegisters::q1
-// FloatRegisters::q0
-.macro PROLOG_WITH_TRANSITION_BLOCK extraLocals = 0, SaveFPArgs = 1
-
-        __PWTB_FloatArgumentRegisters = \extraLocals
-        __PWTB_SaveFPArgs = \SaveFPArgs
-
-        .if ((__PWTB_FloatArgumentRegisters % 16) != 0)
-                __PWTB_FloatArgumentRegisters = __PWTB_FloatArgumentRegisters + 8
-        .endif
-
-        __PWTB_TransitionBlock = __PWTB_FloatArgumentRegisters
-
-        .if (__PWTB_SaveFPArgs == 1)
-            __PWTB_TransitionBlock = __PWTB_TransitionBlock + SIZEOF__FloatArgumentRegisters
-        .endif
-
-        __PWTB_StackAlloc = __PWTB_TransitionBlock
-        __PWTB_ArgumentRegisters = __PWTB_StackAlloc + 104
-        __PWTB_ArgumentRegister_FirstArg = __PWTB_ArgumentRegisters + 8
-
+// Pushes a TransitionBlock on the stack without saving the argument registers.
+// See the PROLOG_WITH_TRANSITION_BLOCK macro for the stack layout.
+.macro PUSH_COOP_PINVOKE_FRAME target
         PROLOG_SAVE_REG_PAIR_INDEXED   fp, lr, -176
+
         // Spill callee saved registers
         PROLOG_SAVE_REG_PAIR   x19, x20, 16
         PROLOG_SAVE_REG_PAIR   x21, x22, 32
@@ -194,110 +50,63 @@ C_FUNC(\Name\()_End):
         PROLOG_SAVE_REG_PAIR   x25, x26, 64
         PROLOG_SAVE_REG_PAIR   x27, x28, 80
 
-        // Allocate space for the rest of the frame
-        PROLOG_STACK_ALLOC  __PWTB_StackAlloc
-
-        // Spill argument registers.
-        SAVE_ARGUMENT_REGISTERS        sp, __PWTB_ArgumentRegisters
-
-        .if (__PWTB_SaveFPArgs == 1)
-                SAVE_FLOAT_ARGUMENT_REGISTERS sp, \extraLocals
-        .endif
-
+        mov     \target, sp
 .endm
 
-//-----------------------------------------------------------------------------
-// The Following sets of SAVE_*_REGISTERS expect the memory to be reserved and
-// base address to be passed in $reg
-//
-
-// Reserve 72 bytes of memory before calling  SAVE_ARGUMENT_REGISTERS
-.macro SAVE_ARGUMENT_REGISTERS reg, ofs
-
-        str                    x8, [\reg, #(\ofs)]
-        stp                    x0, x1, [\reg, #(\ofs + 8)]
-        stp                    x2, x3, [\reg, #(\ofs + 24)]
-        stp                    x4, x5, [\reg, #(\ofs + 40)]
-        stp                    x6, x7, [\reg, #(\ofs + 56)]
-
-.endm
-
-// Reserve 128 bytes of memory before calling  SAVE_FLOAT_ARGUMENT_REGISTERS
-.macro SAVE_FLOAT_ARGUMENT_REGISTERS reg, ofs
-
-        stp                    q0, q1, [\reg, #(\ofs)]
-        stp                    q2, q3, [\reg, #(\ofs + 32)]
-        stp                    q4, q5, [\reg, #(\ofs + 64)]
-        stp                    q6, q7, [\reg, #(\ofs + 96)]
-
-.endm
-
-.macro RESTORE_ARGUMENT_REGISTERS reg, ofs
-
-        ldr                    x8, [\reg, #(\ofs)]
-        ldp                    x0, x1, [\reg, #(\ofs + 8)]
-        ldp                    x2, x3, [\reg, #(\ofs + 24)]
-        ldp                    x4, x5, [\reg, #(\ofs + 40)]
-        ldp                    x6, x7, [\reg, #(\ofs + 56)]
-
-.endm
-
-.macro RESTORE_FLOAT_ARGUMENT_REGISTERS reg, ofs
-
-        ldp                    q0, q1, [\reg, #(\ofs)]
-        ldp                    q2, q3, [\reg, #(\ofs + 32)]
-        ldp                    q4, q5, [\reg, #(\ofs + 64)]
-        ldp                    q6, q7, [\reg, #(\ofs + 96)]
-
-.endm
-
-.macro EPILOG_BRANCH Target
-        b \Target
-.endm
-
-.macro EPILOG_BRANCH_REG reg
-
-        br \reg
-
-.endm
-
-
-.macro EPILOG_WITH_TRANSITION_BLOCK_RETURN
-
-        EPILOG_STACK_FREE                 __PWTB_StackAlloc
-
+.macro POP_COOP_PINVOKE_FRAME
         EPILOG_RESTORE_REG_PAIR   x19, x20, 16
         EPILOG_RESTORE_REG_PAIR   x21, x22, 32
         EPILOG_RESTORE_REG_PAIR   x23, x24, 48
         EPILOG_RESTORE_REG_PAIR   x25, x26, 64
         EPILOG_RESTORE_REG_PAIR   x27, x28, 80
         EPILOG_RESTORE_REG_PAIR_INDEXED fp, lr, 176
-        ret
-
 .endm
 
-
-//-----------------------------------------------------------------------------
-// Provides a matching epilog to PROLOG_WITH_TRANSITION_BLOCK and ends by preparing for tail-calling.
-// Since this is a tail call argument registers are restored.
+// Pushes a full TransitionBlock on the stack including argument registers and
+// floating point argument registers. Used for exception throw helpers where we
+// need to capture the complete register state including FP callee-saved registers.
 //
-.macro EPILOG_WITH_TRANSITION_BLOCK_TAILCALL
+// Stack layout (from low to high address):
+//   sp+0:     FP callee-saved registers (d8-d15, 64 bytes)
+//   sp+64:    FloatArgumentRegisters (q0-q7, 128 bytes)
+//   sp+192:   TransitionBlock start (176 bytes)
+//             - CalleeSavedRegisters (fp, lr, x19-x28 - 96 bytes)
+//             - padding (8 bytes)
+//             - x8 (8 bytes)
+//             - ArgumentRegisters (x0-x7, 64 bytes)
+//
+// On exit, \target contains the TransitionBlock pointer (sp+192).
+.macro PUSH_COOP_PINVOKE_FRAME_WITH_FLOATS target
+        PROLOG_SAVE_REG_PAIR_INDEXED   fp, lr, -176
 
-        .if (__PWTB_SaveFPArgs == 1)
-            RESTORE_FLOAT_ARGUMENT_REGISTERS  sp, __PWTB_FloatArgumentRegisters
-        .endif
+        // Spill callee saved registers
+        PROLOG_SAVE_REG_PAIR   x19, x20, 16
+        PROLOG_SAVE_REG_PAIR   x21, x22, 32
+        PROLOG_SAVE_REG_PAIR   x23, x24, 48
+        PROLOG_SAVE_REG_PAIR   x25, x26, 64
+        PROLOG_SAVE_REG_PAIR   x27, x28, 80
 
-        RESTORE_ARGUMENT_REGISTERS        sp, __PWTB_ArgumentRegisters
+        // Allocate space for FloatArgumentRegisters (128) + FP callee-saved (64) = 192 bytes
+        sub sp, sp, 192
 
-        EPILOG_STACK_FREE                 __PWTB_StackAlloc
+        // Save argument registers (x8, x0-x7) at offset 296 from sp (192 + 104)
+        SAVE_ARGUMENT_REGISTERS sp, 296
 
-        EPILOG_RESTORE_REG_PAIR   x19, x20, 16
-        EPILOG_RESTORE_REG_PAIR   x21, x22, 32
-        EPILOG_RESTORE_REG_PAIR   x23, x24, 48
-        EPILOG_RESTORE_REG_PAIR   x25, x26, 64
-        EPILOG_RESTORE_REG_PAIR   x27, x28, 80
-        EPILOG_RESTORE_REG_PAIR_INDEXED fp, lr, 176
+        // Save floating point argument registers (q0-q7) at sp+64
+        SAVE_FLOAT_ARGUMENT_REGISTERS sp, 64
 
+        // Save FP callee-saved registers (d8-d15) at sp+0
+        str     d8,  [sp, #0]
+        str     d9,  [sp, #8]
+        str     d10, [sp, #16]
+        str     d11, [sp, #24]
+        str     d12, [sp, #32]
+        str     d13, [sp, #40]
+        str     d14, [sp, #48]
+        str     d15, [sp, #56]
+
+        // Set target to TransitionBlock pointer
+        add     \target, sp, #192
 .endm
 
 // ------------------------------------------------------------------
@@ -365,19 +174,8 @@ $__RedirectionStubEndFuncName
 
 .endm
 
-//-----------------------------------------------------------------------------
-// Macro used to check (in debug builds only) whether the stack is 16-bytes aligned (a requirement before calling
-// out into C++/OS code). Invoke this directly after your prolog (if the stack frame size is fixed) or directly
-// before a call (if you have a frame pointer and a dynamic stack). A breakpoint will be invoked if the stack
-// is misaligned.
-//
-.macro  CHECK_STACK_ALIGNMENT
-
-#ifdef _DEBUG
-        add     x9, sp, xzr
-        tst     x9, #15
-        beq     0f
-        EMIT_BREAKPOINT
-0:
-#endif
+// Inlined version of RhpGetThread. Target cannot be x0.
+.macro INLINE_GETTHREAD target
+    INLINE_GET_TLS_VAR \target, C_FUNC(t_CurrentThreadInfo)
+    ldr     \target, [\target, #OFFSETOF__ThreadLocalInfo__m_pThread]
 .endm

@@ -17,6 +17,7 @@ internal static partial class Interop
 
         internal const int NS_ALL = 0;
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Ws2_32, SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         internal static unsafe partial int GetAddrInfoExW(
             string pName,
@@ -30,14 +31,16 @@ internal static partial class Interop
             delegate* unmanaged<int, int, NativeOverlapped*, void> lpCompletionRoutine,
             IntPtr* lpNameHandle);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Ws2_32)]
         internal static unsafe partial int GetAddrInfoExCancel(IntPtr* lpHandle);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Ws2_32)]
         internal static unsafe partial void FreeAddrInfoExW(AddressInfoEx* pAddrInfo);
 
         [StructLayout(LayoutKind.Sequential)]
-        internal unsafe struct AddressInfoEx
+        internal struct AddressInfoEx
         {
             internal AddressInfoHints ai_flags;
             internal AddressFamily ai_family;
@@ -45,11 +48,11 @@ internal static partial class Interop
             internal int ai_protocol;
             internal nuint ai_addrlen;
             internal IntPtr ai_canonname;    // Ptr to the canonical name - check for NULL
-            internal byte* ai_addr;          // Ptr to the sockaddr structure
+            internal unsafe byte* ai_addr;          // Ptr to the sockaddr structure
             internal IntPtr ai_blob;         // Unused ptr to blob data about provider
             internal IntPtr ai_bloblen;
             internal IntPtr ai_provider;     // Unused ptr to the namespace provider guid
-            internal AddressInfoEx* ai_next; // Next structure in linked list
+            internal unsafe AddressInfoEx* ai_next; // Next structure in linked list
         }
     }
 }

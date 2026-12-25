@@ -16,17 +16,15 @@ internal static partial class Interop
 {
     internal static partial class AppleCrypto
     {
-        private static readonly IdnMapping s_idnMapping = new IdnMapping();
-
         // Read data from connection (or an instance delegate captured context) and write it to data
         // dataLength comes in as the capacity of data, goes out as bytes written.
         // Note: the true type of dataLength is `size_t*`, but on macOS that's most equal to `void**`
-        internal unsafe delegate int SSLReadFunc(void* connection, byte* data, void** dataLength);
+        internal delegate int SSLReadFunc(void* connection, byte* data, void** dataLength);
 
         // (In the C decl for this function data is "const byte*", justifying the second type).
         // Read *dataLength from data and write it to connection (or an instance delegate captured context),
         // and set *dataLength to the number of bytes actually transferred.
-        internal unsafe delegate int SSLWriteFunc(void* connection, byte* data, void** dataLength);
+        internal delegate int SSLWriteFunc(void* connection, byte* data, void** dataLength);
 
         private static readonly SafeCreateHandle s_cfHttp2Str = CoreFoundation.CFStringCreateWithCString("h2");
         private static readonly SafeCreateHandle s_cfHttp11Str = CoreFoundation.CFStringCreateWithCString("http/1.1");
@@ -60,85 +58,91 @@ internal static partial class Interop
         }
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative, EntryPoint = "AppleCryptoNative_SslCreateContext")]
-        internal static partial System.Net.SafeSslHandle SslCreateContext(int isServer);
+        internal static unsafe partial System.Net.SafeSslHandle SslCreateContext(int isServer);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative, EntryPoint = "AppleCryptoNative_SslSetConnection")]
-        internal static partial int SslSetConnection(
+        internal static unsafe partial int SslSetConnection(
             SafeSslHandle sslHandle,
             IntPtr sslConnection);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative)]
-        private static partial int AppleCryptoNative_SslSetMinProtocolVersion(
+        private static unsafe partial int AppleCryptoNative_SslSetMinProtocolVersion(
             SafeSslHandle sslHandle,
             SslProtocols minProtocolId);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative)]
-        private static partial int AppleCryptoNative_SslSetMaxProtocolVersion(
+        private static unsafe partial int AppleCryptoNative_SslSetMaxProtocolVersion(
             SafeSslHandle sslHandle,
             SslProtocols maxProtocolId);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative)]
-        private static partial int AppleCryptoNative_SslCopyCertChain(
+        private static unsafe partial int AppleCryptoNative_SslCopyCertChain(
             SafeSslHandle sslHandle,
             out SafeX509ChainHandle pTrustOut,
             out int pOSStatus);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative)]
-        private static partial int AppleCryptoNative_SslCopyCADistinguishedNames(
+        private static unsafe partial int AppleCryptoNative_SslCopyCADistinguishedNames(
             SafeSslHandle sslHandle,
             out SafeCFArrayHandle pArrayOut,
             out int pOSStatus);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative)]
-        private static partial int AppleCryptoNative_SslSetBreakOnServerAuth(
+        private static unsafe partial int AppleCryptoNative_SslSetBreakOnServerAuth(
             SafeSslHandle sslHandle,
             int setBreak,
             out int pOSStatus);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative)]
-        private static partial int AppleCryptoNative_SslSetBreakOnClientAuth(
+        private static unsafe partial int AppleCryptoNative_SslSetBreakOnClientAuth(
             SafeSslHandle sslHandle,
             int setBreak,
             out int pOSStatus);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative)]
-        private static partial int AppleCryptoNative_SslSetBreakOnClientHello(
+        private static unsafe partial int AppleCryptoNative_SslSetBreakOnClientHello(
             SafeSslHandle sslHandle,
             int setBreak,
             out int pOSStatus);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative)]
-        private static partial int AppleCryptoNative_SslSetBreakOnCertRequested(
+        private static unsafe partial int AppleCryptoNative_SslSetBreakOnCertRequested(
             SafeSslHandle sslHandle,
             int setBreak,
             out int pOSStatus);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative)]
-        private static partial int AppleCryptoNative_SslSetCertificate(
+        private static unsafe partial int AppleCryptoNative_SslSetCertificate(
             SafeSslHandle sslHandle,
             SafeCreateHandle cfCertRefs);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative, StringMarshalling = StringMarshalling.Utf8)]
-        private static partial int AppleCryptoNative_SslSetTargetName(
+        private static unsafe partial int AppleCryptoNative_SslSetTargetName(
             SafeSslHandle sslHandle,
             string targetName,
             int cbTargetName,
             out int osStatus);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative, EntryPoint = "AppleCryptoNative_SSLSetALPNProtocols")]
-        internal static partial int SSLSetALPNProtocols(SafeSslHandle ctx, SafeCreateHandle cfProtocolsRefs, out int osStatus);
+        internal static unsafe partial int SSLSetALPNProtocols(SafeSslHandle ctx, SafeCreateHandle cfProtocolsRefs, out int osStatus);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative, EntryPoint = "AppleCryptoNative_SSLSetALPNProtocol")]
         internal static unsafe partial int SSLSetALPNProtocol(SafeSslHandle ctx, void* protocol, int length, out int osStatus);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative, EntryPoint = "AppleCryptoNative_SslGetAlpnSelected")]
-        internal static partial int SslGetAlpnSelected(SafeSslHandle ssl, out SafeCFDataHandle protocol);
+        internal static unsafe partial int SslGetAlpnSelected(SafeSslHandle ssl, out SafeCFDataHandle protocol);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative, EntryPoint = "AppleCryptoNative_SslHandshake")]
-        internal static partial PAL_TlsHandshakeState SslHandshake(SafeSslHandle sslHandle);
+        internal static unsafe partial PAL_TlsHandshakeState SslHandshake(SafeSslHandle sslHandle);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative)]
-        private static partial int AppleCryptoNative_SslSetAcceptClientCert(SafeSslHandle sslHandle);
+        private static unsafe partial int AppleCryptoNative_SslSetError(
+            SafeSslHandle sslHandle,
+            TlsAlertMessage alertMessage,
+            out int pOSStatus);
+
+        [LibraryImport(Interop.Libraries.AppleCryptoNative)]
+        private static unsafe partial int AppleCryptoNative_SslSetAcceptClientCert(SafeSslHandle sslHandle);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative, EntryPoint = "AppleCryptoNative_SslSetIoCallbacks")]
         internal static unsafe partial int SslSetIoCallbacks(
@@ -152,33 +156,31 @@ internal static partial class Interop
         [LibraryImport(Interop.Libraries.AppleCryptoNative, EntryPoint = "AppleCryptoNative_SslRead")]
         internal static unsafe partial PAL_TlsIo SslRead(SafeSslHandle sslHandle, byte* writeFrom, int count, out int bytesWritten);
 
-        [LibraryImport(Interop.Libraries.AppleCryptoNative)]
-        private static partial int AppleCryptoNative_SslIsHostnameMatch(
-            SafeSslHandle handle,
-            SafeCreateHandle cfHostname,
-            SafeCFDateHandle cfValidTime,
-            out int pOSStatus);
-
         [LibraryImport(Interop.Libraries.AppleCryptoNative, EntryPoint = "AppleCryptoNative_SslShutdown")]
-        internal static partial int SslShutdown(SafeSslHandle sslHandle);
+        internal static unsafe partial int SslShutdown(SafeSslHandle sslHandle);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative, EntryPoint = "AppleCryptoNative_SslGetCipherSuite")]
-        internal static partial int SslGetCipherSuite(SafeSslHandle sslHandle, out TlsCipherSuite cipherSuite);
+        internal static unsafe partial int SslGetCipherSuite(SafeSslHandle sslHandle, out TlsCipherSuite cipherSuite);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative, EntryPoint = "AppleCryptoNative_SslGetProtocolVersion")]
-        internal static partial int SslGetProtocolVersion(SafeSslHandle sslHandle, out SslProtocols protocol);
+        internal static unsafe partial int SslGetProtocolVersion(SafeSslHandle sslHandle, out SslProtocols protocol);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative, EntryPoint = "AppleCryptoNative_SslSetEnabledCipherSuites")]
         internal static unsafe partial int SslSetEnabledCipherSuites(SafeSslHandle sslHandle, uint* cipherSuites, int numCipherSuites);
 
         [LibraryImport(Interop.Libraries.AppleCryptoNative, EntryPoint = "AppleCryptoNative_SslSetCertificateAuthorities")]
-        internal static partial int SslSetCertificateAuthorities(SafeSslHandle sslHandle, SafeCreateHandle certificateOrArray, int replaceExisting);
+        internal static unsafe partial int SslSetCertificateAuthorities(SafeSslHandle sslHandle, SafeCreateHandle certificateOrArray, int replaceExisting);
 
-        internal static unsafe void SslSetCertificateAuthorities(SafeSslHandle sslHandle, ReadOnlySpan<IntPtr> certificates, bool replaceExisting)
+        internal static void SslSetCertificateAuthorities(SafeSslHandle sslHandle, ReadOnlySpan<IntPtr> certificates, bool replaceExisting)
         {
             using (SafeCreateHandle cfCertRefs = CoreFoundation.CFArrayCreate(certificates))
             {
-                int osStatus = SslSetCertificateAuthorities(sslHandle, cfCertRefs, replaceExisting ? 1 : 0);
+                int osStatus;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    osStatus = SslSetCertificateAuthorities(sslHandle, cfCertRefs, replaceExisting ? 1 : 0);
+                }
 
                 if (osStatus != 0)
                 {
@@ -189,7 +191,12 @@ internal static partial class Interop
 
         internal static void SslSetAcceptClientCert(SafeSslHandle sslHandle)
         {
-            int osStatus = AppleCryptoNative_SslSetAcceptClientCert(sslHandle);
+            int osStatus;
+            // SAFETY: To be audited
+            unsafe
+            {
+                osStatus = AppleCryptoNative_SslSetAcceptClientCert(sslHandle);
+            }
 
             if (osStatus != 0)
             {
@@ -199,7 +206,12 @@ internal static partial class Interop
 
         internal static void SslSetMinProtocolVersion(SafeSslHandle sslHandle, SslProtocols minProtocolId)
         {
-            int osStatus = AppleCryptoNative_SslSetMinProtocolVersion(sslHandle, minProtocolId);
+            int osStatus;
+            // SAFETY: To be audited
+            unsafe
+            {
+                osStatus = AppleCryptoNative_SslSetMinProtocolVersion(sslHandle, minProtocolId);
+            }
 
             if (osStatus != 0)
             {
@@ -209,7 +221,12 @@ internal static partial class Interop
 
         internal static void SslSetMaxProtocolVersion(SafeSslHandle sslHandle, SslProtocols maxProtocolId)
         {
-            int osStatus = AppleCryptoNative_SslSetMaxProtocolVersion(sslHandle, maxProtocolId);
+            int osStatus;
+            // SAFETY: To be audited
+            unsafe
+            {
+                osStatus = AppleCryptoNative_SslSetMaxProtocolVersion(sslHandle, maxProtocolId);
+            }
 
             if (osStatus != 0)
             {
@@ -221,7 +238,12 @@ internal static partial class Interop
         {
             SafeX509ChainHandle chainHandle;
             int osStatus;
-            int result = AppleCryptoNative_SslCopyCertChain(sslHandle, out chainHandle, out osStatus);
+            int result;
+            // SAFETY: To be audited
+            unsafe
+            {
+                result = AppleCryptoNative_SslCopyCertChain(sslHandle, out chainHandle, out osStatus);
+            }
 
             if (result == 1)
             {
@@ -243,7 +265,12 @@ internal static partial class Interop
         {
             SafeCFArrayHandle dnArray;
             int osStatus;
-            int result = AppleCryptoNative_SslCopyCADistinguishedNames(sslHandle, out dnArray, out osStatus);
+            int result;
+            // SAFETY: To be audited
+            unsafe
+            {
+                result = AppleCryptoNative_SslCopyCADistinguishedNames(sslHandle, out dnArray, out osStatus);
+            }
 
             if (result == 1)
             {
@@ -264,7 +291,12 @@ internal static partial class Interop
         internal static void SslBreakOnServerAuth(SafeSslHandle sslHandle, bool setBreak)
         {
             int osStatus;
-            int result = AppleCryptoNative_SslSetBreakOnServerAuth(sslHandle, setBreak ? 1 : 0, out osStatus);
+            int result;
+            // SAFETY: To be audited
+            unsafe
+            {
+                result = AppleCryptoNative_SslSetBreakOnServerAuth(sslHandle, setBreak ? 1 : 0, out osStatus);
+            }
 
             if (result == 1)
             {
@@ -283,7 +315,12 @@ internal static partial class Interop
         internal static void SslBreakOnClientAuth(SafeSslHandle sslHandle, bool setBreak)
         {
             int osStatus;
-            int result = AppleCryptoNative_SslSetBreakOnClientAuth(sslHandle, setBreak ? 1 : 0, out osStatus);
+            int result;
+            // SAFETY: To be audited
+            unsafe
+            {
+                result = AppleCryptoNative_SslSetBreakOnClientAuth(sslHandle, setBreak ? 1 : 0, out osStatus);
+            }
 
             if (result == 1)
             {
@@ -302,7 +339,12 @@ internal static partial class Interop
         internal static void SslBreakOnClientHello(SafeSslHandle sslHandle, bool setBreak)
         {
             int osStatus;
-            int result = AppleCryptoNative_SslSetBreakOnClientHello(sslHandle, setBreak ? 1 : 0, out osStatus);
+            int result;
+            // SAFETY: To be audited
+            unsafe
+            {
+                result = AppleCryptoNative_SslSetBreakOnClientHello(sslHandle, setBreak ? 1 : 0, out osStatus);
+            }
 
             if (result == 1)
             {
@@ -321,7 +363,12 @@ internal static partial class Interop
         internal static void SslBreakOnCertRequested(SafeSslHandle sslHandle, bool setBreak)
         {
             int osStatus;
-            int result = AppleCryptoNative_SslSetBreakOnCertRequested(sslHandle, setBreak ? 1 : 0, out osStatus);
+            int result;
+            // SAFETY: To be audited
+            unsafe
+            {
+                result = AppleCryptoNative_SslSetBreakOnCertRequested(sslHandle, setBreak ? 1 : 0, out osStatus);
+            }
 
             if (result == 1)
             {
@@ -337,11 +384,40 @@ internal static partial class Interop
             throw new SslException();
         }
 
-        internal static void SslSetCertificate(SafeSslHandle sslHandle, IntPtr[] certChainPtrs)
+        internal static void SslSetError(SafeSslHandle sslHandle, TlsAlertMessage alertMessage)
         {
-            using (SafeCreateHandle cfCertRefs = CoreFoundation.CFArrayCreate(certChainPtrs, (UIntPtr)certChainPtrs.Length))
+            int osStatus;
+            int result;
+            // SAFETY: To be audited
+            unsafe
             {
-                int osStatus = AppleCryptoNative_SslSetCertificate(sslHandle, cfCertRefs);
+                result = AppleCryptoNative_SslSetError(sslHandle, alertMessage, out osStatus);
+            }
+
+            if (result == 1)
+            {
+                return;
+            }
+
+            if (result == 0)
+            {
+                throw CreateExceptionForOSStatus(osStatus);
+            }
+
+            Debug.Fail($"AppleCryptoNative_SslSetError returned {result}");
+            throw new SslException();
+        }
+
+        internal static void SslSetCertificate(SafeSslHandle sslHandle, ReadOnlySpan<IntPtr> certChainPtrs)
+        {
+            using (SafeCreateHandle cfCertRefs = CoreFoundation.CFArrayCreate(certChainPtrs))
+            {
+                int osStatus;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    osStatus = AppleCryptoNative_SslSetCertificate(sslHandle, cfCertRefs);
+                }
 
                 if (osStatus != 0)
                 {
@@ -357,7 +433,12 @@ internal static partial class Interop
             int osStatus;
             int cbTargetName = System.Text.Encoding.UTF8.GetByteCount(targetName);
 
-            int result = AppleCryptoNative_SslSetTargetName(sslHandle, targetName, cbTargetName, out osStatus);
+            int result;
+            // SAFETY: To be audited
+            unsafe
+            {
+                result = AppleCryptoNative_SslSetTargetName(sslHandle, targetName, cbTargetName, out osStatus);
+            }
 
             if (result == 1)
             {
@@ -373,7 +454,7 @@ internal static partial class Interop
             throw new SslException();
         }
 
-        internal static unsafe void SslCtxSetAlpnProtos(SafeSslHandle ctx, List<SslApplicationProtocol> protocols)
+        internal static void SslCtxSetAlpnProtos(SafeSslHandle ctx, List<SslApplicationProtocol> protocols)
         {
             SafeCreateHandle? cfProtocolsRefs = null;
             SafeCreateHandle[]? cfProtocolsArrayRef = null;
@@ -395,7 +476,7 @@ internal static partial class Interop
                 {
                     // we did not match common case. This is more expensive path allocating Core Foundation objects.
                     cfProtocolsArrayRef = new SafeCreateHandle[protocols.Count];
-                    IntPtr[] protocolsPtr = new System.IntPtr[protocols.Count];
+                    IntPtr[] protocolsPtr = new IntPtr[protocols.Count];
 
                     for (int i = 0; i < protocols.Count; i++)
                     {
@@ -407,7 +488,12 @@ internal static partial class Interop
                 }
 
                 int osStatus;
-                int result = SSLSetALPNProtocols(ctx, cfProtocolsRefs, out osStatus);
+                int result;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    result = SSLSetALPNProtocols(ctx, cfProtocolsRefs, out osStatus);
+                }
                 if (result != 1)
                 {
                     throw CreateExceptionForOSStatus(osStatus);
@@ -427,16 +513,20 @@ internal static partial class Interop
             }
         }
 
-        internal static unsafe int SslCtxSetAlpnProtocol(SafeSslHandle ctx, SslApplicationProtocol protocol)
+        internal static int SslCtxSetAlpnProtocol(SafeSslHandle ctx, SslApplicationProtocol protocol)
         {
             int osStatus;
 
-            fixed (void* ptr = &MemoryMarshal.GetReference(protocol.Protocol.Span))
+            // SAFETY: To be audited
+            unsafe
             {
-                int result = SSLSetALPNProtocol(ctx, ptr, protocol.Protocol.Length, out osStatus);
-                if (result != 1)
+                fixed (void* ptr = &MemoryMarshal.GetReference(protocol.Protocol.Span))
                 {
-                    throw CreateExceptionForOSStatus(osStatus);
+                    int result = SSLSetALPNProtocol(ctx, ptr, protocol.Protocol.Length, out osStatus);
+                    if (result != 1)
+                    {
+                        throw CreateExceptionForOSStatus(osStatus);
+                    }
                 }
             }
 
@@ -447,9 +537,13 @@ internal static partial class Interop
         {
             SafeCFDataHandle protocol;
 
-            if (SslGetAlpnSelected(ssl, out protocol) != 1 || protocol == null)
+            // SAFETY: To be audited
+            unsafe
             {
-                return null;
+                if (SslGetAlpnSelected(ssl, out protocol) != 1 || protocol == null)
+                {
+                    return null;
+                }
             }
 
             try
@@ -462,40 +556,6 @@ internal static partial class Interop
                 protocol.Dispose();
             }
         }
-
-        public static bool SslCheckHostnameMatch(SafeSslHandle handle, string hostName, DateTime notBefore, out int osStatus)
-        {
-            int result;
-            // The IdnMapping converts Unicode input into the IDNA punycode sequence.
-            // It also does host case normalization.  The bypass logic would be something
-            // like "all characters being within [a-z0-9.-]+"
-            //
-            // The SSL Policy (SecPolicyCreateSSL) has been verified as not inherently supporting
-            // IDNA as of macOS 10.12.1 (Sierra).  If it supports low-level IDNA at a later date,
-            // this code could be removed.
-            //
-            // It was verified as supporting case invariant match as of 10.12.1 (Sierra).
-            string matchName = string.IsNullOrEmpty(hostName) ? string.Empty : s_idnMapping.GetAscii(hostName);
-
-            using (SafeCFDateHandle cfNotBefore = CoreFoundation.CFDateCreate(notBefore))
-            using (SafeCreateHandle cfHostname = CoreFoundation.CFStringCreateWithCString(matchName))
-            {
-                result = AppleCryptoNative_SslIsHostnameMatch(handle, cfHostname, cfNotBefore, out osStatus);
-            }
-
-            switch (result)
-            {
-                case 0:
-                    return false;
-                case 1:
-                    return true;
-                default:
-                    if (NetEventSource.Log.IsEnabled())
-                        NetEventSource.Error(null, $"AppleCryptoNative_SslIsHostnameMatch returned '{result}' for '{hostName}'");
-                    Debug.Fail($"AppleCryptoNative_SslIsHostnameMatch returned {result}");
-                    throw new SslException();
-            }
-        }
     }
 }
 
@@ -503,6 +563,13 @@ namespace System.Net
 {
     internal sealed class SafeSslHandle : SafeHandle
     {
+        // Backreference used by AppleCryptoNative_SslSetConnection so native
+        // Read/Write callbacks can resolve the owning SafeDeleteSslContext.
+        // Owned here so the lifetime is tied to ReleaseHandle, which only
+        // runs once all outstanding P/Invokes (and therefore any in-flight
+        // callbacks) have completed.
+        private GCHandle<SafeDeleteSslContext> _connectionGCHandle;
+
         public SafeSslHandle()
             : base(IntPtr.Zero, ownsHandle: true)
         {
@@ -513,10 +580,22 @@ namespace System.Net
         {
         }
 
+        internal void SetConnectionGCHandle(GCHandle<SafeDeleteSslContext> handle)
+        {
+            Debug.Assert(!_connectionGCHandle.IsAllocated, "Connection GCHandle already set");
+            _connectionGCHandle = handle;
+        }
+
         protected override bool ReleaseHandle()
         {
-            Interop.CoreFoundation.CFRelease(handle);
+            // SAFETY: To be audited
+            unsafe
+            {
+                Interop.CoreFoundation.CFRelease(handle);
+            }
             SetHandle(IntPtr.Zero);
+            _connectionGCHandle.Dispose();
+
             return true;
         }
 

@@ -5,6 +5,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Strategies;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace Microsoft.Win32.SafeHandles
@@ -34,14 +35,19 @@ namespace Microsoft.Win32.SafeHandles
             UnixFileMode.OtherRead |
             UnixFileMode.OtherWrite;
 
-        internal static bool DisableFileLocking { get; } = OperatingSystem.IsBrowser() || OperatingSystem.IsWasi()// #40065: Emscripten does not support file locking
-            || AppContextConfigHelper.GetBooleanConfig("System.IO.DisableFileLocking", "DOTNET_SYSTEM_IO_DISABLEFILELOCKING", defaultValue: false);
+        internal static bool DisableFileLocking { get; } = OperatingSystem.IsBrowser() || OperatingSystem.IsWasi() // #40065: Emscripten does not support file locking
+            || AppContextConfigHelper.GetBooleanConfig(
+                "System.IO.DisableFileLocking",
+                "DOTNET_SYSTEM_IO_DISABLEFILELOCKING",
+                defaultValue: (OperatingSystem.IsIOS() && !OperatingSystem.IsMacCatalyst()) || OperatingSystem.IsTvOS());
 
         // not using bool? as it's not thread safe
-        private volatile NullableBool _canSeek = NullableBool.Undefined;
-        private volatile NullableBool _supportsRandomAccess = NullableBool.Undefined;
+        private NullableBool _supportsRandomAccess /* = NullableBool.Undefined */;
         private bool _deleteOnClose;
         private bool _isLocked;
+        private NullableBool _isBlocking;
+        private UnixHandleAsyncContext? _asyncContext;
+        private UnixHandleAsyncContext.Operation? _cachedOp;
 
         public SafeFileHandle() : this(ownsHandle: true)
         {
@@ -53,9 +59,118 @@ namespace Microsoft.Win32.SafeHandles
             SetHandle(new IntPtr(-1));
         }
 
-        public bool IsAsync { get; private set; }
+        private SafeFileHandle(FileHandleType type, bool nonBlocking)
+            : this(ownsHandle: true)
+        {
+            _cachedFileType = (int)type;
+            _isBlocking = nonBlocking ? NullableBool.False : NullableBool.True;
+        }
 
-        internal bool CanSeek => !IsClosed && GetCanSeek();
+        public bool IsAsync
+        {
+            get
+            {
+                NullableBool isBlocking = _isBlocking;
+                if (isBlocking != NullableBool.Undefined)
+                {
+                    return isBlocking == NullableBool.False;
+                }
+                // Match Windows behavior: IsAsync does not throw after Dispose.
+                if (IsClosed)
+                {
+                    return false;
+                }
+                try
+                {
+                    return !IsBlocking;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return false;
+                }
+            }
+        }
+
+        // RegularFile and BlockDevices don't support non-blocking and do support random access.
+        // Perform read/write operations on the ThreadPool so that multiple can happen in parallel.
+        // Pipe and Socket support non-blocking and do not support random access.
+        // Character devices may support non-blocking and may support random access.
+        internal bool SupportsNonBlocking
+            => UnixHandleAsyncContext.IsSupported // Needed for readiness notifications.
+                && Type is FileHandleType.Socket or FileHandleType.Pipe or FileHandleType.CharacterDevice;
+        internal bool UseThreadPoolForAsync
+            => !SupportsNonBlocking;
+
+        internal bool IsBlocking
+        {
+            get
+            {
+                NullableBool isBlocking = _isBlocking;
+                if (isBlocking == NullableBool.Undefined)
+                {
+                    if (!SupportsNonBlocking)
+                    {
+                        _isBlocking = NullableBool.True;
+                        return true;
+                    }
+
+                    if (Interop.Sys.Fcntl.GetIsNonBlocking(this, out bool nonBlocking) != 0)
+                    {
+                        throw Interop.GetExceptionForIoErrno(Interop.Sys.GetLastErrorInfo());
+                    }
+
+                    _isBlocking = isBlocking = nonBlocking ? NullableBool.False : NullableBool.True;
+                }
+
+                return isBlocking == NullableBool.True;
+            }
+        }
+
+        private void EnsureHandleNonBlocking()
+        {
+            Debug.Assert(SupportsNonBlocking);
+
+            if (_isBlocking != NullableBool.False)
+            {
+                if (Interop.Sys.Fcntl.SetIsNonBlocking(this, 1) != 0)
+                {
+                    throw Interop.GetExceptionForIoErrno(Interop.Sys.GetLastErrorInfo());
+                }
+                _isBlocking = NullableBool.False;
+            }
+        }
+
+        internal UnixHandleAsyncContext AsyncContext
+        {
+            get
+            {
+                if (_asyncContext == null)
+                {
+                    EnsureHandleNonBlocking();
+                    // No need to dispose a new context because it doesn't hold disposable resources until first use.
+                    Interlocked.CompareExchange(ref _asyncContext, new UnixHandleAsyncContext(this), null);
+                }
+                return _asyncContext!;
+            }
+        }
+
+        internal ReadOperation RentReadOperation()
+            => Interlocked.Exchange(ref _cachedOp, null) is ReadOperation cached ? cached : new ReadOperation(this);
+
+        internal WriteOperation RentWriteOperation()
+            => Interlocked.Exchange(ref _cachedOp, null) is WriteOperation cached ? cached : new WriteOperation(this);
+
+        internal void ReturnReadOperation(ReadOperation op)
+        {
+            op.Reset();
+            Volatile.Write(ref _cachedOp, op);
+        }
+
+        internal void ReturnWriteOperation(WriteOperation op)
+        {
+            op.Reset();
+            Volatile.Write(ref _cachedOp, op);
+        }
 
         internal bool SupportsRandomAccess
         {
@@ -64,14 +179,14 @@ namespace Microsoft.Win32.SafeHandles
                 NullableBool supportsRandomAccess = _supportsRandomAccess;
                 if (supportsRandomAccess == NullableBool.Undefined)
                 {
-                    _supportsRandomAccess = supportsRandomAccess = GetCanSeek() ? NullableBool.True : NullableBool.False;
+                    _supportsRandomAccess = supportsRandomAccess = CanSeek ? NullableBool.True : NullableBool.False;
                 }
 
                 return supportsRandomAccess == NullableBool.True;
             }
             set
             {
-                Debug.Assert(value == false); // We should only use the setter to disable random access.
+                Debug.Assert(!value); // We should only use the setter to disable random access.
                 _supportsRandomAccess = value ? NullableBool.True : NullableBool.False;
             }
         }
@@ -123,9 +238,41 @@ namespace Microsoft.Win32.SafeHandles
             return handle;
         }
 
-        // Each thread will have its own copy. This prevents race conditions if the handle had the last error.
+        // To minimize thread-static storage, this holds either the handle being disposed
+        // or the boxed errno if closing that handle fails. Storing the errno instead of ErrorInfo
+        // avoids rooting ErrorInfo.ToString and Enum stringification.
         [ThreadStatic]
-        internal static Interop.ErrorInfo? t_lastCloseErrorInfo;
+        private static object? t_closeState;
+
+        internal void DisposeAndCheckForError()
+        {
+            object? previousState = t_closeState;
+            t_closeState = this;
+            object? closeState;
+            try
+            {
+                Dispose();
+                closeState = t_closeState;
+            }
+            finally
+            {
+                t_closeState = previousState;
+            }
+
+            if (closeState is int errno)
+            {
+                throw Interop.GetExceptionForIoErrno(new Interop.ErrorInfo(errno), _path);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+
+            // If _asyncContext is null, it might get assigned but it isn't usable because we called base.Dispose.
+            // If there was a context that was used, this disposes it.
+            _asyncContext?.AbortAndDispose();
+        }
 
         protected override bool ReleaseHandle()
         {
@@ -152,13 +299,11 @@ namespace Microsoft.Win32.SafeHandles
                 _isLocked = false;
             }
 
-            // Close the descriptor. Although close is documented to potentially fail with EINTR, we never want
-            // to retry, as the descriptor could actually have been closed, been subsequently reassigned, and
-            // be in use elsewhere in the process.  Instead, we simply check whether the call was successful.
+            // Close the descriptor.
             int result = Interop.Sys.Close(handle);
-            if (result != 0)
+            if (result != 0 && t_closeState == this)
             {
-                t_lastCloseErrorInfo = Interop.Sys.GetLastErrorInfo();
+                t_closeState = Marshal.GetLastPInvokeError();
             }
             return result == 0;
         }
@@ -170,6 +315,46 @@ namespace Microsoft.Win32.SafeHandles
                 long h = (long)handle;
                 return h < 0 || h > int.MaxValue;
             }
+        }
+
+        public static partial void CreateAnonymousPipe(out SafeFileHandle readHandle, out SafeFileHandle writeHandle, bool asyncRead, bool asyncWrite)
+        {
+            // Allocate the handles first, so in case of OOM we don't leak any handles.
+            SafeFileHandle tempReadHandle = new(FileHandleType.Pipe, nonBlocking: asyncRead);
+            SafeFileHandle tempWriteHandle = new(FileHandleType.Pipe, nonBlocking: asyncWrite);
+
+            Interop.Sys.PipeFlags flags = Interop.Sys.PipeFlags.O_CLOEXEC;
+            if (asyncRead)
+            {
+                flags |= Interop.Sys.PipeFlags.O_NONBLOCK_READ;
+            }
+
+            if (asyncWrite)
+            {
+                flags |= Interop.Sys.PipeFlags.O_NONBLOCK_WRITE;
+            }
+
+            int readFd, writeFd;
+            unsafe
+            {
+                int* fds = stackalloc int[2];
+                if (Interop.Sys.Pipe(fds, flags) != 0)
+                {
+                    Interop.ErrorInfo error = Interop.Sys.GetLastErrorInfo();
+                    tempReadHandle.Dispose();
+                    tempWriteHandle.Dispose();
+                    throw Interop.GetExceptionForIoErrno(error);
+                }
+
+                readFd = fds[Interop.Sys.ReadEndOfPipe];
+                writeFd = fds[Interop.Sys.WriteEndOfPipe];
+            }
+
+            tempReadHandle.SetHandle(readFd);
+            tempWriteHandle.SetHandle(writeFd);
+
+            readHandle = tempReadHandle;
+            writeHandle = tempWriteHandle;
         }
 
         // Specialized Open that returns the file length and permissions of the opened file.
@@ -304,7 +489,7 @@ namespace Microsoft.Win32.SafeHandles
             }
 
             // Translate some FileOptions; some just aren't supported, and others will be handled after calling open.
-            // - Asynchronous: Handled in ctor, setting _useAsync and SafeFileHandle.IsAsync to true
+            // - Asynchronous: Unix does not support O_NONBLOCK for regular files, only for pipes and sockets.
             // - DeleteOnClose: Doesn't have a Unix equivalent, but we approximate it in Dispose
             // - Encrypted: No equivalent on Unix and is ignored
             // - RandomAccess: Implemented after open if posix_fadvise is available
@@ -344,14 +529,18 @@ namespace Microsoft.Win32.SafeHandles
                     // and for regular files (most common case)
                     // avoid one extra sys call for determining whether file can be seeked
                     _canSeek = NullableBool.True;
-                    Debug.Assert(Interop.Sys.LSeek(this, 0, Interop.Sys.SeekWhence.SEEK_CUR) >= 0);
+
+                    // we exclude 0-length files from the assert because those may may be pseudofiles
+                    // (e.g. /proc/net/route) and these are not seekable on all systems
+                    Debug.Assert(status.Size == 0 || Interop.Sys.LSeek(this, 0, Interop.Sys.SeekWhence.SEEK_CUR) >= 0);
                 }
+
+                // Cache the file type from the status
+                _cachedFileType = (int)MapUnixFileTypeToFileType(status);
 
                 fileLength = status.Size;
                 filePermissions = ((UnixFileMode)status.Mode) & PermissionMask;
             }
-
-            IsAsync = (options & FileOptions.Asynchronous) != 0;
 
             // Lock the file if requested via FileShare.  This is only advisory locking. FileShare.None implies an exclusive
             // lock on the file and all other modes use a shared lock.  While this is not as granular as Windows, not mandatory,
@@ -450,7 +639,7 @@ namespace Microsoft.Win32.SafeHandles
 
                     // Delete the file we've created.
                     Debug.Assert(mode == FileMode.Create || mode == FileMode.CreateNew);
-                    Interop.Sys.Unlink(path!);
+                    Interop.Sys.Unlink(path);
 
                     throw new IOException(SR.Format(errorInfo.Error == Interop.Error.EFBIG
                                                         ? SR.IO_FileTooLarge_Path_AllocationSize
@@ -470,30 +659,8 @@ namespace Microsoft.Win32.SafeHandles
             {
                 return false;
             }
-            else if (lockOperation == Interop.Sys.LockOperations.LOCK_EX)
-            {
-                return true; // LOCK_EX is always OK
-            }
-            else if ((access & FileAccess.Write) == 0)
-            {
-                return true; // LOCK_SH is always OK when reading
-            }
 
-            if (!Interop.Sys.TryGetFileSystemType(this, out Interop.Sys.UnixFileSystemTypes unixFileSystemType))
-            {
-                return false; // assume we should not acquire the lock if we don't know the File System
-            }
-
-            switch (unixFileSystemType)
-            {
-                case Interop.Sys.UnixFileSystemTypes.nfs: // #44546
-                case Interop.Sys.UnixFileSystemTypes.smb:
-                case Interop.Sys.UnixFileSystemTypes.smb2: // #53182
-                case Interop.Sys.UnixFileSystemTypes.cifs:
-                    return false; // LOCK_SH is not OK when writing to NFS, CIFS or SMB
-                default:
-                    return true; // in all other situations it should be OK
-            }
+            return Interop.Sys.FileSystemSupportsLocking(this, lockOperation, accessWrite: (access & FileAccess.Write) != 0);
         }
 
         private void FStatCheckIO(string path, ref Interop.Sys.FileStatus status, ref bool statusHasValue)
@@ -510,32 +677,42 @@ namespace Microsoft.Win32.SafeHandles
             }
         }
 
-        private bool GetCanSeek()
+        private bool GetCanSeekCore()
         {
-            Debug.Assert(!IsClosed);
-            Debug.Assert(!IsInvalid);
+            bool unseekable = Type is FileHandleType.Socket or FileHandleType.Pipe;
+            return !unseekable && Interop.Sys.LSeek(this, 0, Interop.Sys.SeekWhence.SEEK_CUR) >= 0;
+        }
 
-            NullableBool canSeek = _canSeek;
-            if (canSeek == NullableBool.Undefined)
+        internal FileHandleType GetFileTypeCore()
+        {
+            int result = Interop.Sys.FStat(this, out Interop.Sys.FileStatus status);
+            if (result != 0)
             {
-                _canSeek = canSeek = Interop.Sys.LSeek(this, 0, Interop.Sys.SeekWhence.SEEK_CUR) >= 0 ? NullableBool.True : NullableBool.False;
+                Interop.ErrorInfo error = Interop.Sys.GetLastErrorInfo();
+                throw Interop.GetExceptionForIoErrno(error, Path);
             }
 
-            return canSeek == NullableBool.True;
+            return MapUnixFileTypeToFileType(status);
         }
+
+        private static FileHandleType MapUnixFileTypeToFileType(Interop.Sys.FileStatus status)
+            => (status.Mode & Interop.Sys.FileTypes.S_IFMT) switch
+            {
+                Interop.Sys.FileTypes.S_IFREG => FileHandleType.RegularFile,
+                Interop.Sys.FileTypes.S_IFDIR => FileHandleType.Directory,
+                Interop.Sys.FileTypes.S_IFLNK => FileHandleType.SymbolicLink,
+                Interop.Sys.FileTypes.S_IFIFO => FileHandleType.Pipe,
+                Interop.Sys.FileTypes.S_IFSOCK => FileHandleType.Socket,
+                Interop.Sys.FileTypes.S_IFCHR => FileHandleType.CharacterDevice,
+                Interop.Sys.FileTypes.S_IFBLK => FileHandleType.BlockDevice,
+                _ => FileHandleType.Unknown
+            };
 
         internal long GetFileLength()
         {
             int result = Interop.Sys.FStat(this, out Interop.Sys.FileStatus status);
             FileStreamHelpers.CheckFileCall(result, Path);
             return status.Size;
-        }
-
-        private enum NullableBool
-        {
-            Undefined = 0,
-            False = -1,
-            True = 1
         }
     }
 }

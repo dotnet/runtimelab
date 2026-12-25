@@ -73,7 +73,7 @@ void SpinLock::Init(LOCK_TYPE type, bool RequireCoopGC)
         }
         else
         {
-            __SwitchToThread(10, CALLER_LIMITS_SPINNING);
+            minipal_sleep(10);
         }
     }
 
@@ -103,7 +103,6 @@ BOOL SpinLock::OwnedByCurrentThread()
 
 DEBUG_NOINLINE void SpinLock::AcquireLock(SpinLock *s)
 {
-    SCAN_SCOPE_BEGIN;
     STATIC_CONTRACT_GC_NOTRIGGER;
 
     s->GetLock();
@@ -111,8 +110,6 @@ DEBUG_NOINLINE void SpinLock::AcquireLock(SpinLock *s)
 
 DEBUG_NOINLINE void SpinLock::ReleaseLock(SpinLock *s)
 {
-    SCAN_SCOPE_END;
-
     s->FreeLock();
 }
 
@@ -250,7 +247,7 @@ SpinLock::SpinToAcquire()
         }
 
         //backoff
-        __SwitchToThread(0, backoffs++);
+        minipal_switch_to_thread(backoffs++);
     }
 
 #ifdef _DEBUG

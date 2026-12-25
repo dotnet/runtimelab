@@ -33,10 +33,6 @@
 #define STATUS_LONGJUMP        ((NTSTATUS)0x80000026L)
 #endif
 
-#ifndef LOCALE_NAME_MAX_LENGTH
-#define LOCALE_NAME_MAX_LENGTH 85
-#endif // !LOCALE_NAME_MAX_LENGTH
-
 #ifndef IMAGE_FILE_MACHINE_RISCV64
 #define IMAGE_FILE_MACHINE_RISCV64        0x5064  // RISCV64
 #endif // !IMAGE_FILE_MACHINE_RISCV64
@@ -211,7 +207,7 @@ RtlpGetFunctionEndAddress (
     _In_ TADDR ImageBase
     )
 {
-    PUNWIND_INFO pUnwindInfo = (PUNWIND_INFO)(ImageBase + FunctionEntry->UnwindData);
+    DPTR(UNWIND_INFO) pUnwindInfo = dac_cast<DPTR(UNWIND_INFO)>(ImageBase + FunctionEntry->UnwindData);
 
     return FunctionEntry->BeginAddress + pUnwindInfo->FunctionLength;
 }
@@ -337,7 +333,7 @@ RtlpGetFunctionEndAddress (
     else
     {
         // Get from the xdata record.
-        FunctionLength = *(PTR_ULONG64)(ImageBase + FunctionLength) & 0x3ffff;
+        FunctionLength = *(PTR_uint64_t)(ImageBase + FunctionLength) & 0x3ffff;
     }
 
     return FunctionEntry->BeginAddress + 4 * FunctionLength;
@@ -367,6 +363,21 @@ RtlVirtualUnwind(
     OUT PVOID *HandlerData,
     OUT PULONG64 EstablisherFrame,
     IN OUT PKNONVOLATILE_CONTEXT_POINTERS ContextPointers OPTIONAL
+    );
+
+EXTERN_C
+PEXCEPTION_ROUTINE
+NTAPI
+RtlVirtualUnwindWithSpForPacSign(
+    IN ULONG HandlerType,
+    IN ULONG64 ImageBase,
+    IN ULONG64 ControlPc,
+    IN PT_RUNTIME_FUNCTION FunctionEntry,
+    IN OUT PT_CONTEXT ContextRecord,
+    OUT PVOID *HandlerData,
+    OUT PULONG64 EstablisherFrame,
+    IN OUT PT_KNONVOLATILE_CONTEXT_POINTERS ContextPointers OPTIONAL,
+    OUT PULONG64 SpForPacSign OPTIONAL
     );
 
 // Mirror the XSTATE_ARM64_SVE flags from winnt.h
@@ -411,7 +422,7 @@ RtlpGetFunctionEndAddress (
     if ((FunctionLength & 3) != 0) {
         FunctionLength = (FunctionLength >> 2) & 0x7ff;
     } else {
-        FunctionLength = *(PTR_ULONG64)(ImageBase + FunctionLength) & 0x3ffff;
+        FunctionLength = *(PTR_uint64_t)(ImageBase + FunctionLength) & 0x3ffff;
     }
 
     return FunctionEntry->BeginAddress + 4 * FunctionLength;
@@ -467,10 +478,10 @@ RtlpGetFunctionEndAddress (
     if ((FunctionLength & 3) != 0) {
         FunctionLength = (FunctionLength >> 2) & 0x7ff;
     } else {
-        FunctionLength = *(PTR_ULONG64)(ImageBase + FunctionLength) & 0x3ffff;
+        FunctionLength = *(PTR_uint64_t)(ImageBase + FunctionLength) & 0x3ffff;
     }
 
-    return FunctionEntry->BeginAddress + 4 * FunctionLength;
+    return FunctionEntry->BeginAddress + 2 * FunctionLength;
 }
 
 #define RUNTIME_FUNCTION__BeginAddress(FunctionEntry)               ((FunctionEntry)->BeginAddress)
@@ -500,5 +511,114 @@ RtlVirtualUnwind(
     );
 
 #endif // TARGET_RISCV64
+
+#ifdef TARGET_WASMARCH
+#include "daccess.h"
+
+//
+// Define unwind information flags.
+//
+
+#define UNW_FLAG_NHANDLER               0x0             /* any handler */
+#define UNW_FLAG_EHANDLER               0x1             /* filter handler */
+#define UNW_FLAG_UHANDLER               0x2             /* unwind handler */
+
+// Only the Wasm runtime implements this. Cross-targeting tools such as the Wasm JIT must not see it:
+// on a 64-bit Windows host it would redeclare the SDK's dllimport RtlVirtualUnwind.
+#ifdef HOST_WASMARCH
+PEXCEPTION_ROUTINE
+RtlVirtualUnwind (
+    _In_ DWORD HandlerType,
+    _In_ UINT_PTR GCInfoBase,
+    _In_ UINT_PTR ControlPc,
+    _In_ PRUNTIME_FUNCTION FunctionEntry,
+    __inout PT_CONTEXT ContextRecord,
+    _Out_ PVOID *HandlerData,
+    _Out_ UINT_PTR *EstablisherFrame,
+    __inout_opt PT_KNONVOLATILE_CONTEXT_POINTERS ContextPointers
+    );
+#endif // HOST_WASMARCH
+
+UINT32 DecodeULEB128AsU32(PTR_BYTE* ppData);
+
+struct RUNTIME_FUNCTION_GROUP
+{
+    // Keep the virtual-IP fields in the first cache line and cluster sparse fields for compression.
+    uint32_t VirtualIPBase;
+    uint32_t IsFuncletBits;
+    uint8_t HighBitsOfUnwindOffset[16];
+    uint8_t Padding[8];
+    uint8_t VirtualIPOffsets[32];
+    uint8_t MidBitsOfUnwindOffset[32];
+    uint8_t LowBitsOfUnwindOffset[32];
+};
+
+static_assert(sizeof(RUNTIME_FUNCTION_GROUP) == 128);
+static_assert(offsetof(RUNTIME_FUNCTION_GROUP, VirtualIPBase) == 0);
+static_assert(offsetof(RUNTIME_FUNCTION_GROUP, IsFuncletBits) == 4);
+static_assert(offsetof(RUNTIME_FUNCTION_GROUP, HighBitsOfUnwindOffset) == 8);
+static_assert(offsetof(RUNTIME_FUNCTION_GROUP, Padding) == 24);
+static_assert(offsetof(RUNTIME_FUNCTION_GROUP, VirtualIPOffsets) == 32);
+static_assert(offsetof(RUNTIME_FUNCTION_GROUP, MidBitsOfUnwindOffset) == 64);
+static_assert(offsetof(RUNTIME_FUNCTION_GROUP, LowBitsOfUnwindOffset) == 96);
+static_assert(sizeof(T_RUNTIME_FUNCTION) == 4);
+
+inline DPTR(RUNTIME_FUNCTION_GROUP) GetRUNTIME_FUNCTION_GROUP_AND_INDEX(
+    DPTR(T_RUNTIME_FUNCTION) function, uint32_t* index)
+{
+    LIMITED_METHOD_DAC_CONTRACT;
+    TADDR address = dac_cast<TADDR>(function);
+    *index = static_cast<uint32_t>((address & 0x7F) >> 2);
+    return dac_cast<DPTR(RUNTIME_FUNCTION_GROUP)>(address & ~static_cast<TADDR>(0x7F));
+}
+
+inline bool RUNTIME_FUNCTION__Skip(DPTR(T_RUNTIME_FUNCTION) function)
+{
+    LIMITED_METHOD_DAC_CONTRACT;
+    uint32_t index;
+    DPTR(RUNTIME_FUNCTION_GROUP) group = GetRUNTIME_FUNCTION_GROUP_AND_INDEX(function, &index);
+    return group->VirtualIPOffsets[index] == 0xFF;
+}
+
+inline bool RUNTIME_FUNCTION__IsFunclet(DPTR(T_RUNTIME_FUNCTION) function)
+{
+    LIMITED_METHOD_DAC_CONTRACT;
+    uint32_t index;
+    DPTR(RUNTIME_FUNCTION_GROUP) group = GetRUNTIME_FUNCTION_GROUP_AND_INDEX(function, &index);
+    return (group->IsFuncletBits & (uint32_t(1) << index)) != 0;
+}
+
+inline uint32_t RUNTIME_FUNCTION__BeginAddress(DPTR(T_RUNTIME_FUNCTION) function)
+{
+    LIMITED_METHOD_DAC_CONTRACT;
+    uint32_t index;
+    DPTR(RUNTIME_FUNCTION_GROUP) group = GetRUNTIME_FUNCTION_GROUP_AND_INDEX(function, &index);
+    _ASSERTE(group->VirtualIPOffsets[index] != 0xFF);
+    return group->VirtualIPBase + group->VirtualIPOffsets[index] + index * 4;
+}
+
+inline uint32_t RUNTIME_FUNCTION__GetUnwindDataOffset(DPTR(T_RUNTIME_FUNCTION) function)
+{
+    LIMITED_METHOD_DAC_CONTRACT;
+    uint32_t index;
+    DPTR(RUNTIME_FUNCTION_GROUP) group = GetRUNTIME_FUNCTION_GROUP_AND_INDEX(function, &index);
+    _ASSERTE(group->VirtualIPOffsets[index] != 0xFF);
+    uint32_t high = (group->HighBitsOfUnwindOffset[index / 2] >> ((index & 1) * 4)) & 0xF;
+    uint32_t offset = (uint32_t(group->MidBitsOfUnwindOffset[index]) << 8) |
+        uint32_t(group->LowBitsOfUnwindOffset[index]);
+    if (high == 0xF)
+    {
+        _ASSERTE(index < 31 && group->VirtualIPOffsets[31] == 0xFF);
+        return (uint32_t(group->MidBitsOfUnwindOffset[31]) << 24) |
+            (uint32_t(group->LowBitsOfUnwindOffset[31]) << 16) | offset;
+    }
+
+    return (high << 16) | offset;
+}
+
+typedef struct _UNWIND_INFO {
+    // dummy
+} UNWIND_INFO, *PUNWIND_INFO;
+#endif
 
 #endif  // CLRNT_H_

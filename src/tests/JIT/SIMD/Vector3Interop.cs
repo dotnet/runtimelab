@@ -22,7 +22,9 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Xunit;
+using TestLibrary;
 
+namespace SIMDTests.Vector3InteropTests;
 
 public struct DT 
 {
@@ -552,19 +554,28 @@ class RPInvokeTest
 
 public class Test_Vector3Interop 
 {  
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/92129", TestPlatforms.iOS | TestPlatforms.tvOS | TestPlatforms.MacCatalyst)]
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/123946", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
     [Fact]
     public static int TestEntryPoint() 
     {
-
         if (!PInvokeTest.test()) 
         {
             return 101;
         }
-        
-        if (!RPInvokeTest.test()) 
+
+        return 100;
+    }
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/92129", TestPlatforms.iOS | TestPlatforms.tvOS | TestPlatforms.MacCatalyst)]
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/123946", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
+    [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsDynamicEntrypointSupported))]
+    public static int TestReversePInvoke()
+    {
+        if (!RPInvokeTest.test())
         {
             return 101;
         }
+
         return 100;
-    } 
+    }
 }

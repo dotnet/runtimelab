@@ -3,12 +3,11 @@
 
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 
 //
-// Implements the single finalizer thread for a Redhawk instance. Essentially waits for an event to fire
-// indicating finalization is necessary then drains the queue of pending finalizable objects, calling the
-// finalize method for each one.
+// Runs finalizers on a dedicated thread, or through a current-thread callback without multithreading.
 //
 
 namespace System.Runtime
@@ -19,31 +18,40 @@ namespace System.Runtime
         [UnmanagedCallersOnly(EntryPoint = "ProcessFinalizers")]
         public static void ProcessFinalizers()
         {
-#if INPLACE_RUNTIME
-            System.Runtime.FinalizerInitRunner.DoInitialize();
-#endif
-
             while (true)
             {
-                // Wait until there's some work to be done. If true is returned we should finalize objects,
-                // otherwise memory is low and we should initiate a collection.
-                if (InternalCalls.RhpWaitForFinalizerRequest() != 0)
-                {
-                    int observedFullGcCount = RuntimeImports.RhGetGcCollectionCount(RuntimeImports.RhGetMaxGcGeneration(), false);
-                    uint finalizerCount = DrainQueue();
+                ProcessFinalizersWorkerIteration();
+            }
+        }
 
-                    // Anyone waiting to drain the Q can now wake up.  Note that there is a
-                    // race in that another thread starting a drain, as we leave a drain, may
-                    // consider itself satisfied by the drain that just completed.
-                    // Thus we include the Full GC count that we have certaily observed.
-                    InternalCalls.RhpSignalFinalizationComplete(finalizerCount, observedFullGcCount);
-                }
-                else
-                {
-                    // RhpWaitForFinalizerRequest() returned false and indicated that memory is low. We help
-                    // out by initiating a garbage collection and then go back to waiting for another request.
-                    InternalCalls.RhCollect(0, InternalGCCollectionMode.Blocking, lowMemoryP: true);
-                }
+#if !FEATURE_MULTITHREADING
+        [UnmanagedCallersOnly(EntryPoint = "ProcessFinalizersWorkerIteration")]
+        public static void RunFinalizerIteration()
+        {
+            ProcessFinalizersWorkerIteration();
+        }
+#endif
+
+        private static void ProcessFinalizersWorkerIteration()
+        {
+            // Wait until there's some work to be done. If true is returned we should finalize objects,
+            // otherwise memory is low and we should initiate a collection.
+            if (GC.WaitForFinalizerRequest() != 0)
+            {
+                int observedFullGcCount = GC._CollectionCount(GC.GetMaxGeneration(), false);
+                uint finalizerCount = DrainQueue();
+
+                // Anyone waiting to drain the Q can now wake up.  Note that there is a
+                // race in that another thread starting a drain, as we leave a drain, may
+                // consider itself satisfied by the drain that just completed.
+                // Thus we include the Full GC count that we have certainly observed.
+                GC.SignalFinalizationComplete(finalizerCount, observedFullGcCount);
+            }
+            else
+            {
+                // GC.WaitForFinalizerRequest() returned false and indicated that memory is low. We help
+                // out by initiating a garbage collection and then go back to waiting for another request.
+                GC.CollectCore(0, InternalGCCollectionMode.Blocking, lowMemoryP: Interop.BOOL.TRUE);
             }
         }
 
@@ -57,16 +65,21 @@ namespace System.Runtime
             // Drain the queue of finalizable objects.
             while (true)
             {
-                object target = InternalCalls.RhpGetNextFinalizableObject();
-                if (target == null)
+                object target = GC.GetNextFinalizableObject();
+                if (target is null)
                     return finalizerCount;
 
                 finalizerCount++;
 
-                // Call the finalizer on the current target object. If the finalizer throws we'll fail
-                // fast via normal Redhawk exception semantics (since we don't attempt to catch
-                // anything).
-                ((delegate*<object, void>)target.GetMethodTable()->FinalizerCode)(target);
+                try
+                {
+                    // Call the finalizer on the current target object.
+                    ((delegate*<object, void>)target.GetMethodTable()->FinalizerCode)(target);
+                }
+                catch (Exception ex) when (ExceptionHandling.IsHandledByGlobalHandler(ex))
+                {
+                    // the handler returned "true" means the exception is now "handled" and we should continue.
+                }
             }
         }
     }

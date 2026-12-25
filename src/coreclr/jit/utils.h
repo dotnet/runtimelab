@@ -19,40 +19,11 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 #include <type_traits>
 #include "iallocator.h"
 #include "hostallocator.h"
-#include "cycletimer.h"
+#include <minipal/mutex.h>
 #include "vartypesdef.h"
 
 // Needed for unreached()
 #include "error.h"
-
-#if defined(_MSC_VER)
-
-// Define wrappers over the non-underscore versions of the BitScan* APIs. The PAL defines these already.
-// We've #undef'ed the definitions in winnt.h for these names to avoid confusion.
-
-inline BOOLEAN BitScanForward(DWORD* Index, DWORD Mask)
-{
-    return ::_BitScanForward(Index, Mask);
-}
-
-inline BOOLEAN BitScanReverse(DWORD* Index, DWORD Mask)
-{
-    return ::_BitScanReverse(Index, Mask);
-}
-
-#if defined(HOST_64BIT)
-inline BOOLEAN BitScanForward64(DWORD* Index, DWORD64 Mask)
-{
-    return ::_BitScanForward64(Index, Mask);
-}
-
-inline BOOLEAN BitScanReverse64(DWORD* Index, DWORD64 Mask)
-{
-    return ::_BitScanReverse64(Index, Mask);
-}
-#endif // defined(HOST_64BIT)
-
-#endif // _MSC_VER
 
 template <typename T, int size>
 inline constexpr unsigned ArrLen(T (&)[size])
@@ -65,6 +36,14 @@ template <typename T>
 inline bool isPow2(T i)
 {
     return (i > 0 && ((i - 1) & i) == 0);
+}
+
+// return true if abs(arg) is a power of 2
+template <typename T>
+inline bool isAbsPow2(T i)
+{
+    static_assert(std::numeric_limits<T>::is_signed);
+    return (i == std::numeric_limits<T>::min()) || isPow2(std::abs(i));
 }
 
 template <typename T>
@@ -198,7 +177,7 @@ public:
     bool Contains(unsigned hash);
 
     // Ensure the range string has been parsed.
-    void EnsureInit(const WCHAR* rangeStr, unsigned capacity = DEFAULT_CAPACITY)
+    void EnsureInit(const char* rangeStr, unsigned capacity = DEFAULT_CAPACITY)
     {
         // Make sure that the memory was zero initialized
         assert(m_inited == 0 || m_inited == 1);
@@ -235,7 +214,7 @@ private:
         unsigned m_high;
     };
 
-    void InitRanges(const WCHAR* rangeStr, unsigned capacity);
+    void InitRanges(const char* rangeStr, unsigned capacity);
 
     unsigned m_entries;   // number of entries in the range array
     unsigned m_lastRange; // count of low-high pairs
@@ -256,7 +235,7 @@ public:
     }
 
     // Ensure the string has been parsed.
-    void EnsureInit(const WCHAR* str)
+    void EnsureInit(const char* str)
     {
         if (m_values == nullptr)
         {
@@ -275,7 +254,7 @@ public:
     }
 
 private:
-    void     Init(const WCHAR* str);
+    void     Init(const char* str);
     int*     m_values;
     unsigned m_length;
 };
@@ -292,7 +271,7 @@ public:
     }
 
     // Ensure the string has been parsed.
-    void EnsureInit(const WCHAR* str)
+    void EnsureInit(const char* str)
     {
         if (m_values == nullptr)
         {
@@ -311,7 +290,7 @@ public:
     }
 
 private:
-    void     Init(const WCHAR* str);
+    void     Init(const char* str);
     double*  m_values;
     unsigned m_length;
 };
@@ -580,18 +559,31 @@ private:
 #endif                  // DEBUG
 };
 
+enum class ExceptionSetFlags : uint32_t
+{
+    None                        = 0x0,
+    OverflowException           = 0x1,
+    DivideByZeroException       = 0x2,
+    ArithmeticException         = 0x4,
+    NullReferenceException      = 0x8,
+    IndexOutOfRangeException    = 0x10,
+    ArgumentException           = 0x20,
+    ArgumentOutOfRangeException = 0x40,
+    UnknownException            = 0x80,
+};
+
 class HelperCallProperties
 {
 private:
-    bool m_isPure[CORINFO_HELP_COUNT];
-    bool m_noThrow[CORINFO_HELP_COUNT];
-    bool m_alwaysThrow[CORINFO_HELP_COUNT];
-    bool m_nonNullReturn[CORINFO_HELP_COUNT];
-    bool m_isAllocator[CORINFO_HELP_COUNT];
-    bool m_mutatesHeap[CORINFO_HELP_COUNT];
-    bool m_mayRunCctor[CORINFO_HELP_COUNT];
-    bool m_isNoEscape[CORINFO_HELP_COUNT];
-    bool m_isNoGC[CORINFO_HELP_COUNT];
+    bool              m_isPure[CORINFO_HELP_COUNT];
+    ExceptionSetFlags m_exceptions[CORINFO_HELP_COUNT];
+    bool              m_alwaysThrow[CORINFO_HELP_COUNT];
+    bool              m_nonNullReturn[CORINFO_HELP_COUNT];
+    bool              m_isAllocator[CORINFO_HELP_COUNT];
+    bool              m_mutatesHeap[CORINFO_HELP_COUNT];
+    bool              m_mayRunCctor[CORINFO_HELP_COUNT];
+    bool              m_isNoEscape[CORINFO_HELP_COUNT];
+    bool              m_isNoGC[CORINFO_HELP_COUNT];
 
     void init();
 
@@ -610,9 +602,14 @@ public:
 
     bool NoThrow(CorInfoHelpFunc helperId)
     {
+        return ThrownExceptions(helperId) == ExceptionSetFlags::None;
+    }
+
+    ExceptionSetFlags ThrownExceptions(CorInfoHelpFunc helperId)
+    {
         assert(helperId > CORINFO_HELP_UNDEF);
         assert(helperId < CORINFO_HELP_COUNT);
-        return m_noThrow[helperId];
+        return m_exceptions[helperId];
     }
 
     bool AlwaysThrow(CorInfoHelpFunc helperId)
@@ -690,8 +687,8 @@ class AssemblyNamesList2
     HostAllocator m_alloc;  // HostAllocator to use in this class
 
 public:
-    // Take a Unicode string list of assembly names, parse it, and store it.
-    AssemblyNamesList2(const WCHAR* list, HostAllocator alloc);
+    // Take a UTF8 string list of assembly names, parse it, and store it.
+    AssemblyNamesList2(const char* list, HostAllocator alloc);
 
     ~AssemblyNamesList2();
 
@@ -741,7 +738,7 @@ class MethodSet
 
 public:
     // Take a Unicode string with the filename containing a list of function names, parse it, and store it.
-    MethodSet(const WCHAR* filename, HostAllocator alloc);
+    MethodSet(const char* filename, HostAllocator alloc);
 
     ~MethodSet();
 
@@ -785,11 +782,11 @@ private:
     bool GetCycles(uint64_t* time);
 };
 
-// Uses win API QueryPerformanceCounter/QueryPerformanceFrequency.
+// Uses minipal/time.h
 class PerfCounter
 {
-    LARGE_INTEGER beg;
-    double        freq;
+    int64_t beg;
+    double  freq;
 
 public:
     // If the method returns false, any other query yield unpredictable results.
@@ -842,8 +839,6 @@ public:
 
     static double infinite_double();
 
-    static float infinite_float();
-
     static bool isAllBitsSet(float val);
 
     static bool isAllBitsSet(double val);
@@ -866,33 +861,17 @@ public:
 
     static double maximum(double val1, double val2);
 
-    static double maximumMagnitude(double val1, double val2);
-
-    static double maximumMagnitudeNumber(double val1, double val2);
-
     static double maximumNumber(double val1, double val2);
 
     static float maximum(float val1, float val2);
-
-    static float maximumMagnitude(float val1, float val2);
-
-    static float maximumMagnitudeNumber(float val1, float val2);
 
     static float maximumNumber(float val1, float val2);
 
     static double minimum(double val1, double val2);
 
-    static double minimumMagnitude(double val1, double val2);
-
-    static double minimumMagnitudeNumber(double val1, double val2);
-
     static double minimumNumber(double val1, double val2);
 
     static float minimum(float val1, float val2);
-
-    static float minimumMagnitude(float val1, float val2);
-
-    static float minimumMagnitudeNumber(float val1, float val2);
 
     static float minimumNumber(float val1, float val2);
 
@@ -1007,16 +986,8 @@ public:
     static double UInt64BitsToDouble(uint64_t value);
 };
 
-// The CLR requires that critical section locks be initialized via its ClrCreateCriticalSection API...but
-// that can't be called until the CLR is initialized. If we have static data that we'd like to protect by a
-// lock, and we have a statically allocated lock to protect that data, there's an issue in how to initialize
-// that lock. We could insert an initialize call in the startup path, but one might prefer to keep the code
-// more local. For such situations, CritSecObject solves the initialization problem, via a level of
-// indirection. A pointer to the lock is initially null, and when we query for the lock pointer via "Val()".
-// If the lock has not yet been allocated, this allocates one (here a leaf lock), and uses a
-// CompareAndExchange-based lazy-initialization to update the field. If this fails, the allocated lock is
-// destroyed. This will work as long as the first locking attempt occurs after enough CLR initialization has
-// happened to make ClrCreateCriticalSection calls legal.
+// A lock for static data, allocated lazily on first use so it can be declared as a static without a startup
+// initialization call. Losing the lazy-initialization race destroys the lock that was allocated.
 
 class CritSecObject
 {
@@ -1026,24 +997,25 @@ public:
         m_pCs = nullptr;
     }
 
-    CRITSEC_COOKIE Val()
+    minipal_mutex* Val()
     {
         if (m_pCs == nullptr)
         {
             // CompareExchange-based lazy init.
-            CRITSEC_COOKIE newCs    = ClrCreateCriticalSection(CrstLeafLock, CRST_DEFAULT);
-            CRITSEC_COOKIE observed = InterlockedCompareExchangeT(&m_pCs, newCs, NULL);
+            minipal_mutex* newCs = (minipal_mutex*)malloc(sizeof(minipal_mutex));
+            minipal_mutex_init(newCs);
+            minipal_mutex* observed = InterlockedCompareExchangeT(&m_pCs, newCs, nullptr);
             if (observed != nullptr)
             {
-                ClrDeleteCriticalSection(newCs);
+                minipal_mutex_destroy(newCs);
+                free(newCs);
             }
         }
         return m_pCs;
     }
 
 private:
-    // CRITSEC_COOKIE is an opaque pointer type.
-    CRITSEC_COOKIE m_pCs;
+    minipal_mutex* m_pCs;
 
     // No copying or assignment allowed.
     CritSecObject(const CritSecObject&)            = delete;
@@ -1059,12 +1031,12 @@ public:
     CritSecHolder(CritSecObject& critSec)
         : m_CritSec(critSec)
     {
-        ClrEnterCriticalSection(m_CritSec.Val());
+        minipal_mutex_enter(m_CritSec.Val());
     }
 
     ~CritSecHolder()
     {
-        ClrLeaveCriticalSection(m_CritSec.Val());
+        minipal_mutex_leave(m_CritSec.Val());
     }
 
 private:
@@ -1093,14 +1065,27 @@ int64_t GetSigned64Magic(int64_t d, int* shift /*out*/);
 // Profiling helpers
 //
 
+namespace CycleTimer
+{
+// Computes the number of cycles/sec for the current machine. The cycles are those counted by
+// GetThreadCyclesS; we assume that these are of equal duration, though that is not necessarily true.
+// If any OS interaction fails, returns 0.0.
+double CyclesPerSecond();
+
+// Attempts to query the cycle counter of the current thread. If successful, returns "true" and sets
+// *cycles to the cycle counter value. Otherwise, returns false. On Unix, the value is the CPU time of
+// the current thread in nanoseconds.
+bool GetThreadCyclesS(uint64_t* cycles);
+} // namespace CycleTimer
+
 double CachedCyclesPerSecond();
 
 template <typename T>
 bool FitsIn(var_types type, T value)
 {
-    static_assert_no_msg((std::is_same<T, int32_t>::value || std::is_same<T, int64_t>::value ||
-                          std::is_same<T, size_t>::value || std::is_same<T, ssize_t>::value ||
-                          std::is_same<T, uint32_t>::value || std::is_same<T, uint64_t>::value));
+    static_assert((std::is_same<T, int32_t>::value || std::is_same<T, int64_t>::value ||
+                   std::is_same<T, size_t>::value || std::is_same<T, ssize_t>::value ||
+                   std::is_same<T, uint32_t>::value || std::is_same<T, uint64_t>::value));
 
     switch (type)
     {
@@ -1192,5 +1177,7 @@ bool CastFromDoubleOverflows(double fromValue, var_types toType);
 
 #define STRINGIFY_(x) #x
 #define STRINGIFY(x)  STRINGIFY_(x)
+
+FILE* fopen_utf8(const char* path, const char* mode);
 
 #endif // _UTILS_H_

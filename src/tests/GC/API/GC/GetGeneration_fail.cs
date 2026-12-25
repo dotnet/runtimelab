@@ -5,6 +5,7 @@
 
 using System;
 using Xunit;
+using TestLibrary;
 
 public class Test_GetGeneration_fail
 {

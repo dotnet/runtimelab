@@ -16,7 +16,7 @@ parameters:
   enableTelemetry: false          # optional -- enable for telemetry
   liveLibrariesBuildConfig: ''    # optional -- live-live libraries configuration to use for the run
   helixQueues: ''                 # required -- Helix queues
-  diffType: 'asmdiffs'            # required -- 'asmdiffs', 'tpdiff', or 'all'
+  diffType: 'asmdiffs'            # required -- 'asmdiffs', 'tpdiff', 'metricdiff', or 'all'
   baseJitOptions: ''              # e.g. JitStressModeNames=STRESS_PHYSICAL_PROMOTION;JitFullyInt=1
   diffJitOptions: ''
 
@@ -51,11 +51,8 @@ jobs:
       parameters:
         osGroup: ${{ parameters.osGroup }}
 
-    - template: /eng/pipelines/common/templates/runtimes/native-test-assets-variables.yml
-      parameters:
-        runtimeFlavor: coreclr
-        testGroup: ${{ parameters.testGroup }}
-        liveLibrariesBuildConfig: ${{ parameters.liveLibrariesBuildConfig }}
+    - name: buildProductRootFolderPath
+      value: $(Build.SourcesDirectory)/artifacts/bin/coreclr/${{ parameters.osGroup }}.${{ parameters.archType }}.$(buildConfigUpper)
 
     - ${{ if eq(parameters.osGroup, 'windows') }}:
       - name: SpmiCollectionLocation
@@ -82,6 +79,9 @@ jobs:
       - name: SetupScriptDirs
         value: '-checked_directory $(buildProductRootFolderPath)'
     - ${{ if eq(parameters.diffType, 'tpdiff') }}:
+      - name: SetupScriptDirs
+        value: '-release_directory $(releaseProductRootFolderPath)'
+    - ${{ if eq(parameters.diffType, 'metricdiff') }}:
       - name: SetupScriptDirs
         value: '-release_directory $(releaseProductRootFolderPath)'
     - ${{ if eq(parameters.diffType, 'all') }}:
@@ -181,6 +181,11 @@ jobs:
         artifactName: 'SuperPMI_Diffs_$(diffType)_$(osGroup)$(osSubgroup)_$(archType)_$(buildConfig)_Attempt$(System.JobAttempt)'
       condition: always()
       continueOnError: true
+
+    - template: /eng/common/core-templates/steps/redact-logs.yml
+      parameters:
+        logsPath: $(Build.SourcesDirectory)/artifacts/log
+        runCondition: always()
 
     - task: PublishPipelineArtifact@1
       displayName: Publish SuperPMI build logs

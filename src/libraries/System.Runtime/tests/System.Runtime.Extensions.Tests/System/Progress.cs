@@ -17,10 +17,10 @@ namespace System.Tests
             Assert.Throws<ArgumentNullException>(() => new Progress<int>(null));
         }
 
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
-        public void NoWorkQueuedIfNoHandlers()
+        [Fact]
+        public Task NoWorkQueuedIfNoHandlers()
         {
-            RunWithoutSyncCtx(() =>
+            return Task.Run(() =>
             {
                 var tsc = new TrackingSynchronizationContext();
                 SynchronizationContext.SetSynchronizationContext(tsc);
@@ -32,10 +32,10 @@ namespace System.Tests
             });
         }
 
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
-        public void TargetsCurrentSynchronizationContext()
+        [Fact]
+        public Task TargetsCurrentSynchronizationContext()
         {
-            RunWithoutSyncCtx(() =>
+            return Task.Run(() =>
             {
                 var tsc = new TrackingSynchronizationContext();
                 SynchronizationContext.SetSynchronizationContext(tsc);
@@ -47,7 +47,7 @@ namespace System.Tests
             });
         }
 
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         public void EventRaisedWithActionHandler()
         {
             RunWithoutSyncCtx(() =>
@@ -66,7 +66,7 @@ namespace System.Tests
             });
         }
 
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         public void EventRaisedWithEventHandler()
         {
             RunWithoutSyncCtx(() =>

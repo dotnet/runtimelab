@@ -6,6 +6,8 @@ using System.Collections.Generic;
 
 using ILCompiler.DependencyAnalysisFramework;
 
+using ILLink.Shared.TrimAnalysis;
+
 using Internal.TypeSystem;
 
 namespace ILCompiler.DependencyAnalysis
@@ -25,29 +27,43 @@ namespace ILCompiler.DependencyAnalysis
 
         protected override string GetName(NodeFactory factory)
         {
-            return $"Object.GetType dependencies called on {_type}";
+            return $"Object.GetType dependencies for {_type}";
         }
 
-        public override IEnumerable<DependencyListEntry> GetStaticDependencies(NodeFactory factory)
+        public override void AddStaticDependencies(DependencySink sink, NodeFactory factory)
         {
+#if ILTRIM
+            FlowAnnotations flowAnnotations = factory.FlowAnnotations;
+            Logger logger = factory.Logger;
+#else
             var mdManager = (UsageBasedMetadataManager)factory.MetadataManager;
+            FlowAnnotations flowAnnotations = mdManager.FlowAnnotations;
+            Logger logger = mdManager.Logger;
+#endif
 
-            // We don't mark any members on interfaces - these nodes are only used as conditional dependencies
-            // of other nodes. Calling `object.GetType()` on something typed as an interface will return
-            // something that implements the interface, not the interface itself. We're not reflecting on the
-            // interface.
-            if (_type.IsInterface)
-                return Array.Empty<DependencyListEntry>();
+            Dataflow.ReflectionMethodBodyScanner.AddTypeGetTypeDataflowDependencies(sink, factory, flowAnnotations, logger, _type);
 
-            return Dataflow.ReflectionMethodBodyScanner.ProcessTypeGetTypeDataflow(factory, mdManager.FlowAnnotations, mdManager.Logger, _type);
+            MetadataType baseType = _type.BaseType;
+            if (baseType != null && flowAnnotations.GetTypeAnnotation(baseType) != default)
+            {
+                sink.Add(factory.ObjectGetTypeFlowDependencies(baseType), "Apply annotations to bases");
+            }
+
+            foreach (DefType interfaceType in _type.RuntimeInterfaces)
+            {
+                if (flowAnnotations.GetTypeAnnotation(interfaceType) != default)
+                {
+                    sink.Add(factory.ObjectGetTypeFlowDependencies((MetadataType)interfaceType), "Apply annotations to interfaces");
+                }
+            }
         }
 
         public override bool InterestingForDynamicDependencyAnalysis => false;
         public override bool HasDynamicDependencies => false;
         public override bool HasConditionalStaticDependencies => false;
         public override bool StaticDependenciesAreComputed => true;
-        public override IEnumerable<CombinedDependencyListEntry> GetConditionalStaticDependencies(NodeFactory factory) => null;
-        public override IEnumerable<CombinedDependencyListEntry> SearchDynamicDependencies(List<DependencyNodeCore<NodeFactory>> markedNodes, int firstNode, NodeFactory factory) => null;
+        public override void AddConditionalDependencies(DependencySink sink, NodeFactory factory) { }
+        public override void SearchDynamicDependencies(List<DependencyNodeCore<NodeFactory>> markedNodes, int firstNode, DependencySink sink, NodeFactory factory) { }
 
     }
 }

@@ -33,7 +33,7 @@ internal static class BinaryReaderExtensions
     {
         // To simplify the behavior and security review of the BinaryArrayRecord type, we
         // do not support reading non-zero-offset arrays. If this should change in the
-        // future, the BinaryArrayRecord.Decode method and supporting infrastructure
+        // future, the NrbfDecoder.DecodeBinaryArrayRecord method and supporting infrastructure
         // will need re-review.
 
         byte arrayType = reader.ReadByte();
@@ -188,7 +188,11 @@ internal static class BinaryReaderExtensions
                 si.AddValue("dateData", 0xC0000000_00000000UL); // new value (serialized as ulong)
 
 #if NET
-                baseDateTime = CallPrivateSerializationConstructor(si, new StreamingContext(StreamingContextStates.All));
+                // SAFETY: To be audited
+                unsafe
+                {
+                    baseDateTime = CallPrivateSerializationConstructor(si, new StreamingContext(StreamingContextStates.All));
+                }
 #else
                 ConstructorInfo ci = typeof(DateTime).GetConstructor(
                     BindingFlags.Instance | BindingFlags.NonPublic,
@@ -208,7 +212,7 @@ internal static class BinaryReaderExtensions
 
 #if NET
         [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
-        extern static DateTime CallPrivateSerializationConstructor(SerializationInfo si, StreamingContext ct);
+        extern unsafe static DateTime CallPrivateSerializationConstructor(SerializationInfo si, StreamingContext ct);
 #endif
     }
 

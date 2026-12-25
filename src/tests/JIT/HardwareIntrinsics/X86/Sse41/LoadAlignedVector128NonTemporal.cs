@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
 using System.Runtime.Intrinsics;
 using Xunit;
+using TestLibrary;
 
 namespace IntelHardwareIntrinsicTest._Sse41
 {

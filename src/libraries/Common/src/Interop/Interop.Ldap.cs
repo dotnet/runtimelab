@@ -72,10 +72,14 @@ namespace System.DirectoryServices.Protocols
 
             public static void Free(Native native)
             {
-                Marshal.FreeCoTaskMem(native.user);
-                Marshal.FreeCoTaskMem(native.domain);
-                Marshal.FreeCoTaskMem(native.password);
-                Marshal.FreeCoTaskMem(native.packageList);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    Marshal.FreeCoTaskMem(native.user);
+                    Marshal.FreeCoTaskMem(native.domain);
+                    Marshal.FreeCoTaskMem(native.password);
+                    Marshal.FreeCoTaskMem(native.packageList);
+                }
             }
         }
 #endif
@@ -156,7 +160,10 @@ namespace System.DirectoryServices.Protocols
         LDAP_OPT_SECURITY_CONTEXT = 0x99,
         LDAP_OPT_ROOTDSE_CACHE = 0x9a, // Not Supported in Linux
         LDAP_OPT_DEBUG_LEVEL = 0x5001,
+        LDAP_OPT_NETWORK_TIMEOUT = 0x5005, // Not Supported in Windows
         LDAP_OPT_URI = 0x5006, // Not Supported in Windows
+        LDAP_OPT_X_TLS_CACERTDIR = 0x6003, // Not Supported in Windows
+        LDAP_OPT_X_TLS_NEWCTX = 0x600F, // Not Supported in Windows
         LDAP_OPT_X_SASL_REALM = 0x6101,
         LDAP_OPT_X_SASL_AUTHCID = 0x6102,
         LDAP_OPT_X_SASL_AUTHZID = 0x6103
@@ -169,11 +176,12 @@ namespace System.DirectoryServices.Protocols
         LDAP_MSG_POLLINGALL = 3 // Not Supported in Linux
     }
 
+    // Matches both the Windows LDAP_TIMEVAL (LONG fields) and the Unix struct timeval (time_t / suseconds_t, i.e. C long).
     [StructLayout(LayoutKind.Sequential)]
     internal struct LDAP_TIMEVAL
     {
-        public int tv_sec;
-        public int tv_usec;
+        public CLong tv_sec;
+        public CLong tv_usec;
     }
 
 #if NET
@@ -187,12 +195,12 @@ namespace System.DirectoryServices.Protocols
 
 #if NET
         [CustomMarshaller(typeof(BerVal), MarshalMode.ManagedToUnmanagedIn, typeof(PinningMarshaller))]
-        internal static unsafe class PinningMarshaller
+        internal static class PinningMarshaller
         {
             public static ref CLong GetPinnableReference(BerVal managed) => ref (managed is null ? ref Unsafe.NullRef<CLong>() : ref managed.bv_len);
 
             // All usages in our currently supported scenarios will always go through GetPinnableReference
-            public static int* ConvertToUnmanaged(BerVal _) => throw new UnreachableException();
+            public static unsafe int* ConvertToUnmanaged(BerVal _) => throw new UnreachableException();
         }
 #endif
     }
@@ -218,16 +226,16 @@ namespace System.DirectoryServices.Protocols
         public NOTIFYOFNEWCONNECTIONInternal notify;
         public DEREFERENCECONNECTIONInternal dereference;
 #if NET
-        public static readonly unsafe int Size = sizeof(Marshaller.MarshalValue.Native);
+        public static readonly int Size = sizeof(Marshaller.MarshalValue.Native);
 
         [CustomMarshaller(typeof(LdapReferralCallback), MarshalMode.ManagedToUnmanagedIn, typeof(MarshalValue))]
         [CustomMarshaller(typeof(LdapReferralCallback), MarshalMode.ManagedToUnmanagedRef, typeof(MarshalValue))]
         [CustomMarshaller(typeof(LdapReferralCallback), MarshalMode.ManagedToUnmanagedOut, typeof(MarshalValue))]
         public static class Marshaller
         {
-            public unsafe struct MarshalValue
+            public struct MarshalValue
             {
-                public unsafe struct Native
+                public struct Native
                 {
                     public int sizeofcallback;
                     public IntPtr query;
@@ -253,13 +261,17 @@ namespace System.DirectoryServices.Protocols
 
                 public LdapReferralCallback ToManaged()
                 {
-                    return new LdapReferralCallback()
+                    // SAFETY: To be audited
+                    unsafe
                     {
-                        sizeofcallback = _native.sizeofcallback,
-                        query = _native.query != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<QUERYFORCONNECTIONInternal>(_native.query) : null,
-                        notify = _native.notify != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<NOTIFYOFNEWCONNECTIONInternal>(_native.notify) : null,
-                        dereference = _native.dereference != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<DEREFERENCECONNECTIONInternal>(_native.dereference) : null
-                    };
+                        return new LdapReferralCallback()
+                        {
+                            sizeofcallback = _native.sizeofcallback,
+                            query = _native.query != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<QUERYFORCONNECTIONInternal>(_native.query) : null,
+                            notify = _native.notify != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<NOTIFYOFNEWCONNECTIONInternal>(_native.notify) : null,
+                            dereference = _native.dereference != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<DEREFERENCECONNECTIONInternal>(_native.dereference) : null
+                        };
+                    }
                 }
 
                 public void OnInvoked() => GC.KeepAlive(_managed);
@@ -297,12 +309,20 @@ namespace System.DirectoryServices.Protocols
         {
             if (attribute != IntPtr.Zero)
             {
-                Marshal.FreeHGlobal(attribute);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    Marshal.FreeHGlobal(attribute);
+                }
             }
 
             if (values != IntPtr.Zero)
             {
-                Marshal.FreeHGlobal(values);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    Marshal.FreeHGlobal(values);
+                }
             }
         }
     }

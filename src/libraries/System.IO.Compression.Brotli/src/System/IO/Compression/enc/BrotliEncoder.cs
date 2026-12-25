@@ -24,7 +24,11 @@ namespace System.IO.Compression
         public BrotliEncoder(int quality, int window)
         {
             _disposed = false;
-            _state = Interop.Brotli.BrotliEncoderCreateInstance(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            // SAFETY: To be audited
+            unsafe
+            {
+                _state = Interop.Brotli.BrotliEncoderCreateInstance(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            }
             if (_state.IsInvalid)
                 throw new IOException(SR.BrotliEncoder_Create);
             SetQuality(quality);
@@ -39,7 +43,11 @@ namespace System.IO.Compression
         internal void InitializeEncoder()
         {
             EnsureNotDisposed();
-            _state = Interop.Brotli.BrotliEncoderCreateInstance(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            // SAFETY: To be audited
+            unsafe
+            {
+                _state = Interop.Brotli.BrotliEncoderCreateInstance(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            }
             if (_state.IsInvalid)
                 throw new IOException(SR.BrotliEncoder_Create);
         }
@@ -78,9 +86,13 @@ namespace System.IO.Compression
             {
                 throw new ArgumentOutOfRangeException(nameof(quality), SR.Format(SR.BrotliEncoder_Quality, quality, 0, BrotliUtils.Quality_Max));
             }
-            if (Interop.Brotli.BrotliEncoderSetParameter(_state, BrotliEncoderParameter.Quality, (uint)quality) == Interop.BOOL.FALSE)
+            // SAFETY: To be audited
+            unsafe
             {
-                throw new InvalidOperationException(SR.Format(SR.BrotliEncoder_InvalidSetParameter, "Quality"));
+                if (Interop.Brotli.BrotliEncoderSetParameter(_state, BrotliEncoderParameter.Quality, (uint)quality) == Interop.BOOL.FALSE)
+                {
+                    throw new InvalidOperationException(SR.Format(SR.BrotliEncoder_InvalidSetParameter, "Quality"));
+                }
             }
         }
 
@@ -96,33 +108,37 @@ namespace System.IO.Compression
             {
                 throw new ArgumentOutOfRangeException(nameof(window), SR.Format(SR.BrotliEncoder_Window, window, BrotliUtils.WindowBits_Min, BrotliUtils.WindowBits_Max));
             }
-            if (Interop.Brotli.BrotliEncoderSetParameter(_state, BrotliEncoderParameter.LGWin, (uint)window) == Interop.BOOL.FALSE)
+            // SAFETY: To be audited
+            unsafe
             {
-                throw new InvalidOperationException(SR.Format(SR.BrotliEncoder_InvalidSetParameter, "Window"));
+                if (Interop.Brotli.BrotliEncoderSetParameter(_state, BrotliEncoderParameter.LGWin, (uint)window) == Interop.BOOL.FALSE)
+                {
+                    throw new InvalidOperationException(SR.Format(SR.BrotliEncoder_InvalidSetParameter, "Window"));
+                }
             }
         }
 
         /// <summary>Gets the maximum expected compressed length for the provided input size.</summary>
-        /// <param name="inputSize">The input size to get the maximum expected compressed length from. Must be greater or equal than 0 and less or equal than <see cref="int.MaxValue" /> - 515.</param>
+        /// <param name="inputSize">The input size to get the maximum expected compressed length from. Must be greater than or equal to 0 and small enough that the result is less than or equal to <see cref="int.MaxValue"/>.</param>
         /// <returns>A number representing the maximum compressed length for the provided input size.</returns>
-        /// <remarks>Returns 1 if <paramref name="inputSize" /> is 0.</remarks>
-        /// <exception cref="System.ArgumentOutOfRangeException"><paramref name="inputSize" /> is less than 0, the minimum allowed input size, or greater than <see cref="int.MaxValue" /> - 515, the maximum allowed input size.</exception>
+        /// <remarks>Returns 2 if <paramref name="inputSize" /> is 0.</remarks>
+        /// <exception cref="System.ArgumentOutOfRangeException"><paramref name="inputSize" /> is less than 0, the minimum allowed input size, or large enough that the result would be larger than <see cref="int.MaxValue"/>.</exception>
         public static int GetMaxCompressedLength(int inputSize)
         {
             ArgumentOutOfRangeException.ThrowIfNegative(inputSize);
-            ArgumentOutOfRangeException.ThrowIfGreaterThan(inputSize, BrotliUtils.MaxInputSize);
 
-            if (inputSize == 0)
+            nuint result;
+            // SAFETY: To be audited
+            unsafe
             {
-                return 1;
+                result = Interop.Brotli.BrotliEncoderMaxCompressedSize((nuint)inputSize);
+            }
+            if (result > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(inputSize));
             }
 
-            int numLargeBlocks = inputSize >> 24;
-            int tail = inputSize & 0xFFFFFF;
-            int tailOverhead = (tail > (1 << 20)) ? 4 : 3;
-            int overhead = 2 + (4 * numLargeBlocks) + tailOverhead + 1;
-            int result = inputSize + overhead;
-            return result;
+            return (int)result;
         }
 
         internal OperationStatus Flush(Memory<byte> destination, out int bytesWritten) => Flush(destination.Span, out bytesWritten);
@@ -153,6 +169,7 @@ namespace System.IO.Compression
             bytesConsumed = 0;
             nuint availableOutput = (nuint)destination.Length;
             nuint availableInput = (nuint)source.Length;
+            // SAFETY: To be audited
             unsafe
             {
                 // We can freely cast between int and nuint (.NET size_t equivalent) for two reasons:
@@ -214,6 +231,7 @@ namespace System.IO.Compression
                 throw new ArgumentOutOfRangeException(nameof(window), SR.Format(SR.BrotliEncoder_Window, window, BrotliUtils.WindowBits_Min, BrotliUtils.WindowBits_Max));
             }
 
+            // SAFETY: To be audited
             unsafe
             {
                 fixed (byte* inBytes = &MemoryMarshal.GetReference(source))

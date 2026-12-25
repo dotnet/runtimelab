@@ -108,7 +108,11 @@ namespace System.Management
                 }
                 else if ((status & 0x80000000) != 0)
                 {
-                    Marshal.ThrowExceptionForHR(status, WmiNetUtilsHelper.GetErrorInfo_f());
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.ThrowExceptionForHR(status, WmiNetUtilsHelper.GetErrorInfo_f());
+                    }
                 }
 
                 return i;
@@ -207,7 +211,7 @@ namespace System.Management
         ///   ManagementClass diskClass = new ManagementClass("win32_logicaldisk");
         ///   MethodDataCollection.MethodDataEnumerator diskEnumerator =
         ///    diskClass.Methods.GetEnumerator();
-        ///   while(diskEnumerator.MoveNext())
+        ///   while (diskEnumerator.MoveNext())
         ///   {
         ///    MethodData method = diskEnumerator.Current;
         ///    Console.WriteLine("Method = " + method.Name);
@@ -287,7 +291,11 @@ namespace System.Management
                 }
                 else if ((status & 0x80000000) != 0)
                 {
-                    Marshal.ThrowExceptionForHR(status, WmiNetUtilsHelper.GetErrorInfo_f());
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.ThrowExceptionForHR(status, WmiNetUtilsHelper.GetErrorInfo_f());
+                    }
                 }
             }
 
@@ -380,7 +388,11 @@ namespace System.Management
             }
             else if ((status & 0x80000000) != 0)
             {
-                Marshal.ThrowExceptionForHR(status, WmiNetUtilsHelper.GetErrorInfo_f());
+                // SAFETY: To be audited
+                unsafe
+                {
+                    Marshal.ThrowExceptionForHR(status, WmiNetUtilsHelper.GetErrorInfo_f());
+                }
             }
         }
 
@@ -447,7 +459,11 @@ namespace System.Management
             }
             else if ((status & 0x80000000) != 0)
             {
-                Marshal.ThrowExceptionForHR(status, WmiNetUtilsHelper.GetErrorInfo_f());
+                // SAFETY: To be audited
+                unsafe
+                {
+                    Marshal.ThrowExceptionForHR(status, WmiNetUtilsHelper.GetErrorInfo_f());
+                }
             }
         }
 

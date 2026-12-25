@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Xunit;
+using TestLibrary;
 
 unsafe static class SuppressGCTransitionNative
 {
@@ -94,7 +95,10 @@ unsafe static class SuppressGCTransitionNative
             $"lib{nameof(SuppressGCTransitionNative)}.dylib",
         };
 
-        string binDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+        // NativeAOT executables are in a native subdirectory of the test assets.
+        string binDir = Utilities.IsNativeAot
+            ? new DirectoryInfo(AppContext.BaseDirectory).Parent.FullName
+            : Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
         foreach (var ln in libNames)
         {
             if (NativeLibrary.TryLoad(Path.Combine(binDir, ln), out IntPtr mod))
@@ -248,7 +252,7 @@ public unsafe class SuppressGCTransitionTest
         CheckGCMode.Validate(transitionSuppressed: false, ret);
         return n + 1;
     }
-    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static int ReturnInt(int value)
     {
         return value;
@@ -286,8 +290,9 @@ public unsafe class SuppressGCTransitionTest
         return n + 1;
     }
 
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/64127", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
+    [Xunit.SkipOnCoreClrAttribute("Depends on marshalled pinvoke calli", RuntimeTestModes.InterpreterActive)]
     [Fact]
-    [ActiveIssue("https://github.com/dotnet/runtime/issues/91388", typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
     public static void TestEntryPoint()
     {
         CheckGCMode.Initialize(&SuppressGCTransitionNative.SetIsInCooperativeModeFunction);
@@ -299,11 +304,14 @@ public unsafe class SuppressGCTransitionTest
         n = NoInline_GCTransition(n);
         n = Mixed(n);
         n = Mixed_TightLoop(n);
-        n = Inline_NoGCTransition_FunctionPointer(n);
-        n = Inline_GCTransition_FunctionPointer(n);
-        n = NoInline_NoGCTransition_FunctionPointer(n);
-        n = NoInline_GCTransition_FunctionPointer(n);
-        n = CallAsFunctionPointer(n);
+        if (PlatformDetection.SupportsNativeLibraryLoad)
+        {
+            n = Inline_NoGCTransition_FunctionPointer(n);
+            n = Inline_GCTransition_FunctionPointer(n);
+            n = NoInline_NoGCTransition_FunctionPointer(n);
+            n = NoInline_GCTransition_FunctionPointer(n);
+            n = CallAsFunctionPointer(n);
+        }
         n = ILStubCache_NoGCTransition_GCTransition(n);
     }
 }

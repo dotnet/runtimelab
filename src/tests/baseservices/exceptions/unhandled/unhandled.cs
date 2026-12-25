@@ -5,6 +5,9 @@ using System;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using TestLibrary;
 
 namespace TestUnhandledException
 {
@@ -12,7 +15,7 @@ namespace TestUnhandledException
 
     unsafe class Program
     {
-        [DllImport("foreignunhandled")]
+        [DllImport("unhandlednative")]
         public static extern void InvokeCallbackOnNewThread(delegate*unmanaged<void> callBack);
 
         private const string INTERNAL_CALL = "__internal";
@@ -39,13 +42,65 @@ namespace TestUnhandledException
 
         static void Main(string[] args)
         {
+            // Ensure that the OS doesn't generate core dump for this intentionally crashing process
+            Utilities.DisableOSCoreDump();
+
             if (args[0] == "main")
             {
                 throw new Exception("Test");
             }
+            else if (args[0] == "mainhardware")
+            {
+                string s = null;
+                Console.WriteLine(s.Length); // This will cause a NullReferenceException
+            }
+            else if (args[0] == "mainthreadinterrupted")
+            {
+                throw new ThreadInterruptedException("Test");
+            }
             else if (args[0] == "foreign")
             {
                 InvokeCallbackOnNewThread(&ThrowException);
+            }
+            else if (args[0] == "secondary")
+            {
+                Thread t = new Thread(() => throw new Exception("Test"));
+                t.Start();
+                t.Join();
+            }
+            else if (args[0] == "secondaryhardware")
+            {
+                Thread t = new Thread(() =>
+                {
+                    string s = null;
+                    Console.WriteLine(s.Length); // This will cause a NullReferenceException
+                });
+                t.Start();
+                t.Join();
+            }
+            else if (args[0] == "secondaryunhandled")
+            {
+                Thread t = new Thread(() => throw new Exception("Test"));
+                t.Start();
+                t.Join();
+            }
+            else if (args[0] == "secondarythreadinterrupted")
+            {
+                Thread t = new Thread(() => throw new ThreadInterruptedException("Test"));
+                t.Start();
+                t.Join();
+            }
+            else if (args[0] == "failfastreport")
+            {
+                Console.OutputEncoding = Encoding.GetEncoding(args[3]);
+                if (bool.Parse(args[2]))
+                {
+                    Environment.FailFast("exception report", new Exception(args[1]));
+                }
+                else
+                {
+                    Environment.FailFast(args[1]);
+                }
             }
         }
     }

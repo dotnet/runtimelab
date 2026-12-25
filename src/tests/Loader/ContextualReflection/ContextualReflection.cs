@@ -11,6 +11,7 @@ using System.Runtime.Loader;
 using System.Runtime.Remoting;
 using System.Threading.Tasks;
 using Xunit;
+using TestLibrary;
 
 namespace ContextualReflectionTest
 {
@@ -31,7 +32,8 @@ namespace ContextualReflectionTest
         public IProgram alcProgramInstance { get; set; }
         public Assembly defaultAssembly { get; set; }
 
-        [Fact]
+        [ActiveIssue("https://github.com/dotnet/runtimelab/issues/165", typeof(Utilities), nameof(Utilities.IsNativeAot))]
+        [ConditionalFact(typeof(Utilities), nameof(Utilities.HasAssemblyFiles))]
         public static void TestEntryPoint()
         {
             Program program = new Program(isolated:false);
@@ -46,7 +48,7 @@ namespace ContextualReflectionTest
             InitializeIsolation(true);
         }
 
-        public Program(bool isolated)
+        internal Program(bool isolated)
         {
             InitializeIsolation(isolated);
         }
@@ -782,4 +784,3 @@ namespace ContextualReflectionTest
         }
     }
 }
-

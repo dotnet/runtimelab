@@ -3,7 +3,7 @@
 
 .assembly extern System.Console { .publickeytoken = (B0 3F 5F 7F 11 D5 0A 3A ) }
 .assembly extern System.Runtime { .publickeytoken = (B0 3F 5F 7F 11 D5 0A 3A ) }
-.assembly extern Microsoft.DotNet.XUnitExtensions {}
+.assembly extern Microsoft.DotNet.XUnitExtensions { .publickeytoken = (31 BF 38 56 AD 36 4E 35 ) }
 .assembly extern xunit.core {}
 .assembly constrained2_brl { }
 
@@ -93,12 +93,6 @@
   {
       .custom instance void [xunit.core]Xunit.FactAttribute::.ctor() = (
           01 00 00 00
-      )
-      .custom instance void [Microsoft.DotNet.XUnitExtensions]Xunit.SkipOnMonoAttribute::.ctor(string, valuetype [Microsoft.DotNet.XUnitExtensions]Xunit.TestPlatforms) = (
-        01 00 2c 4d 6f 6e 6f 20 64 6f 65 73 20 6e 6f 74
-        20 73 75 70 70 6f 72 74 20 42 79 52 65 66 4c 69
-        6b 65 20 67 65 6e 65 72 69 63 73 20 79 65 74 ff
-        ff ff ff 00 00
       )
       .entrypoint
 

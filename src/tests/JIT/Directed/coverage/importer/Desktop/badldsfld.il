@@ -4,6 +4,8 @@
 .assembly extern mscorlib {}
 .assembly extern xunit.core {}
 .assembly ASSEMBLY_NAME { }
+.assembly extern Microsoft.DotNet.XUnitExtensions { .publickeytoken = (31 BF 38 56 AD 36 4E 35 ) }
+.assembly extern TestLibrary { .ver 0:0:0:0 }
 .class public Test_badldsfld extends [mscorlib]System.Object
 {
 .field int32 i
@@ -14,9 +16,7 @@ ret
 }
 .method public static int32 Main()
 {
-.custom instance void [xunit.core]Xunit.FactAttribute::.ctor() = (
-    01 00 00 00
-)
+.custom instance void [xunit.core]Xunit.FactAttribute::.ctor() = {}
 .entrypoint
 .try
 {

@@ -1,15 +1,11 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
-
 /*++---------------------------------------------------------------------------------------
-
 Module Name:
-
     hash.h
 
 Abstract:
-
     Fast hash table classes,
 --*/
 
@@ -46,6 +42,8 @@ typedef ULONG_PTR UPTR;
 class Bucket;
 class HashMap;
 
+const unsigned int SLOTS_PER_BUCKET = 4;
+
 //-------------------------------------------------------
 //  class Bucket
 //  used by hash table implementation
@@ -54,10 +52,10 @@ typedef DPTR(class Bucket) PTR_Bucket;
 class Bucket
 {
 public:
-    UPTR m_rgKeys[4];
-    UPTR m_rgValues[4];
+    UPTR m_rgKeys[SLOTS_PER_BUCKET];
+    UPTR m_rgValues[SLOTS_PER_BUCKET];
 
-#define VALUE_MASK (sizeof(LPVOID) == 4 ? 0x7FFFFFFF : I64(0x7FFFFFFFFFFFFFFF))
+#define VALUE_MASK (sizeof(LPVOID) == 4 ? 0x7FFFFFFF : 0x7FFFFFFFFFFFFFFFLL)
 
     void SetValue (UPTR value, UPTR i)
     {
@@ -117,51 +115,11 @@ public:
 //------------------------------------------------------------------------------
 typedef  BOOL (*CompareFnPtr)(UPTR,UPTR);
 
-class Compare
+class ComparePtr final
 {
-protected:
-    Compare()
-    {
-        LIMITED_METHOD_CONTRACT;
-
-        m_ptr = NULL;
-    }
 public:
     CompareFnPtr m_ptr;
 
-    Compare(CompareFnPtr ptr)
-    {
-        LIMITED_METHOD_CONTRACT;
-
-        _ASSERTE(ptr != NULL);
-        m_ptr = ptr;
-    }
-
-    virtual ~Compare()
-    {
-        LIMITED_METHOD_CONTRACT;
-    }
-
-    virtual UPTR CompareHelper(UPTR val1, UPTR storedval)
-    {
-        WRAPPER_NO_CONTRACT;
-
-#ifndef _DEBUG
-        CONTRACTL
-        {
-            DISABLED(THROWS);       // This is not a bug, we cannot decide, since the function ptr called may be either.
-            DISABLED(GC_NOTRIGGER); // This is not a bug, we cannot decide, since the function ptr called may be either.
-        }
-        CONTRACTL_END;
-#endif // !_DEBUG
-
-        return (*m_ptr)(val1,storedval);
-    }
-};
-
-class ComparePtr : public Compare
-{
-public:
     ComparePtr (CompareFnPtr ptr)
     {
         LIMITED_METHOD_CONTRACT;
@@ -170,7 +128,7 @@ public:
         m_ptr = ptr;
     }
 
-    virtual UPTR CompareHelper(UPTR val1, UPTR storedval)
+    UPTR CompareHelper(UPTR val1, UPTR storedval)
     {
         WRAPPER_NO_CONTRACT;
 
@@ -241,29 +199,18 @@ public:
     {
         WRAPPER_NO_CONTRACT;
 
-        Init(0, (Compare *)NULL,fAsyncMode, pLock);
+        Init(0, fAsyncMode, pLock);
     }
     // Init
     void Init(DWORD cbInitialSize, BOOL fAsyncMode, LockOwner *pLock)
     {
         WRAPPER_NO_CONTRACT;
 
-        Init(cbInitialSize, (Compare*)NULL, fAsyncMode, pLock);
+        Init(cbInitialSize, (ComparePtr*)NULL, fAsyncMode, pLock);
     }
-    // Init
-    void Init(CompareFnPtr ptr, BOOL fAsyncMode, LockOwner *pLock)
-    {
-        WRAPPER_NO_CONTRACT;
-
-        Init(0, ptr, fAsyncMode, pLock);
-    }
-
-    // Init method
-    void Init(DWORD cbInitialSize, CompareFnPtr ptr, BOOL fAsyncMode, LockOwner *pLock);
-
 
     //Init method
-    void Init(DWORD cbInitialSize, Compare* pCompare, BOOL fAsyncMode, LockOwner *pLock);
+    void Init(DWORD cbInitialSize, ComparePtr* pCompare, BOOL fAsyncMode, LockOwner *pLock);
 
     // check to see if the value is already in the Hash Table
     // key should be > DELETED
@@ -277,19 +224,13 @@ public:
 
     void InsertValue(UPTR key, UPTR value);
 
-    // Replace the value if present
-    // returns the previous value, or INVALIDENTRY if not present
-    // does not insert a new value under any circumstances
-
-    UPTR ReplaceValue(UPTR key, UPTR value);
-
     // mark the entry as deleted and return the stored value
     // returns INVALIDENTRY, if not found
     UPTR DeleteValue (UPTR key, UPTR value);
 
     // for unique keys, use this function to get the value that is
     // stored in the hash table, returns INVALIDENTRY if key not found
-    UPTR Gethash(UPTR key);
+    UPTR LookupValueByUniqueKey(UPTR key);
 
     // Called only when all threads are frozed, like during GC
     // for a SINGLE user mode, call compact after every delete
@@ -318,13 +259,6 @@ public:
     void DumpStatistics();
 #endif // HASHTABLE_PROFILE
 
-#if 0 // Test-only code for debugging this class.
-#ifndef DACCESS_COMPILE
-    static void LookupPerfTest(HashMap * table, const unsigned int MinThreshold);
-    static void HashMapTest();
-#endif // !DACCESS_COMPILE
-#endif // 0 // Test-only code for debugging this class.
-
 protected:
     // static helper function
     static UPTR PutEntry (Bucket* rgBuckets, UPTR key, UPTR value);
@@ -333,23 +267,47 @@ private:
     DWORD       GetNearestIndex(DWORD cbInitialSize);
 
 #ifdef _DEBUG
-    static void            Enter(HashMap *);        // check valid to enter
-    static void            Leave(HashMap *);        // check valid to leave
-
-    typedef Holder<HashMap *, HashMap::Enter, HashMap::Leave> SyncAccessHolder;
     BOOL            m_fInSyncCode; // test for non-synchronous access
-#else // !_DEBUG
-    // in non DEBUG mode use a no-op helper
-    typedef NoOpBaseHolder<HashMap *> SyncAccessHolder;
-#endif // !_DEBUG
+
+    class SyncAccessHolder final
+    {
+        HashMap* m_pMap;
+    public:
+        explicit SyncAccessHolder(HashMap* map)
+            : m_pMap(map)
+        {
+            LIMITED_METHOD_CONTRACT;
+            _ASSERTE(!m_pMap->m_fInSyncCode);
+            m_pMap->m_fInSyncCode = true;
+        }
+
+        ~SyncAccessHolder()
+        {
+            LIMITED_METHOD_CONTRACT;
+            _ASSERTE(m_pMap->m_fInSyncCode);
+            m_pMap->m_fInSyncCode = false;
+        }
+
+        SyncAccessHolder(const SyncAccessHolder&) = delete;
+        SyncAccessHolder& operator=(const SyncAccessHolder&) = delete;
+    };
+#else // _DEBUG
+    class SyncAccessHolder final
+    {
+    public:
+        explicit SyncAccessHolder(HashMap*) {}
+        ~SyncAccessHolder() = default;
+
+        SyncAccessHolder(const SyncAccessHolder&) = delete;
+        SyncAccessHolder& operator=(const SyncAccessHolder&) = delete;
+    };
+#endif // _DEBUG
 
     // compute the new size, based on the number of free slots
     // available, compact or expand
-    UPTR            NewSize();
+    UPTR            NewSize() const;
     // create a new bucket array and rehash the non-deleted entries
     void            Rehash();
-    static DWORD    GetSize(PTR_Bucket rgBuckets);
-    static void     SetSize(Bucket* rgBuckets, size_t size);
     PTR_Bucket      Buckets();
     UPTR            CompareValues(const UPTR value1, const UPTR value2);
 
@@ -357,7 +315,7 @@ private:
     // H(key, i) = H1(key) + i * H2(key), where 0 <= i < numBuckets
     static void     HashFunction(const UPTR key, const UINT numBuckets, UINT &seed, UINT &incr);
 
-    Compare*        m_pCompare;         // compare object to be used in lookup
+    ComparePtr*     m_pCompare;         // compare object to be used in lookup
     SIZE_T          m_iPrimeIndex;      // current size (index into prime array)
     PTR_Bucket      m_rgBuckets;        // array of buckets
 
@@ -532,6 +490,14 @@ public:
 
         return m_cbInserts-m_cbDeletes;
     }
+
+    friend struct ::cdac_data<HashMap>;
+};
+
+template<>
+struct cdac_data<HashMap>
+{
+    static constexpr size_t Buckets = offsetof(HashMap, m_rgBuckets);
 };
 
 //---------------------------------------------------------------------------------------
@@ -621,30 +587,6 @@ public:
         m_HashMap.InsertValue (key, value);
     }
 
-    // Replace the value if present
-    // returns the previous value, or INVALIDENTRY if not present
-    // does not insert a new value under any circumstances
-
-    LPVOID ReplaceValue(UPTR key, LPVOID pv)
-    {
-        WRAPPER_NO_CONTRACT;
-
-        key = SanitizeKey(key);
-
-        // gmalloc allocator, always allocates 8 byte aligned
-        // so we can shift out the lowest bit
-        // ptr right shift by 1
-        UPTR value = (UPTR)pv;
-        _ASSERTE((value & 0x1) == 0);
-        value>>=1;
-        UPTR val = m_HashMap.ReplaceValue (key, value);
-        if (val != (UPTR) INVALIDENTRY)
-        {
-            val<<=1;
-        }
-        return (LPVOID)val;
-    }
-
     // mark the entry as deleted and return the stored value
     // returns INVALIDENTRY if not found
     LPVOID DeleteValue (UPTR key,LPVOID pv)
@@ -666,13 +608,13 @@ public:
 
     // for unique keys, use this function to get the value that is
     // stored in the hash table, returns INVALIDENTRY if key not found
-    LPVOID Gethash(UPTR key)
+    LPVOID LookupValueByUniqueKey(UPTR key)
     {
         WRAPPER_NO_CONTRACT;
 
         key = SanitizeKey(key);
 
-        UPTR val = m_HashMap.Gethash(key);
+        UPTR val = m_HashMap.LookupValueByUniqueKey(key);
         if (val != (UPTR) INVALIDENTRY)
         {
             val <<= 1;
@@ -782,16 +724,5 @@ public:
     }
 #endif // DACCESS_COMPILE
 };
-
-//---------------------------------------------------------------------
-//  inline Bucket*& NextObsolete (Bucket* rgBuckets)
-//  get the next obsolete bucket in the chain
-inline
-Bucket*& NextObsolete (Bucket* rgBuckets)
-{
-    LIMITED_METHOD_CONTRACT;
-
-    return *(Bucket**)&((size_t*)rgBuckets)[1];
-}
 
 #endif // !_HASH_H_

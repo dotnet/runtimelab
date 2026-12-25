@@ -9,8 +9,9 @@ internal static partial class Interop
 {
     internal static partial class SspiCli
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.SspiCli)]
-        internal static partial int LsaLookupAuthenticationPackage(
+        internal static unsafe partial int LsaLookupAuthenticationPackage(
             SafeLsaHandle LsaHandle,
             ref Advapi32.LSA_STRING PackageName,
             out int AuthenticationPackage

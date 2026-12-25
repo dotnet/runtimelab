@@ -4,7 +4,7 @@
 using System;
 using Xunit;
 
-namespace Test
+namespace dev11_132534
 {
     public struct BasicStruct
     {
@@ -160,7 +160,8 @@ namespace Test
 
     public static class App
     {
-        [Fact]
+        [OuterLoop]
+        [ConditionalFact(typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.IsJmpInstructionSupported))]
         public static int TestEntryPoint()
         {
             int iret = 100;

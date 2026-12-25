@@ -18,7 +18,7 @@ class CSE_HeuristicCommon
 protected:
     CSE_HeuristicCommon(Compiler*);
 
-    Compiler*              m_pCompiler;
+    Compiler*              m_compiler;
     unsigned               m_addCSEcount;
     CSEdsc**               sortTab;
     size_t                 sortSiz;
@@ -29,6 +29,28 @@ protected:
 #ifdef DEBUG
     jitstd::vector<unsigned>* m_sequence;
 #endif
+#if defined(TARGET_AMD64)
+    unsigned cntCalleeTrashInt;
+    unsigned cntCalleeTrashFlt;
+
+    FORCEINLINE unsigned get_CNT_CALLEE_TRASH_INT() const
+    {
+        return this->cntCalleeTrashInt;
+    }
+
+    FORCEINLINE unsigned get_CNT_CALLEE_TRASH_FLOAT() const
+    {
+        return this->cntCalleeTrashFlt;
+    }
+#endif // TARGET_AMD64
+#if defined(TARGET_XARCH)
+    unsigned cntCalleeTrashMsk;
+
+    FORCEINLINE unsigned get_CNT_CALLEE_TRASH_MASK() const
+    {
+        return this->cntCalleeTrashMsk;
+    }
+#endif // TARGET_XARCH
 
 public:
     virtual void Initialize()
@@ -92,6 +114,10 @@ public:
         JITDUMP("%s\n", Name());
     }
 #endif
+
+private:
+    void ReplaceCSENode(Statement* stmt, GenTree* exp, GenTree* newNode);
+    void InsertUseIntoSsa(class IncrementalSsaBuilder& ssaBuilder, const struct UseDefLocation& useDefLoc);
 };
 
 #ifdef DEBUG
@@ -169,7 +195,7 @@ protected:
     {
         numParameters = 25,
         booleanScale  = 5,
-        maxSteps      = 65, // MAX_CSE_CNT + 1 (for stopping)
+        maxSteps      = 128, // MAX_CSE_CNT + 1 (for stopping)
     };
 
     static double           s_defaultParameters[numParameters];
@@ -216,6 +242,12 @@ public:
 };
 
 #ifdef DEBUG
+
+// NOTE: The RL and Parameterized heuristic support has not
+// been updated to properly track enregistration for different
+// register types and still classifies simd/masks under the
+// integer budget. This and the relevant training scripts should
+// be updated to support this the next time they are touched.
 
 // General Reinforcement Learning CSE heuristic hook.
 //
@@ -305,7 +337,9 @@ class CSE_Heuristic : public CSE_HeuristicCommon
 private:
     weight_t aggressiveRefCnt;
     weight_t moderateRefCnt;
-    unsigned enregCount; // count of the number of predicted enregistered variables
+    unsigned enregCountInt;
+    unsigned enregCountFlt;
+    unsigned enregCountMsk;
     bool     largeFrame;
     bool     hugeFrame;
 
@@ -351,11 +385,7 @@ struct CSEdsc
     weight_t csdDefWtCnt; // weighted def count
     weight_t csdUseWtCnt; // weighted use count  (excluding the implicit uses at defs)
 
-    GenTree*    csdTree;  // treenode containing the 1st occurrence
-    Statement*  csdStmt;  // stmt containing the 1st occurrence
-    BasicBlock* csdBlock; // block containing the 1st occurrence
-
-    treeStmtLst* csdTreeList; // list of matching tree nodes: head
+    treeStmtLst  csdTreeList; // list of matching tree nodes: head
     treeStmtLst* csdTreeLast; // list of matching tree nodes: tail
 
     // The exception set that is now required for all defs of this CSE.
@@ -365,11 +395,6 @@ struct CSEdsc
     // The set of exceptions we currently can use for CSE uses.
     ValueNum defExcSetCurrent;
 
-    // if all def occurrences share the same conservative normal value
-    // number, this will reflect it; otherwise, NoVN.
-    // not used for shared const CSE's
-    ValueNum defConservNormVN;
-
     // Number of distinct locals referenced (in first def tree)
     // and total number of local nodes.
     //
@@ -378,6 +403,9 @@ struct CSEdsc
 
     // true if this CSE is a shared const
     bool csdIsSharedConst;
+
+    // true if some occurrences of this CSE have different exception sets
+    bool csdMixedExcSets;
 
     // true if this CSE is live across a call
     bool csdLiveAcrossCall;
@@ -494,7 +522,7 @@ public:
     // TODO-CQ: With ValNum CSE's the Expr and its cost can vary.
     GenTree* Expr()
     {
-        return m_CseDsc->csdTree;
+        return m_CseDsc->csdTreeList.tslTree;
     }
     unsigned Cost()
     {

@@ -1,13 +1,16 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+#include "common.h"
 #include "CommonTypes.h"
 #include "CommonMacros.h"
-#include "PalRedhawk.h"
+#include "Pal.h"
 
 #include <eventpipe/ep.h>
 
 #ifdef FEATURE_PERFTRACING
+
+void EventPipe_ThreadShutdown() {}
 
 struct EventPipeEventInstanceData;
 
@@ -32,7 +35,8 @@ EXTERN_C intptr_t QCALLTYPE EventPipeInternal_CreateProvider(
     EventPipeCallback pCallbackFunc,
     void* pCallbackContext)
 {
-    return 0;
+    // EventPipeEventProvider treats -1 as disabled and 0 as allocation failure.
+    return -1;
 }
 
 EXTERN_C intptr_t QCALLTYPE EventPipeInternal_DefineEvent(

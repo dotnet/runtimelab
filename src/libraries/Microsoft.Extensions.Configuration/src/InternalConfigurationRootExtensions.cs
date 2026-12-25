@@ -39,5 +39,19 @@ namespace Microsoft.Extensions.Configuration
                 return children.ToList();
             }
         }
+
+        internal static bool TryGetConfiguration(this IConfigurationRoot root, string key, out string? value)
+        {
+            if (root is ConfigurationManager manager)
+            {
+                // Hold the reference for the whole read: resolving a reference reads several keys, and they all have to
+                // come from the same provider generation.
+                using ReferenceCountedProviders reference = manager.GetProvidersReference();
+                return ConfigurationRoot.TryGetConfiguration(reference.Providers, key, out value);
+            }
+
+            IEnumerable<IConfigurationProvider> providers = root.Providers;
+            return ConfigurationRoot.TryGetConfiguration(providers as IList<IConfigurationProvider> ?? providers.ToList(), key, out value);
+        }
     }
 }

@@ -2,8 +2,8 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 //*****************************************************************************
 
-#ifndef _PROCESSCONTEXT_H
-#define _PROCESSCONTEXT_H
+#ifndef _PROCESSDESCRIPTOR_H_
+#define _PROCESSDESCRIPTOR_H_
 
 struct ProcessDescriptor
 {
@@ -19,6 +19,10 @@ struct ProcessDescriptor
     }
 
     static ProcessDescriptor FromCurrentProcess();
+#ifdef HOST_UNIX
+    // Called during runtime startup, before the diagnostic server or debugger transport names its IPC files.
+    static DWORD InitializeApplicationGroupId();
+#endif // HOST_UNIX
     static ProcessDescriptor FromPid(DWORD pid)
     {
         return Create(pid, nullptr);
@@ -34,4 +38,15 @@ struct ProcessDescriptor
     LPCSTR m_ApplicationGroupId;
 };
 
-#endif // _PROCESSCONTEXT_H
+#ifdef HOST_UNIX
+
+static const unsigned int MAX_DEBUGGER_TRANSPORT_PIPE_NAME_LENGTH = MAX_PATH;
+
+// Builds a debugger transport pipe name from the process id.
+bool GetTransportPipeName(char *name, DWORD id, const char *applicationGroupId, const char *suffix);
+
+bool HasTransportTargetExited(DWORD pid);
+
+#endif // HOST_UNIX
+
+#endif // _PROCESSDESCRIPTOR_H_

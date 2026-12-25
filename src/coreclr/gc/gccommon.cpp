@@ -12,6 +12,7 @@
 
 #include "gcenv.h"
 #include "gc.h"
+#include <minipal/utf8.h>
 
 IGCHeapInternal* g_theGCHeap;
 IGCHandleManager* g_theGCHandleManager;
@@ -70,7 +71,7 @@ void updateGCShadow(Object** ptr, Object* val)
 
         // Ensure that the write to the shadow heap occurs before the read from
         // the GC heap so that race conditions are caught by INVALIDGCVALUE.
-        MemoryBarrier();
+        minipal_memory_barrier();
 
         if(*ptr!=val)
             *shadow = (Object *) INVALIDGCVALUE;
@@ -131,7 +132,22 @@ FILE* CreateLogFile(const GCConfigStringHolder& temp_logfile_name, bool is_confi
     const char* suffix = is_config ? ".config.log" : ".log";
     //_snprintf_s(logfile_name, MAX_LONGPATH+1, _TRUNCATE, "%s.%d%s", temp_logfile_name.Get(), pid, suffix);
     _snprintf_s(logfile_name, MAX_LONGPATH+1, _TRUNCATE, "%s%s", temp_logfile_name.Get(), suffix);
+#ifdef TARGET_WINDOWS
+    // Config strings are UTF-8; fopen would interpret them as the ANSI code page.
+    size_t nameLen = strlen(logfile_name) + 1;
+    size_t wlen = minipal_get_length_utf8_to_utf16(logfile_name, nameLen, 0);
+    WCHAR* wpath = (WCHAR*)_alloca(wlen * sizeof(WCHAR));
+    minipal_convert_utf8_to_utf16(logfile_name, nameLen, (CHAR16_T*)wpath, wlen, 0);
+    logFile = _wfopen(wpath, L"wb");
+#else
     logFile = fopen(logfile_name, "wb");
+#endif
+
+    if (logFile == NULL)
+    {
+        log_init_error_to_host ("Cannot create log file %s", logfile_name);
+    }
+
     return logFile;
 }
 #endif //TRACE_GC || GC_CONFIG_DRIVEN
@@ -159,7 +175,6 @@ HRESULT initialize_log_file()
 
         if (gc_log == NULL)
         {
-            GCToEEInterface::LogErrorToHost("Cannot create log file");
             return E_FAIL;
         }
 
@@ -168,7 +183,7 @@ HRESULT initialize_log_file()
 
         if (gc_log_file_size <= 0 || gc_log_file_size > 500)
         {
-            GCToEEInterface::LogErrorToHost("Invalid log file size (valid size needs to be larger than 0 and smaller than 500)");
+            log_init_error_to_host ("Invalid log file size %zd MiB (valid size needs to be > 0 and <= 500 MiB)", gc_log_file_size);
             fclose (gc_log);
             return E_FAIL;
         }
@@ -265,4 +280,28 @@ void GCLog (const char *fmt, ... )
 }
 #endif //TRACE_GC && SIMPLE_DPRINTF
 
+#ifdef FEATURE_HOST_TRACE
+// We log initialization errors to the host to help with diagnostics. By default these will show up in stdout.
+// You can also redirect them to a file. See docs/design/features/host-tracing.md.
+void log_init_error_to_host (const char* format, ...)
+{
+    char error_buf[256];
+    va_list args;
+    va_start (args, format);
+    _vsnprintf_s (error_buf, ARRAY_SIZE (error_buf), _TRUNCATE, format, args);
+    GCToEEInterface::LogErrorToHost (error_buf);
+    va_end (args);
+}
+#endif // FEATURE_HOST_TRACE
+
+static double g_QPFus = 0.0;
+
+uint64_t GetHighPrecisionTimeStamp()
+{
+    if (g_QPFus == 0.0)
+    {
+        g_QPFus = 1000.0 * 1000.0 / (double)minipal_hires_tick_frequency();
+    }
+    return (uint64_t)((double)minipal_hires_ticks() * g_QPFus);
+}
 #endif // !DACCESS_COMPILE

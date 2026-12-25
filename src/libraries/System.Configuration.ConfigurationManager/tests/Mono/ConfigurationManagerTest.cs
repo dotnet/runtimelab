@@ -42,7 +42,7 @@ namespace MonoTests.System.Configuration
 
     public class ConfigurationManagerTest
     {
-        [Fact] // OpenExeConfiguration (ConfigurationUserLevel)
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.HasAssemblyFiles))] // OpenExeConfiguration (ConfigurationUserLevel)
         [ActiveIssue("https://github.com/dotnet/runtime/issues/21528", TargetFrameworkMonikers.NetFramework)]
         public void OpenExeConfiguration1_UserLevel_None()
         {
@@ -132,15 +132,6 @@ namespace MonoTests.System.Configuration
         }
 
         [Fact]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/21319", TargetFrameworkMonikers.NetFramework)]
-        public void exePath_UserLevelNone()
-        {
-            string name = TestUtil.ThisApplicationPath;
-            SysConfig config = ConfigurationManager.OpenExeConfiguration(name);
-            Assert.Equal(TestUtil.ThisApplicationPath + ".config", config.FilePath);
-        }
-
-        [Fact]
         public void exePath_UserLevelPerRoaming()
         {
             string applicationData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
@@ -191,8 +182,6 @@ namespace MonoTests.System.Configuration
         }
 
         [Fact]
-        // Doesn't pass on Mono
-        // [Category("NotWorking")]
         public void mapped_UserLevelPerRoaming_no_execonfig()
         {
             ExeConfigurationFileMap map = new ExeConfigurationFileMap();
@@ -215,8 +204,6 @@ namespace MonoTests.System.Configuration
         }
 
         [Fact]
-        // Doesn't pass on Mono
-        // [Category("NotWorking")]
         public void mapped_UserLevelPerRoamingAndLocal_no_execonfig()
         {
             ExeConfigurationFileMap map = new ExeConfigurationFileMap();
@@ -227,8 +214,6 @@ namespace MonoTests.System.Configuration
         }
 
         [Fact]
-        // Doesn't pass on Mono
-        // [Category("NotWorking")]
         public void mapped_UserLevelPerRoamingAndLocal_no_roaminguser()
         {
             ExeConfigurationFileMap map = new ExeConfigurationFileMap();
@@ -258,9 +243,7 @@ namespace MonoTests.System.Configuration
             Assert.Equal("machineconfig", fi.Name);
         }
 
-        [Fact]
-        // Doesn't pass on Mono
-        // [Category("NotWorking")]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.HasAssemblyFiles))]
         [ActiveIssue("https://github.com/dotnet/runtime/issues/21528", TargetFrameworkMonikers.NetFramework)]
         public void mapped_ExeConfiguration_null()
         {
@@ -271,8 +254,6 @@ namespace MonoTests.System.Configuration
         }
 
         [Fact]
-        // Doesn't pass on Mono
-        // [Category("NotWorking")]
         public void mapped_MachineConfig_null()
         {
             SysConfig config = ConfigurationManager.OpenMappedMachineConfiguration(null);
@@ -288,8 +269,6 @@ namespace MonoTests.System.Configuration
         }
 
         [Fact]
-        // Doesn't pass on Mono
-        // [Category("NotWorking")]
         public void TestAddRemoveSection()
         {
             const string name = "testsection";

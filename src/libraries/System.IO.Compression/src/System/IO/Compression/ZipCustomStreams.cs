@@ -16,24 +16,28 @@ namespace System.IO.Compression
         // Delegate that will be invoked on stream disposing
         private readonly Action<ZipArchiveEntry?>? _onClosed;
 
+        // When true, notifies the entry on first write operation
+        private bool _notifyEntryOnWrite;
+
         // Instance that will be passed to _onClose delegate
         private readonly ZipArchiveEntry? _zipArchiveEntry;
         private bool _isDisposed;
 
         internal WrappedStream(Stream baseStream, bool closeBaseStream)
-            : this(baseStream, closeBaseStream, null, null) { }
+            : this(baseStream, closeBaseStream, entry: null, onClosed: null, notifyEntryOnWrite: false) { }
 
-        private WrappedStream(Stream baseStream, bool closeBaseStream, ZipArchiveEntry? entry, Action<ZipArchiveEntry?>? onClosed)
+        private WrappedStream(Stream baseStream, bool closeBaseStream, ZipArchiveEntry? entry, Action<ZipArchiveEntry?>? onClosed, bool notifyEntryOnWrite)
         {
             _baseStream = baseStream;
             _closeBaseStream = closeBaseStream;
             _onClosed = onClosed;
+            _notifyEntryOnWrite = notifyEntryOnWrite;
             _zipArchiveEntry = entry;
             _isDisposed = false;
         }
 
-        internal WrappedStream(Stream baseStream, ZipArchiveEntry entry, Action<ZipArchiveEntry?>? onClosed)
-            : this(baseStream, false, entry, onClosed) { }
+        internal WrappedStream(Stream baseStream, ZipArchiveEntry entry, Action<ZipArchiveEntry?>? onClosed, bool notifyEntryOnWrite = false)
+            : this(baseStream, false, entry, onClosed, notifyEntryOnWrite) { }
 
         public override long Length
         {
@@ -144,6 +148,7 @@ namespace System.IO.Compression
             ThrowIfCantSeek();
             ThrowIfCantWrite();
 
+            NotifyWrite();
             _baseStream.SetLength(value);
         }
 
@@ -152,6 +157,7 @@ namespace System.IO.Compression
             ThrowIfDisposed();
             ThrowIfCantWrite();
 
+            NotifyWrite();
             _baseStream.Write(buffer, offset, count);
         }
 
@@ -160,6 +166,7 @@ namespace System.IO.Compression
             ThrowIfDisposed();
             ThrowIfCantWrite();
 
+            NotifyWrite();
             _baseStream.Write(source);
         }
 
@@ -168,6 +175,7 @@ namespace System.IO.Compression
             ThrowIfDisposed();
             ThrowIfCantWrite();
 
+            NotifyWrite();
             _baseStream.WriteByte(value);
         }
 
@@ -176,6 +184,7 @@ namespace System.IO.Compression
             ThrowIfDisposed();
             ThrowIfCantWrite();
 
+            NotifyWrite();
             return _baseStream.WriteAsync(buffer, offset, count, cancellationToken);
         }
 
@@ -184,7 +193,17 @@ namespace System.IO.Compression
             ThrowIfDisposed();
             ThrowIfCantWrite();
 
+            NotifyWrite();
             return _baseStream.WriteAsync(buffer, cancellationToken);
+        }
+
+        private void NotifyWrite()
+        {
+            if (_notifyEntryOnWrite)
+            {
+                _zipArchiveEntry?.MarkAsModified();
+                _notifyEntryOnWrite = false; // Only notify once
+            }
         }
 
         public override void Flush()
@@ -216,193 +235,26 @@ namespace System.IO.Compression
             }
             base.Dispose(disposing);
         }
-    }
 
-    internal sealed class SubReadStream : Stream
-    {
-        private readonly long _startInSuperStream;
-        private long _positionInSuperStream;
-        private readonly long _endInSuperStream;
-        private readonly Stream _superStream;
-        private bool _canRead;
-        private bool _isDisposed;
-
-        public SubReadStream(Stream superStream, long startPosition, long maxLength)
+        public override async ValueTask DisposeAsync()
         {
-            _startInSuperStream = startPosition;
-            _positionInSuperStream = startPosition;
-            _endInSuperStream = startPosition + maxLength;
-            _superStream = superStream;
-            _canRead = true;
-            _isDisposed = false;
-        }
-
-        public override long Length
-        {
-            get
+            if (!_isDisposed)
             {
-                ThrowIfDisposed();
+                _onClosed?.Invoke(_zipArchiveEntry);
 
-                return _endInSuperStream - _startInSuperStream;
-            }
-        }
+                if (_closeBaseStream)
+                    await _baseStream.DisposeAsync().ConfigureAwait(false);
 
-        public override long Position
-        {
-            get
-            {
-                ThrowIfDisposed();
-
-                return _positionInSuperStream - _startInSuperStream;
-            }
-            set
-            {
-                ThrowIfDisposed();
-
-                throw new NotSupportedException(SR.SeekingNotSupported);
-            }
-        }
-
-        public override bool CanRead => _superStream.CanRead && _canRead;
-
-        public override bool CanSeek => false;
-
-        public override bool CanWrite => false;
-
-        private void ThrowIfDisposed()
-        {
-            if (_isDisposed)
-                throw new ObjectDisposedException(GetType().ToString(), SR.HiddenStreamName);
-        }
-
-        private void ThrowIfCantRead()
-        {
-            if (!CanRead)
-                throw new NotSupportedException(SR.ReadingNotSupported);
-        }
-
-        public override int Read(byte[] buffer, int offset, int count)
-        {
-            // parameter validation sent to _superStream.Read
-            int origCount = count;
-
-            ThrowIfDisposed();
-            ThrowIfCantRead();
-
-            if (_superStream.Position != _positionInSuperStream)
-                _superStream.Seek(_positionInSuperStream, SeekOrigin.Begin);
-            if (_positionInSuperStream + count > _endInSuperStream)
-                count = (int)(_endInSuperStream - _positionInSuperStream);
-
-            Debug.Assert(count >= 0);
-            Debug.Assert(count <= origCount);
-
-            int ret = _superStream.Read(buffer, offset, count);
-
-            _positionInSuperStream += ret;
-            return ret;
-        }
-
-        public override int Read(Span<byte> destination)
-        {
-            // parameter validation sent to _superStream.Read
-            int origCount = destination.Length;
-            int count = destination.Length;
-
-            ThrowIfDisposed();
-            ThrowIfCantRead();
-
-            if (_superStream.Position != _positionInSuperStream)
-                _superStream.Seek(_positionInSuperStream, SeekOrigin.Begin);
-            if (_positionInSuperStream + count > _endInSuperStream)
-                count = (int)(_endInSuperStream - _positionInSuperStream);
-
-            Debug.Assert(count >= 0);
-            Debug.Assert(count <= origCount);
-
-            int ret = _superStream.Read(destination.Slice(0, count));
-
-            _positionInSuperStream += ret;
-            return ret;
-        }
-
-        public override int ReadByte()
-        {
-            byte b = default;
-            return Read(new Span<byte>(ref b)) == 1 ? b : -1;
-        }
-
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-        {
-            ValidateBufferArguments(buffer, offset, count);
-            return ReadAsync(new Memory<byte>(buffer, offset, count), cancellationToken).AsTask();
-        }
-
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            ThrowIfDisposed();
-            ThrowIfCantRead();
-            return Core(buffer, cancellationToken);
-
-            async ValueTask<int> Core(Memory<byte> buffer, CancellationToken cancellationToken)
-            {
-                if (_superStream.Position != _positionInSuperStream)
-                {
-                    _superStream.Seek(_positionInSuperStream, SeekOrigin.Begin);
-                }
-
-                if (_positionInSuperStream > _endInSuperStream - buffer.Length)
-                {
-                    buffer = buffer.Slice(0, (int)(_endInSuperStream - _positionInSuperStream));
-                }
-
-                int ret = await _superStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-
-                _positionInSuperStream += ret;
-                return ret;
-            }
-        }
-
-        public override long Seek(long offset, SeekOrigin origin)
-        {
-            ThrowIfDisposed();
-            throw new NotSupportedException(SR.SeekingNotSupported);
-        }
-
-        public override void SetLength(long value)
-        {
-            ThrowIfDisposed();
-            throw new NotSupportedException(SR.SetLengthRequiresSeekingAndWriting);
-        }
-
-        public override void Write(byte[] buffer, int offset, int count)
-        {
-            ThrowIfDisposed();
-            throw new NotSupportedException(SR.WritingNotSupported);
-        }
-
-        public override void Flush()
-        {
-            ThrowIfDisposed();
-            throw new NotSupportedException(SR.WritingNotSupported);
-        }
-
-        // Close the stream for reading.  Note that this does NOT close the superStream (since
-        // the substream is just 'a chunk' of the super-stream
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing && !_isDisposed)
-            {
-                _canRead = false;
                 _isDisposed = true;
             }
-            base.Dispose(disposing);
+            await base.DisposeAsync().ConfigureAwait(false);
         }
     }
 
     internal sealed class CheckSumAndSizeWriteStream : Stream
     {
-        private readonly Stream _baseStream;
+        private readonly Func<Stream> _baseStreamFactory;
+        private Stream? _baseStream;
         private readonly Stream _baseBaseStream;
         private long _position;
         private uint _checksum;
@@ -428,11 +280,11 @@ namespace System.IO.Compression
         // baseBaseStream it's a backingStream, passed here so as to avoid closure allocation,
         // zipArchiveEntry passed here so as to avoid closure allocation,
         // onClose handler passed here so as to avoid closure allocation
-        public CheckSumAndSizeWriteStream(Stream baseStream, Stream baseBaseStream, bool leaveOpenOnClose,
+        public CheckSumAndSizeWriteStream(Func<Stream> baseStreamFactory, Stream baseBaseStream, bool leaveOpenOnClose,
             ZipArchiveEntry entry, EventHandler? onClose,
             Action<long, long, uint, Stream, ZipArchiveEntry, EventHandler?> saveCrcAndSizes)
         {
-            _baseStream = baseStream;
+            _baseStreamFactory = baseStreamFactory;
             _baseBaseStream = baseBaseStream;
             _position = 0;
             _checksum = 0;
@@ -486,6 +338,18 @@ namespace System.IO.Compression
             throw new NotSupportedException(SR.ReadingNotSupported);
         }
 
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            ThrowIfDisposed();
+            throw new NotSupportedException(SR.ReadingNotSupported);
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+            throw new NotSupportedException(SR.ReadingNotSupported);
+        }
+
         public override long Seek(long offset, SeekOrigin origin)
         {
             ThrowIfDisposed();
@@ -512,9 +376,14 @@ namespace System.IO.Compression
 
             if (!_everWritten)
             {
+                Debug.Assert(_baseStream == null);
+                _baseStream = _baseStreamFactory();
+
                 _initialPosition = _baseBaseStream.Position;
                 _everWritten = true;
             }
+
+            Debug.Assert(_baseStream != null);
 
             _checksum = Crc32Helper.UpdateCrc32(_checksum, buffer, offset, count);
             _baseStream.Write(buffer, offset, count);
@@ -532,9 +401,14 @@ namespace System.IO.Compression
 
             if (!_everWritten)
             {
+                Debug.Assert(_baseStream == null);
+                _baseStream = _baseStreamFactory();
+
                 _initialPosition = _baseBaseStream.Position;
                 _everWritten = true;
             }
+
+            Debug.Assert(_baseStream != null);
 
             _checksum = Crc32Helper.UpdateCrc32(_checksum, source);
             _baseStream.Write(source);
@@ -563,9 +437,14 @@ namespace System.IO.Compression
             {
                 if (!_everWritten)
                 {
+                    Debug.Assert(_baseStream == null);
+                    _baseStream = _baseStreamFactory();
+
                     _initialPosition = _baseBaseStream.Position;
                     _everWritten = true;
                 }
+
+                Debug.Assert(_baseStream != null);
 
                 _checksum = Crc32Helper.UpdateCrc32(_checksum, buffer.Span);
 
@@ -581,13 +460,13 @@ namespace System.IO.Compression
             // assume writable if not disposed
             Debug.Assert(CanWrite);
 
-            _baseStream.Flush();
+            _baseStream?.Flush();
         }
 
         public override Task FlushAsync(CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
-            return _baseStream.FlushAsync(cancellationToken);
+            return _baseStream?.FlushAsync(cancellationToken) ?? Task.CompletedTask;
         }
 
         protected override void Dispose(bool disposing)
@@ -598,11 +477,313 @@ namespace System.IO.Compression
                 if (!_everWritten)
                     _initialPosition = _baseBaseStream.Position;
                 if (!_leaveOpenOnClose)
-                    _baseStream.Dispose(); // Close my super-stream (flushes the last data)
+                    _baseStream?.Dispose(); // Close my super-stream (flushes the last data if we ever wrote any)
                 _saveCrcAndSizes?.Invoke(_initialPosition, Position, _checksum, _baseBaseStream, _zipArchiveEntry, _onClose);
                 _isDisposed = true;
             }
             base.Dispose(disposing);
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            if (!_isDisposed)
+            {
+                // if we never wrote through here, save the position
+                if (!_everWritten)
+                    _initialPosition = _baseBaseStream.Position;
+                if (!_leaveOpenOnClose && _baseStream != null)
+                    await _baseStream.DisposeAsync().ConfigureAwait(false); // Close my super-stream (flushes the last data if we ever wrote any)
+                _saveCrcAndSizes?.Invoke(_initialPosition, Position, _checksum, _baseBaseStream, _zipArchiveEntry, _onClose);
+                _isDisposed = true;
+            }
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    // Validates decompressed entry data against the metadata in its headers: the data must be exactly the declared
+    // uncompressed length (both too few and too many bytes throw) and, when an expected CRC is supplied, its CRC32 must match.
+    internal sealed class CrcAndLengthValidatingStream : Stream
+    {
+        private readonly Stream _baseStream;
+        private uint _runningCrc;       // CRC32 computed incrementally over bytes read
+        private readonly uint? _expectedCrc; // null when the entry has no meaningful CRC (e.g. WinZip AE-2); length is still enforced
+        private long _totalBytesRead;
+        private readonly long _expectedLength;
+        private bool _isDisposed;
+        private bool _crcValidated;     // Whether CRC check has been performed
+        private bool _crcAbandoned;     // Set when seeking makes CRC validation unreliable
+        private bool _endOfDataVerified; // Set once the base stream was confirmed to end at the expected length
+
+        public CrcAndLengthValidatingStream(Stream baseStream, uint? expectedCrc, long expectedLength)
+        {
+            ArgumentNullException.ThrowIfNull(baseStream);
+            ArgumentOutOfRangeException.ThrowIfNegative(expectedLength);
+
+            _baseStream = baseStream;
+            _expectedCrc = expectedCrc;
+            _expectedLength = expectedLength;
+            _runningCrc = 0;
+        }
+
+        public override bool CanRead => !_isDisposed && _baseStream.CanRead;
+        public override bool CanSeek => !_isDisposed && _baseStream.CanSeek;
+        public override bool CanWrite => false;
+
+        public override long Length
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _baseStream.Length;
+            }
+        }
+
+        public override long Position
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return _baseStream.Position;
+            }
+            set
+            {
+                ThrowIfDisposed();
+                ThrowIfCantSeek();
+
+                _baseStream.Position = value;
+
+                if (value == 0)
+                {
+                    ResetCrcState();
+                }
+                else
+                {
+                    _crcAbandoned = true;
+                }
+            }
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ThrowIfDisposed();
+            ValidateBufferArguments(buffer, offset, count);
+
+            return Read(new Span<byte>(buffer, offset, count));
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            ThrowIfDisposed();
+
+            int bytesRead = _baseStream.Read(buffer);
+            // Only process when a real read occurred or EOF was signaled
+            // (EOF = requested > 0 but got 0 back). Skip zero-length requests.
+            if (buffer.Length > 0)
+            {
+                ProcessBytesRead(buffer.Slice(0, bytesRead));
+
+                if (NeedsEndOfDataProbe(bytesRead))
+                {
+                    byte probe = default;
+                    VerifyEndOfData(_baseStream.Read(new Span<byte>(ref probe)));
+                }
+            }
+
+            return bytesRead;
+        }
+
+        public override int ReadByte()
+        {
+            byte b = default;
+            return Read(new Span<byte>(ref b)) == 1 ? b : -1;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            ThrowIfDisposed();
+            ValidateBufferArguments(buffer, offset, count);
+
+            return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+
+            int bytesRead = await _baseStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            // Only process when a real read occurred or EOF was signaled
+            // (EOF = requested > 0 but got 0 back). Skip zero-length requests.
+            if (buffer.Length > 0)
+            {
+                ProcessBytesRead(buffer.Span.Slice(0, bytesRead));
+
+                if (NeedsEndOfDataProbe(bytesRead))
+                {
+                    VerifyEndOfData(await _baseStream.ReadAsync(new byte[1], cancellationToken).ConfigureAwait(false));
+                }
+            }
+
+            return bytesRead;
+        }
+
+        // Without a CRC, a declared length that is smaller than the actual data would go unnoticed by callers that
+        // stop reading after exactly the declared number of bytes, so confirm the data really ends there. The base
+        // stream is bounded to this entry's data, so the probe can never read into the next entry.
+        private bool NeedsEndOfDataProbe(int bytesRead) =>
+            bytesRead > 0 && _expectedCrc is null && !_crcAbandoned && !_endOfDataVerified && _totalBytesRead == _expectedLength;
+
+        private void VerifyEndOfData(int probeBytesRead)
+        {
+            if (probeBytesRead != 0)
+            {
+                throw new InvalidDataException(SR.UnexpectedStreamLength);
+            }
+
+            // Reaching the real end of the data also lets an underlying decryption stream run its end-of-data checks (e.g. the WinZip AES HMAC).
+            _endOfDataVerified = true;
+        }
+
+        private void ProcessBytesRead(ReadOnlySpan<byte> data)
+        {
+            if (_crcAbandoned)
+            {
+                return;
+            }
+
+            if (data.Length == 0)
+            {
+                if (_totalBytesRead < _expectedLength)
+                {
+                    throw new InvalidDataException(SR.UnexpectedStreamLength);
+                }
+
+                // This covers zero-length entries and the final EOF read after all expected bytes were consumed.
+                ValidateCrc();
+                return;
+            }
+
+            if (_expectedCrc.HasValue)
+            {
+                _runningCrc = Crc32Helper.UpdateCrc32(_runningCrc, data);
+            }
+            _totalBytesRead += data.Length;
+
+            if (_totalBytesRead == _expectedLength)
+            {
+                ValidateCrc();
+            }
+            else if (_totalBytesRead > _expectedLength)
+            {
+                throw new InvalidDataException(SR.UnexpectedStreamLength);
+            }
+        }
+
+        private void ValidateCrc()
+        {
+            // With no expected CRC there is nothing to compare; the length checks in ProcessBytesRead still apply.
+            if (_crcValidated || _crcAbandoned || _expectedCrc is not uint expectedCrc)
+            {
+                return;
+            }
+
+            if (_runningCrc != expectedCrc)
+            {
+                throw new InvalidDataException(SR.CrcMismatch);
+            }
+            _crcValidated = true;  // only mark validated on success
+        }
+
+        /// <summary>
+        /// Resets CRC tracking state so validation can be recomputed from the beginning of the stream.
+        /// </summary>
+        private void ResetCrcState()
+        {
+            _runningCrc = 0;
+            _totalBytesRead = 0;
+            _crcAbandoned = false;
+            _crcValidated = false;
+            _endOfDataVerified = false;
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            ThrowIfDisposed();
+            throw new NotSupportedException(SR.WritingNotSupported);
+        }
+
+        public override void Flush()
+        {
+            ThrowIfDisposed();
+            throw new NotSupportedException(SR.WritingNotSupported);
+        }
+
+        public override Task FlushAsync(CancellationToken cancellationToken)
+        {
+            ThrowIfDisposed();
+            throw new NotSupportedException(SR.WritingNotSupported);
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            ThrowIfDisposed();
+            ThrowIfCantSeek();
+
+            long newPosition = _baseStream.Seek(offset, origin);
+
+            if (newPosition == 0)
+            {
+                ResetCrcState();
+            }
+            else
+            {
+                // we should always start from the beginning of the stream
+                // so any seek that doesn't put us back at the start means we can't reliably validate CRC anymore
+                _crcAbandoned = true;
+            }
+
+            return newPosition;
+        }
+
+        public override void SetLength(long value)
+        {
+            ThrowIfDisposed();
+            throw new NotSupportedException(SR.SetLengthRequiresSeekingAndWriting);
+        }
+
+        private void ThrowIfDisposed()
+        {
+            if (_isDisposed)
+            {
+                throw new ObjectDisposedException(GetType().ToString(), SR.HiddenStreamName);
+            }
+        }
+
+        private void ThrowIfCantSeek()
+        {
+            if (!CanSeek)
+            {
+                throw new NotSupportedException(SR.SeekingNotSupported);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && !_isDisposed)
+            {
+                _baseStream.Dispose();
+                _isDisposed = true;
+            }
+            base.Dispose(disposing);
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            if (!_isDisposed)
+            {
+                await _baseStream.DisposeAsync().ConfigureAwait(false);
+                _isDisposed = true;
+            }
+            await base.DisposeAsync().ConfigureAwait(false);
         }
     }
 }

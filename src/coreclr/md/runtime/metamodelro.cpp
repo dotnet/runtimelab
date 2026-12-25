@@ -1,7 +1,7 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 //*****************************************************************************
-// MetaModelRO.cpp -- Read-only implementation of compressed COM+ metadata.
+// MetaModelRO.cpp -- Read-only implementation of compressed CLR metadata.
 //
 
 //
@@ -65,7 +65,7 @@ CMiniMd::InitOnMem(
 
     // Uncompress the schema from the buffer into our structures.
     IfFailGo(SchemaPopulate(pvBuf, ulBufLen, &cbData));
-    PREFAST_ASSUME(cbData <= ulBufLen);
+    _ASSERTE(cbData <= ulBufLen);
 
     // There shouldn't be any pointer tables.
     if ((m_Schema.m_cRecs[TBL_MethodPtr] != 0) || (m_Schema.m_cRecs[TBL_FieldPtr] != 0))
@@ -102,7 +102,8 @@ CMiniMd::Impl_GetStringW(
     ULONG *pcchBuffer)
 {
     LPCSTR  szString;       // Single byte version.
-    int     iSize;          // Size of resulting string, in wide chars.
+    size_t  cchString;      // Length of the single byte version, including the terminator.
+    size_t  iSize;          // Size of resulting string, in wide chars.
     HRESULT hr = NOERROR;
 
     IfFailGo(getString(ix, &szString));
@@ -116,19 +117,19 @@ CMiniMd::Impl_GetStringW(
             *pcchBuffer = 0;
         goto ErrExit;
     }
-    iSize = ::MultiByteToWideChar(CP_UTF8, 0, szString, -1, szOut, cchBuffer);
+    cchString = strlen(szString) + 1;
+    if (cchBuffer == 0)
+        iSize = minipal_get_length_utf8_to_utf16(szString, cchString, 0);
+    else
+        iSize = szOut != NULL ? minipal_convert_utf8_to_utf16(szString, cchString, (CHAR16_T*)szOut, cchBuffer, 0) : 0;
     if (iSize == 0)
     {
-        // What was the problem?
-        DWORD dwNT = GetLastError();
-
-        // Not truncation?
-        if (dwNT != ERROR_INSUFFICIENT_BUFFER)
-            IfFailGo(HRESULT_FROM_NT(dwNT));
-
         // Truncation error; get the size required.
         if (pcchBuffer != NULL)
-            *pcchBuffer = ::MultiByteToWideChar(CP_UTF8, 0, szString, -1, NULL, 0);
+        {
+            size_t cchNeeded = minipal_get_length_utf8_to_utf16(szString, cchString, 0);
+            *pcchBuffer = (ULONG)cchNeeded;
+        }
 
         if ((szOut != NULL) && (cchBuffer > 0))
         {   // null-terminate the truncated output string
@@ -139,7 +140,7 @@ CMiniMd::Impl_GetStringW(
         goto ErrExit;
     }
     if (pcchBuffer != NULL)
-        *pcchBuffer = iSize;
+        *pcchBuffer = (ULONG)iSize;
 
 ErrExit:
     return hr;
@@ -411,7 +412,7 @@ CMiniMd::CommonGetCustomAttributeByNameEx(
                 IfFailGo(GetCustomAttributeRecord(ridStart, &pRec));
                 IfFailGo(getValueOfCustomAttribute(pRec, reinterpret_cast<const BYTE **>(ppData), pcbData));
                 if (ptkCA)
-                    *ptkCA = TokenFromRid(mdtCustomAttribute, ridStart);
+                    *ptkCA = TokenFromRid(ridStart, mdtCustomAttribute);
             }
             break;
         }

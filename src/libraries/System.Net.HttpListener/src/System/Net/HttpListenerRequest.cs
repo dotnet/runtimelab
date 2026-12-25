@@ -13,7 +13,7 @@ using System.Threading.Tasks;
 
 namespace System.Net
 {
-    public sealed unsafe partial class HttpListenerRequest
+    public sealed partial class HttpListenerRequest
     {
         private CookieCollection? _cookies;
         private bool? _keepAlive;
@@ -178,7 +178,7 @@ namespace System.Net
                     {
                         header = header.ToLowerInvariant();
                         _keepAlive =
-                            header.IndexOf("close", StringComparison.OrdinalIgnoreCase) < 0 ||
+                            !header.Contains("close", StringComparison.OrdinalIgnoreCase) ||
                             header.Contains("keep-alive", StringComparison.OrdinalIgnoreCase);
                     }
                 }

@@ -15,10 +15,6 @@
 
 #ifndef DACCESS_COMPILE
 
-extern const ECClass c_rgECClasses[];
-extern const int c_nECClasses;
-
-
 /**********
 
 The constructors of string-like types (String, Utf8String) are special since the JIT will
@@ -37,8 +33,7 @@ Utf8String, but String is similar.)
 - src/vm/ecall.h, search for "Utf8StringCtor" and add the DYNAMICALLY_ASSIGNED_FCALL_IMPL
   definitions corresponding to the new overloads.
 
-- src/vm/ecalllist.h, search for "FCFuncStart(gUtf8StringFuncs)" and add the overloads
-  within that block.
+- src/vm/ecall.cpp, add the overloads to the dynamic String table.
 
 - src/vm/metasig.h, add the new Utf8String-returning metasig declarations; and, if necessary,
   add any void-returning metasig declarations if they haven't already been defined elsewhere.
@@ -51,29 +46,38 @@ Utf8String, but String is similar.)
 
 // METHOD__STRING__CTORF_XXX has to be in same order as ECall::CtorCharXxx
 #define METHOD__STRING__CTORF_FIRST METHOD__STRING__CTORF_CHARARRAY
-static_assert_no_msg(METHOD__STRING__CTORF_FIRST + 0 == METHOD__STRING__CTORF_CHARARRAY);
-static_assert_no_msg(METHOD__STRING__CTORF_FIRST + 1 == METHOD__STRING__CTORF_CHARARRAY_START_LEN);
-static_assert_no_msg(METHOD__STRING__CTORF_FIRST + 2 == METHOD__STRING__CTORF_CHAR_COUNT);
-static_assert_no_msg(METHOD__STRING__CTORF_FIRST + 3 == METHOD__STRING__CTORF_CHARPTR);
-static_assert_no_msg(METHOD__STRING__CTORF_FIRST + 4 == METHOD__STRING__CTORF_CHARPTR_START_LEN);
-static_assert_no_msg(METHOD__STRING__CTORF_FIRST + 5 == METHOD__STRING__CTORF_READONLYSPANOFCHAR);
-static_assert_no_msg(METHOD__STRING__CTORF_FIRST + 6 == METHOD__STRING__CTORF_SBYTEPTR);
-static_assert_no_msg(METHOD__STRING__CTORF_FIRST + 7 == METHOD__STRING__CTORF_SBYTEPTR_START_LEN);
-static_assert_no_msg(METHOD__STRING__CTORF_FIRST + 8 == METHOD__STRING__CTORF_SBYTEPTR_START_LEN_ENCODING);
+static_assert(METHOD__STRING__CTORF_FIRST + 0 == METHOD__STRING__CTORF_CHARARRAY);
+static_assert(METHOD__STRING__CTORF_FIRST + 1 == METHOD__STRING__CTORF_CHARARRAY_START_LEN);
+static_assert(METHOD__STRING__CTORF_FIRST + 2 == METHOD__STRING__CTORF_CHAR_COUNT);
+static_assert(METHOD__STRING__CTORF_FIRST + 3 == METHOD__STRING__CTORF_CHARPTR);
+static_assert(METHOD__STRING__CTORF_FIRST + 4 == METHOD__STRING__CTORF_CHARPTR_START_LEN);
+static_assert(METHOD__STRING__CTORF_FIRST + 5 == METHOD__STRING__CTORF_READONLYSPANOFCHAR);
+static_assert(METHOD__STRING__CTORF_FIRST + 6 == METHOD__STRING__CTORF_SBYTEPTR);
+static_assert(METHOD__STRING__CTORF_FIRST + 7 == METHOD__STRING__CTORF_SBYTEPTR_START_LEN);
+static_assert(METHOD__STRING__CTORF_FIRST + 8 == METHOD__STRING__CTORF_SBYTEPTR_START_LEN_ENCODING);
 
 // ECall::CtorCharXxx has to be in same order as METHOD__STRING__CTORF_XXX
 #define ECallCtor_First ECall::CtorCharArrayManaged
-static_assert_no_msg(ECallCtor_First + 0 == ECall::CtorCharArrayManaged);
-static_assert_no_msg(ECallCtor_First + 1 == ECall::CtorCharArrayStartLengthManaged);
-static_assert_no_msg(ECallCtor_First + 2 == ECall::CtorCharCountManaged);
-static_assert_no_msg(ECallCtor_First + 3 == ECall::CtorCharPtrManaged);
-static_assert_no_msg(ECallCtor_First + 4 == ECall::CtorCharPtrStartLengthManaged);
-static_assert_no_msg(ECallCtor_First + 5 == ECall::CtorReadOnlySpanOfCharManaged);
-static_assert_no_msg(ECallCtor_First + 6 == ECall::CtorSBytePtrManaged);
-static_assert_no_msg(ECallCtor_First + 7 == ECall::CtorSBytePtrStartLengthManaged);
-static_assert_no_msg(ECallCtor_First + 8 == ECall::CtorSBytePtrStartLengthEncodingManaged);
+static_assert(ECallCtor_First + 0 == ECall::CtorCharArrayManaged);
+static_assert(ECallCtor_First + 1 == ECall::CtorCharArrayStartLengthManaged);
+static_assert(ECallCtor_First + 2 == ECall::CtorCharCountManaged);
+static_assert(ECallCtor_First + 3 == ECall::CtorCharPtrManaged);
+static_assert(ECallCtor_First + 4 == ECall::CtorCharPtrStartLengthManaged);
+static_assert(ECallCtor_First + 5 == ECall::CtorReadOnlySpanOfCharManaged);
+static_assert(ECallCtor_First + 6 == ECall::CtorSBytePtrManaged);
+static_assert(ECallCtor_First + 7 == ECall::CtorSBytePtrStartLengthManaged);
+static_assert(ECallCtor_First + 8 == ECall::CtorSBytePtrStartLengthEncodingManaged);
 
 #define NumberOfStringConstructors 9
+
+static bool IsManagedFCall(DWORD index)
+{
+    LIMITED_METHOD_CONTRACT;
+
+    if (ECallCtor_First <= index && index < ECallCtor_First + NumberOfStringConstructors)
+        return true;
+    return false;
+}
 
 void ECall::PopulateManagedStringConstructors()
 {
@@ -83,37 +87,28 @@ void ECall::PopulateManagedStringConstructors()
     _ASSERTE(!fInitialized);    // assume this method is only called once
 
     _ASSERTE(g_pStringClass != NULL);
+#ifdef _DEBUG
+    // Validate the metadata-free classification used by MethodDesc::IsStringCtor.
+    for (MethodTable::IntroducedMethodIterator it(g_pStringClass); it.IsValid(); it.Next())
+    {
+        MethodDesc* pMD = it.GetMethodDesc();
+        _ASSERTE(pMD->IsStringCtor() == (pMD->IsCtor() != 0));
+    }
+#endif // _DEBUG
+
     for (int i = 0; i < NumberOfStringConstructors; i++)
     {
         MethodDesc* pMD = CoreLibBinder::GetMethod((BinderMethodID)(METHOD__STRING__CTORF_FIRST + i));
         _ASSERTE(pMD != NULL);
 
         PCODE pDest = pMD->GetMultiCallableAddrOfCode();
-
-        ECall::DynamicallyAssignFCallImpl(pDest, ECallCtor_First + i);
+        ECall::DynamicallyAssignFCallImpl(pDest, (DWORD)(ECallCtor_First + i));
     }
 
     INDEBUG(fInitialized = true);
 }
 
-static CrstStatic gFCallLock;
-
-// This variable is used to force the compiler not to tailcall a function.
-RAW_KEYWORD(volatile) int FC_NO_TAILCALL;
-
 #endif // !DACCESS_COMPILE
-
-// To provide a quick check, this is the lowest and highest
-// addresses of any FCALL starting address
-GVAL_IMPL_INIT(TADDR, gLowestFCall, (TADDR)-1);
-GVAL_IMPL(TADDR, gHighestFCall);
-
-GARY_IMPL(PTR_ECHash, gFCallMethods, FCALL_HASH_SIZE);
-
-inline unsigned FCallHash(PCODE pTarg) {
-    LIMITED_METHOD_DAC_CONTRACT;
-    return pTarg % FCALL_HASH_SIZE;
-}
 
 #ifdef DACCESS_COMPILE
 
@@ -130,74 +125,37 @@ PCODE g_FCDynamicallyAssignedImplementations[ECall::NUM_DYNAMICALLY_ASSIGNED_FCA
 
 void ECall::DynamicallyAssignFCallImpl(PCODE impl, DWORD index)
 {
-    CONTRACTL
-    {
-        NOTHROW;
-        GC_NOTRIGGER;
-        MODE_ANY;
-    }
-    CONTRACTL_END;
+    LIMITED_METHOD_CONTRACT;
 
     _ASSERTE(index < NUM_DYNAMICALLY_ASSIGNED_FCALL_IMPLEMENTATIONS);
     g_FCDynamicallyAssignedImplementations[index] = impl;
 }
 
 /*******************************************************************************/
-static INT FindImplsIndexForClass(MethodTable* pMT)
+struct DynamicFCall
 {
-    CONTRACTL
-    {
-        NOTHROW;
-        GC_NOTRIGGER;
-        MODE_ANY;
-    }
-    CONTRACTL_END;
+    LPCUTF8 m_name;
+    LPHARDCODEDMETASIG m_signature;
+    DWORD m_id;
+};
 
-    LPCUTF8 pszNamespace = 0;
-    LPCUTF8 pszName = pMT->GetFullyQualifiedNameInfo(&pszNamespace);
+static const DynamicFCall s_StringFCalls[] =
+{
+    { "FastAllocateString", nullptr, ECall::FastAllocateString },
+    { COR_CTOR_METHOD_NAME, &gsig_IM_ArrChar_RetVoid, ECall::CtorCharArrayManaged },
+    { COR_CTOR_METHOD_NAME, &gsig_IM_ArrChar_Int_Int_RetVoid, ECall::CtorCharArrayStartLengthManaged },
+    { COR_CTOR_METHOD_NAME, &gsig_IM_PtrChar_RetVoid, ECall::CtorCharPtrManaged },
+    { COR_CTOR_METHOD_NAME, &gsig_IM_PtrChar_Int_Int_RetVoid, ECall::CtorCharPtrStartLengthManaged },
+    { COR_CTOR_METHOD_NAME, &gsig_IM_Char_Int_RetVoid, ECall::CtorCharCountManaged },
+    { COR_CTOR_METHOD_NAME, &gsig_IM_ReadOnlySpanOfChar_RetVoid, ECall::CtorReadOnlySpanOfCharManaged },
+    { COR_CTOR_METHOD_NAME, &gsig_IM_PtrSByt_RetVoid, ECall::CtorSBytePtrManaged },
+    { COR_CTOR_METHOD_NAME, &gsig_IM_PtrSByt_Int_Int_RetVoid, ECall::CtorSBytePtrStartLengthManaged },
+    { COR_CTOR_METHOD_NAME, &gsig_IM_PtrSByt_Int_Int_Encoding_RetVoid, ECall::CtorSBytePtrStartLengthEncodingManaged },
+};
 
-    // Array classes get null from the above routine, but they have no ecalls.
-    if (pszName == NULL)
-        return (-1);
+static_assert(ARRAY_SIZE(s_StringFCalls) == ECall::NUM_DYNAMICALLY_ASSIGNED_FCALL_IMPLEMENTATIONS);
 
-    unsigned low  = 0;
-    unsigned high = c_nECClasses;
-
-#ifdef _DEBUG
-    static bool checkedSort = false;
-    if (!checkedSort) {
-        checkedSort = true;
-        for (unsigned i = 1; i < high; i++)  {
-                // Make certain list is sorted!
-            int cmp = strcmp(c_rgECClasses[i].m_szClassName, c_rgECClasses[i-1].m_szClassName);
-            if (cmp == 0)
-                cmp = strcmp(c_rgECClasses[i].m_szNameSpace, c_rgECClasses[i-1].m_szNameSpace);
-            _ASSERTE(cmp > 0 && W("You forgot to keep ECall class names sorted"));      // Hey, you forgot to sort the new class
-        }
-    }
-#endif // _DEBUG
-    while (high > low) {
-        unsigned mid  = (high + low) / 2;
-        int cmp = strcmp(pszName, c_rgECClasses[mid].m_szClassName);
-        if (cmp == 0)
-            cmp = strcmp(pszNamespace, c_rgECClasses[mid].m_szNameSpace);
-
-        if (cmp == 0) {
-            return(mid);
-        }
-        if (cmp > 0)
-            low = mid+1;
-        else
-            high = mid;
-    }
-
-    return (-1);
-}
-
-/*******************************************************************************/
-/*  Finds the implementation for the given method desc.  */
-
-static INT FindECIndexForMethod(MethodDesc *pMD, const LPVOID* impls)
+static int FindDynamicFCall(MethodDesc* pMD)
 {
     CONTRACTL
     {
@@ -207,6 +165,12 @@ static INT FindECIndexForMethod(MethodDesc *pMD, const LPVOID* impls)
     }
     CONTRACTL_END;
 
+    _ASSERTE(pMD->GetMethodTable() == g_pStringClass);
+
+    DWORD cachedID = ((FCallMethodDesc*)pMD)->GetECallID();
+    if (cachedID != 0)
+        return cachedID - 1;
+
     LPCUTF8 szMethodName = pMD->GetName();
     PCCOR_SIGNATURE pMethodSig;
     ULONG       cbMethodSigLen;
@@ -214,14 +178,14 @@ static INT FindECIndexForMethod(MethodDesc *pMD, const LPVOID* impls)
     pMD->GetSig(&pMethodSig, &cbMethodSigLen);
     Module* pModule = pMD->GetModule();
 
-    for (ECFunc* cur = (ECFunc*)impls; !cur->IsEndOfArray(); cur = cur->NextInArray())
+    for (const DynamicFCall& entry : s_StringFCalls)
     {
-        if (strcmp(cur->m_szMethodName, szMethodName) != 0)
+        if (strcmp(entry.m_name, szMethodName) != 0)
             continue;
 
-        if (cur->HasSignature())
+        if (entry.m_signature != nullptr)
         {
-            Signature sig = CoreLibBinder::GetTargetSignature(cur->m_pMethodSig);
+            Signature sig = CoreLibBinder::GetTargetSignature(entry.m_signature);
 
             //@GENERICS: none of these methods belong to generic classes so there is no instantiation info to pass in
             if (!MetaSig::CompareMethodSigs(pMethodSig, cbMethodSigLen, pModule, NULL,
@@ -231,82 +195,18 @@ static INT FindECIndexForMethod(MethodDesc *pMD, const LPVOID* impls)
             }
         }
 
-        // We have found a match!
-        return static_cast<INT>((LPVOID*)cur - impls);
+        ((FCallMethodDesc*)pMD)->SetECallID(entry.m_id + 1);
+        return entry.m_id;
     }
 
-    return -1;
-}
-
-/*******************************************************************************/
-/* ID is formed of 2 USHORTs - class index  in high word, method index in low word.  */
-/* class index starts at 1. id == 0 means no implementation.                    */
-
-DWORD ECall::GetIDForMethod(MethodDesc *pMD)
-{
-    CONTRACTL
-    {
-        THROWS;
-        GC_TRIGGERS;
-        MODE_ANY;
-    }
-    CONTRACTL_END;
-
-    INT ImplsIndex = FindImplsIndexForClass(pMD->GetMethodTable());
-    if (ImplsIndex < 0)
-        return 0;
-    INT ECIndex = FindECIndexForMethod(pMD, c_rgECClasses[ImplsIndex].m_pECFunc);
-    if (ECIndex < 0)
-        return 0;
-
-    return (ImplsIndex<<16) | (ECIndex + 1);
-}
-
-static ECFunc *FindECFuncForID(DWORD id)
-{
-    LIMITED_METHOD_CONTRACT;
-
-    if (id == 0)
-        return NULL;
-
-    INT ImplsIndex  = (id >> 16);
-    INT ECIndex     = (id & 0xffff) - 1;
-
-    return (ECFunc*)(c_rgECClasses[ImplsIndex].m_pECFunc + ECIndex);
-}
-
-static ECFunc* FindECFuncForMethod(MethodDesc* pMD)
-{
-    CONTRACTL
-    {
-        THROWS;
-        GC_TRIGGERS;
-        MODE_ANY;
-        PRECONDITION(pMD->IsFCall());
-    }
-    CONTRACTL_END;
-
-    DWORD id = ((FCallMethodDesc *)pMD)->GetECallID();
-    if (id == 0)
-    {
-        id = ECall::GetIDForMethod(pMD);
-
-        CONSISTENCY_CHECK_MSGF(0 != id,
-                    ("No method entry found for %s::%s.\n",
-                    pMD->m_pszDebugClassName, pMD->m_pszDebugMethodName));
-
-        // Cache the id
-        ((FCallMethodDesc *)pMD)->SetECallID(id);
-    }
-
-    return FindECFuncForID(id);
+    return ECall::InvalidDynamicFCallId;
 }
 
 /*******************************************************************************
 * Returns 0 if it is an ECALL,
 * Otherwise returns the native entry point (FCALL)
 */
-PCODE ECall::GetFCallImpl(MethodDesc * pMD, BOOL * pfSharedOrDynamicFCallImpl /*=NULL*/)
+PCODE ECall::GetFCallImpl(MethodDesc * pMD, bool throwForInvalidFCall, bool* pHasManagedImpl)
 {
     CONTRACTL
     {
@@ -317,186 +217,88 @@ PCODE ECall::GetFCallImpl(MethodDesc * pMD, BOOL * pfSharedOrDynamicFCallImpl /*
     }
     CONTRACTL_END;
 
-    MethodTable * pMT = pMD->GetMethodTable();
+    // Avoid null checks in the common case
+    bool hasManagedImplDummy = false;
+    if (pHasManagedImpl == nullptr) pHasManagedImpl = &hasManagedImplDummy;
+    *pHasManagedImpl = false;
 
-    //
-    // Delegate constructors are QCalls for which the entrypoint points to the target of the delegate
-    // We have to intercept these and set the call target to the managed helper Delegate.DelegateConstruct
-    //
+    MethodTable * pMT = pMD->GetMethodTable();
+    FCallMethodDesc* pFCallMD = static_cast<FCallMethodDesc*>(pMD);
+    if (pMT != g_pStringClass)
+    {
+        PCODE cachedImpl = pFCallMD->GetCachedFCallImpl();
+        if (cachedImpl != (PCODE)NULL)
+            return cachedImpl;
+    }
+
+    // Delegate constructors are FCalls whose entrypoint points to the delegate target.
+    // Redirect them to the managed helper Delegate.DelegateConstruct.
     if (pMT->IsDelegate())
     {
-        if (pfSharedOrDynamicFCallImpl)
-            *pfSharedOrDynamicFCallImpl = TRUE;
-
         _ASSERTE(pMD->IsCtor());
 
-        // We need to set up the ECFunc properly.  We don't want to use the pMD passed in,
-        // since it may disappear.  Instead, use the stable one on Delegate.  Remember
-        // that this is 1:M between the method and the constructors.
+        *pHasManagedImpl = true;
+
+        // Use the stable MethodDesc on Delegate because the constructor's MethodDesc
+        // may disappear. One managed helper serves all delegate constructors.
         return CoreLibBinder::GetMethod(METHOD__DELEGATE__CONSTRUCT_DELEGATE)->GetMultiCallableAddrOfCode();
     }
 
-    // COM imported classes have special constructors
-    if (pMT->IsComObjectType()
 #ifdef FEATURE_COMINTEROP
-        && (g_pBaseCOMObject == NULL || pMT != g_pBaseCOMObject)
-#endif // FEATURE_COMINTEROP
-    )
+    // COM imported classes have special constructors
+    if (pMT->IsComObjectType() && pMT != g_pBaseCOMObject)
     {
-        if (pfSharedOrDynamicFCallImpl)
-            *pfSharedOrDynamicFCallImpl = TRUE;
-
         // This has to be tlbimp constructor
         _ASSERTE(pMD->IsCtor());
 
-        // FCComCtor does not need to be in the fcall hashtable since it does not erect frame.
+        // COM constructors are resolved directly instead of through the runtime helper table.
         return GetEEFuncEntryPoint(FCComCtor);
     }
-
-    if (!pMD->GetModule()->IsSystem())
-        COMPlusThrow(kSecurityException, BFA_ECALLS_MUST_BE_IN_SYS_MOD);
-
-    ECFunc* ret = FindECFuncForMethod(pMD);
-
-    // ECall is a set of tables to call functions within the EE from the classlibs.
-    // First we use the class name & namespace to find an array of function pointers for
-    // a class, then use the function name (& sometimes signature) to find the correct
-    // function pointer for your method.  Methods in the BCL will be marked as
-    // [MethodImplAttribute(MethodImplOptions.InternalCall)] and extern.
-    //
-    // You'll see this assert in several situations, almost all being the fault of whomever
-    // last touched a particular ecall or fcall method, either here or in the classlibs.
-    // However, you must also ensure you don't have stray copies of System.Private.CoreLib.dll on your machine.
-    // 1) You forgot to add your class to c_rgECClasses, the list of classes w/ ecall & fcall methods.
-    // 2) You forgot to add your particular method to the ECFunc array for your class.
-    // 3) You misspelled the name of your function and/or classname.
-    // 4) The signature of the managed function doesn't match the hardcoded metadata signature
-    //    listed in your ECFunc array.  The hardcoded metadata sig is only necessary to disambiguate
-    //    overloaded ecall functions - usually you can leave it set to NULL.
-    // 5) Your copy of System.Private.CoreLib.dll & coreclr.dll are out of sync - rebuild both.
-    // 6) You've loaded the wrong copy of System.Private.CoreLib.dll.  In Visual Studio's debug menu,
-    //    select the "Modules..." dialog.  Verify the path for System.Private.CoreLib is right.
-    // 7) Someone mucked around with how the signatures in metasig.h are parsed, changing the
-    //    interpretation of a part of the signature (this is very rare & extremely unlikely,
-    //    but has happened at least once).
-
-    CONSISTENCY_CHECK_MSGF(ret != NULL,
-        ("Could not find an ECALL entry for %s::%s.\n"
-        "Read comment above this assert in vm/ecall.cpp\n",
-        pMD->m_pszDebugClassName, pMD->m_pszDebugMethodName));
-
-    PCODE pImplementation = (PCODE)ret->m_pImplementation;
-
-    int iDynamicID = ret->DynamicID();
-    if (iDynamicID != InvalidDynamicFCallId)
+#else // !FEATURE_COMINTEROP
+    // This code path is taken when a class marked with ComImport is being created.
+    // If we get here and COM interop isn't suppported, throw.
+    if (pMT->IsComObjectType())
     {
-        if (pfSharedOrDynamicFCallImpl)
-            *pfSharedOrDynamicFCallImpl = TRUE;
+        if (throwForInvalidFCall)
+            COMPlusThrow(kPlatformNotSupportedException, IDS_EE_ERROR_COM);
+        return (PCODE)NULL;
+    }
+#endif // FEATURE_COMINTEROP
 
-        pImplementation = g_FCDynamicallyAssignedImplementations[iDynamicID];
-        _ASSERTE(pImplementation != (PCODE)NULL);
-        return pImplementation;
+    if (!pMT->GetModule()->IsSystem())
+    {
+        if (throwForInvalidFCall)
+            COMPlusThrow(kSecurityException, BFA_ECALLS_MUST_BE_IN_SYS_MOD);
+        return (PCODE)NULL;
     }
 
-
-    // Insert the implementation into hash table if it is not there already.
-
-    CrstHolder holder(&gFCallLock);
-
-    MethodDesc * pMDinTable = ECall::MapTargetBackToMethod(pImplementation, &pImplementation);
-
-    if (pMDinTable != NULL)
+    PCODE pImplementation;
+    int iDynamicID = pMT == g_pStringClass ? FindDynamicFCall(pMD) : InvalidDynamicFCallId;
+    if (iDynamicID != InvalidDynamicFCallId)
     {
-        if (pMDinTable != pMD)
-        {
-            // The fcall entrypoints has to be at unique addresses. If you get failure here, use the following steps
-            // to fix it:
-            // 1. Consider merging the offending fcalls into one fcall. Do they really do different things?
-            // 2. If it does not make sense to merge the offending fcalls into one,
-            // add FCUnique(<a random unique number here>); to one of the offending fcalls.
-
-            _ASSERTE(!"Duplicate pImplementation entries found in reverse fcall table");
-            ThrowHR(E_FAIL);
-        }
+        *pHasManagedImpl = IsManagedFCall(iDynamicID);
+        pImplementation = g_FCDynamicallyAssignedImplementations[iDynamicID];
     }
     else
     {
-        ECHash * pEntry = (ECHash *)(PVOID)SystemDomain::GetGlobalLoaderAllocator()->GetHighFrequencyHeap()->AllocMem(S_SIZE_T(sizeof(ECHash)));
-
-        pEntry->m_pImplementation = pImplementation;
-        pEntry->m_pMD = pMD;
-
-        if(gLowestFCall > pImplementation)
-            gLowestFCall = pImplementation;
-        if(gHighestFCall < pImplementation)
-            gHighestFCall = pImplementation;
-
-        // add to hash table
-        ECHash** spot = &gFCallMethods[FCallHash(pImplementation)];
-        for(;;) {
-            if (*spot == 0) {                   // found end of list
-                *spot = pEntry;
-                break;
-            }
-            spot = &(*spot)->m_pNext;
-        }
+        LPCUTF8 nameSpace;
+        LPCUTF8 typeName = pMT->GetFullyQualifiedNameInfo(&nameSpace);
+        StackSString entryPoint(SString::Utf8, typeName);
+        entryPoint.AppendUTF8("_");
+        entryPoint.AppendUTF8(pMD->GetName());
+        pImplementation = (PCODE)ResolveRuntimeHelperEntrypoint(entryPoint.GetUTF8());
+        if (pMT != g_pStringClass)
+            pFCallMD->SetCachedFCallImpl(pImplementation);
     }
 
-    if (pfSharedOrDynamicFCallImpl)
-        *pfSharedOrDynamicFCallImpl = FALSE;
-
-    _ASSERTE(pImplementation != (PCODE)NULL);
-    return pImplementation;
-}
-
-BOOL ECall::IsSharedFCallImpl(PCODE pImpl)
-{
-    LIMITED_METHOD_CONTRACT;
-
-    PCODE pNativeCode = pImpl;
-
-    return (pNativeCode == GetEEFuncEntryPoint(FCComCtor));
-}
-
-BOOL ECall::CheckUnusedECalls(SetSHash<DWORD>& usedIDs)
-{
-    STANDARD_VM_CONTRACT;
-
-    BOOL fUnusedFCallsFound = FALSE;
-
-    INT num = c_nECClasses;
-    for (INT ImplsIndex=0; ImplsIndex < num; ImplsIndex++)
+    if (pImplementation == (PCODE)NULL && throwForInvalidFCall)
     {
-        const ECClass * pECClass = c_rgECClasses + ImplsIndex;
-
-        BOOL fUnreferencedType = TRUE;
-        for (ECFunc* ptr = (ECFunc*)pECClass->m_pECFunc; !ptr->IsEndOfArray(); ptr = ptr->NextInArray())
-        {
-            if (ptr->DynamicID() == InvalidDynamicFCallId && !ptr->IsUnreferenced())
-            {
-                INT ECIndex = static_cast<INT>((LPVOID*)ptr - pECClass->m_pECFunc);
-
-                DWORD id = (ImplsIndex<<16) | (ECIndex + 1);
-
-                if (!usedIDs.Contains(id))
-                {
-                    printf("CheckCoreLibExtended: Unused ecall found: %s.%s::%s\n", pECClass->m_szNameSpace, c_rgECClasses[ImplsIndex].m_szClassName, ptr->m_szMethodName);
-                    fUnusedFCallsFound = TRUE;
-                    continue;
-                }
-            }
-            fUnreferencedType = FALSE;
-        }
-
-        if (fUnreferencedType)
-        {
-            printf("CheckCoreLibExtended: Unused type found: %s.%s\n", c_rgECClasses[ImplsIndex].m_szNameSpace, c_rgECClasses[ImplsIndex].m_szClassName);
-            fUnusedFCallsFound = TRUE;
-            continue;
-        }
+        CONSISTENCY_CHECK_MSGF(false, ("Could not resolve internal call %s::%s.\n",
+            pMD->m_pszDebugClassName, pMD->m_pszDebugMethodName));
+        COMPlusThrow(kMissingMethodException);
     }
 
-    return !fUnusedFCallsFound;
+    return pImplementation;
 }
 
 
@@ -508,184 +310,7 @@ BOOL ECall::CheckUnusedECalls(SetSHash<DWORD>& usedIDs)
 FCIMPL1(VOID, FCComCtor, LPVOID pV)
 {
     FCALL_CONTRACT;
-
-    FCUnique(0x34);
 }
 FCIMPLEND
 
-
-
-/* static */
-void ECall::Init()
-{
-    CONTRACTL
-    {
-        THROWS;
-        GC_NOTRIGGER;
-        MODE_ANY;
-    }
-    CONTRACTL_END;
-
-    gFCallLock.Init(CrstFCall);
-
-    // It is important to do an explicit increment here instead of just in-place initialization
-    // so that the global optimizer cannot figure out the value and remove the side-effect that
-    // we depend on in FC_INNER_RETURN macros and other places
-    FC_NO_TAILCALL++;
-}
 #endif // !DACCESS_COMPILE
-
-MethodDesc* ECall::MapTargetBackToMethod(PCODE pTarg, PCODE * ppAdjustedEntryPoint /*=NULL*/)
-{
-    CONTRACTL
-    {
-        NOTHROW;
-        GC_NOTRIGGER;
-        MODE_ANY;
-        SUPPORTS_DAC;
-    }
-    CONTRACTL_END;
-
-    // Searching all of the entries is expensive
-    // and we are often called with pTarg == NULL so
-    // check for this value and early exit.
-
-    if (!pTarg)
-        return NULL;
-
-    // Could this possibily be an FCall?
-    if ((pTarg < gLowestFCall) || (pTarg > gHighestFCall))
-        return NULL;
-
-    ECHash * pECHash = gFCallMethods[FCallHash(pTarg)];
-    while (pECHash != NULL)
-    {
-        if (pECHash->m_pImplementation == pTarg)
-        {
-            return pECHash->m_pMD;
-        }
-        pECHash = pECHash->m_pNext;
-    }
-    return NULL;
-}
-
-#ifndef DACCESS_COMPILE
-
-#ifdef _DEBUG
-
-void FCallAssert(void*& cache, void* target)
-{
-    STATIC_CONTRACT_NOTHROW;
-    STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_DEBUG_ONLY;
-
-    if (cache != 0)
-    {
-        return;
-    }
-
-    //
-    // Special case fcalls with 1:N mapping between implementation and methoddesc
-    //
-    if (ECall::IsSharedFCallImpl((PCODE)target))
-    {
-        cache = (void*)1;
-        return;
-    }
-
-    MethodDesc* pMD = ECall::MapTargetBackToMethod((PCODE)target);
-    if (pMD != 0)
-    {
-        return;
-    }
-
-    // Slow but only for debugging.  This is needed because in some places
-    // we call FCALLs directly from EE code.
-
-    unsigned num = c_nECClasses;
-    for (unsigned i=0; i < num; i++)
-    {
-        for (ECFunc* ptr = (ECFunc*)c_rgECClasses[i].m_pECFunc; !ptr->IsEndOfArray(); ptr = ptr->NextInArray())
-        {
-            if (ptr->m_pImplementation  == target)
-            {
-                cache = target;
-                return;
-            }
-        }
-    }
-
-    // Now check the dynamically assigned table too.
-    for (unsigned i=0; i<ECall::NUM_DYNAMICALLY_ASSIGNED_FCALL_IMPLEMENTATIONS; i++)
-    {
-        if (g_FCDynamicallyAssignedImplementations[i] == (PCODE)target)
-        {
-            cache = target;
-            return;
-        }
-    }
-
-    _ASSERTE(!"Could not find FCall implementation in ECall.cpp");
-}
-
-void HCallAssert(void*& cache, void* target)
-{
-    CONTRACTL
-    {
-        NOTHROW;
-        GC_NOTRIGGER;
-        MODE_ANY;
-        DEBUG_ONLY;
-    }
-    CONTRACTL_END;
-
-    if (cache != 0)
-        cache = ECall::MapTargetBackToMethod((PCODE)target);
-    _ASSERTE(cache == 0 || "Use FCIMPL for fcalls");
-}
-
-#endif // _DEBUG
-
-#endif // !DACCESS_COMPILE
-
-#ifdef DACCESS_COMPILE
-
-void ECall::EnumFCallMethods()
-{
-    SUPPORTS_DAC;
-    gLowestFCall.EnumMem();
-    gHighestFCall.EnumMem();
-    gFCallMethods.EnumMem();
-
-    // save all ECFunc for stackwalks.
-    // TODO: we could be smarter and only save buckets referenced during stackwalks. But we
-    // need that entire bucket so that traversals such as MethodDesc* ECall::MapTargetBackToMethod will work.
-    for (UINT i=0;i<FCALL_HASH_SIZE;i++)
-    {
-        ECHash *ecHash = gFCallMethods[i];
-        while (ecHash)
-        {
-            // If we can't read the target memory, stop immediately so we don't work
-            // with broken data.
-            if (!DacEnumMemoryRegion(dac_cast<TADDR>(ecHash), sizeof(ECHash)))
-                break;
-            ecHash = ecHash->m_pNext;
-
-#if defined (_DEBUG)
-            // Test hook: when testing on debug builds, we want an easy way to test that the while
-            // correctly terminates in the face of ridiculous stuff from the target.
-            if (CLRConfig::GetConfigValue(CLRConfig::INTERNAL_DumpGeneration_IntentionallyCorruptDataFromTarget) == 1)
-            {
-                // Force us to struggle on with something bad.
-                if (!ecHash)
-                {
-                    ecHash = (ECHash *)(((unsigned char *)&gFCallMethods[i])+1);
-                }
-            }
-#endif // defined (_DEBUG)
-
-        }
-    }
-}
-
-#endif // DACCESS_COMPILE

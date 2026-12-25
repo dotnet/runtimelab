@@ -4,6 +4,7 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Threading;
 
 namespace System.Collections.Immutable
 {
@@ -50,11 +51,6 @@ namespace System.Collections.Immutable
             /// A number that increments every time the builder changes its contents.
             /// </summary>
             private int _version;
-
-            /// <summary>
-            /// The object callers may use to synchronize access to this collection.
-            /// </summary>
-            private object? _syncRoot;
 
             /// <summary>
             /// Initializes a new instance of the <see cref="Builder"/> class.
@@ -223,6 +219,11 @@ namespace System.Collections.Immutable
             public void ExceptWith(IEnumerable<T> other)
             {
                 Requires.NotNull(other, nameof(other));
+                if (ReferenceEquals(this, other))
+                {
+                    this.Clear();
+                    return;
+                }
 
                 foreach (T item in other)
                 {
@@ -327,6 +328,10 @@ namespace System.Collections.Immutable
             public void UnionWith(IEnumerable<T> other)
             {
                 Requires.NotNull(other, nameof(other));
+                if (ReferenceEquals(this, other))
+                {
+                    return;
+                }
 
                 foreach (T item in other)
                 {
@@ -397,7 +402,7 @@ namespace System.Collections.Immutable
             /// <returns>A enumerator that can be used to iterate through the collection.</returns>
             IEnumerator<T> IEnumerable<T>.GetEnumerator()
             {
-                return this.Root.GetEnumerator();
+                return this.GetEnumerator();
             }
 
             /// <summary>
@@ -440,7 +445,11 @@ namespace System.Collections.Immutable
             /// </returns>
             public IEnumerable<T> Reverse()
             {
-                return new ReverseEnumerable(_root);
+                using var enumerator = new Enumerator(Root, this, reverse: true);
+                while (enumerator.MoveNext())
+                {
+                    yield return enumerator.Current;
+                }
             }
 
             /// <summary>
@@ -505,18 +514,8 @@ namespace System.Collections.Immutable
             /// </summary>
             /// <returns>An object that can be used to synchronize access to the <see cref="ICollection"/>.</returns>
             [DebuggerBrowsable(DebuggerBrowsableState.Never)]
-            object ICollection.SyncRoot
-            {
-                get
-                {
-                    if (_syncRoot == null)
-                    {
-                        Threading.Interlocked.CompareExchange<object?>(ref _syncRoot, new object(), null);
-                    }
-
-                    return _syncRoot;
-                }
-            }
+            object ICollection.SyncRoot =>
+                 field ?? Interlocked.CompareExchange(ref field, new object(), null) ?? field;
             #endregion
         }
     }

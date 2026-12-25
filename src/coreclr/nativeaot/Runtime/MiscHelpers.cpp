@@ -9,8 +9,8 @@
 #include "CommonTypes.h"
 #include "CommonMacros.h"
 #include "daccess.h"
-#include "PalRedhawkCommon.h"
-#include "PalRedhawk.h"
+#include "PalLimitedContext.h"
+#include "Pal.h"
 #include "rhassert.h"
 #include "slist.h"
 #include "holder.h"
@@ -18,7 +18,6 @@
 #include "rhbinder.h"
 #include "RuntimeInstance.h"
 #include "regdisplay.h"
-#include "varint.h"
 #include "StackFrameIterator.h"
 #include "thread.h"
 #include "event.h"
@@ -29,53 +28,22 @@
 #include "TypeManager.h"
 #include "MethodTable.h"
 #include "ObjectLayout.h"
-#include "slist.inl"
 #include "MethodTable.inl"
 #include "CommonMacros.inl"
 #include "volatile.h"
 #include "yieldprocessornormalized.h"
 #include "RhConfig.h"
 #include <minipal/cpuid.h>
+#include <minipal/debugger.h>
+#include <minipal/time.h>
 
 FCIMPL0(void, RhDebugBreak)
 {
-    PalDebugBreak();
+    minipal_debugbreak();
 }
 FCIMPLEND
 
-// Busy spin for the given number of iterations.
-EXTERN_C void QCALLTYPE RhSpinWait(int32_t iterations)
-{
-    ASSERT(iterations > 0);
-
-    // limit the spin count in coop mode.
-    ASSERT_MSG(iterations <= 1024 || !ThreadStore::GetCurrentThread()->IsCurrentThreadInCooperativeMode(),
-        "This is too long wait for coop mode. You must p/invoke with GC transition.");
-
-    YieldProcessorNormalizationInfo normalizationInfo;
-    YieldProcessorNormalized(normalizationInfo, iterations);
-}
-
-// Yield the cpu to another thread ready to process, if one is available.
-EXTERN_C UInt32_BOOL QCALLTYPE RhYield()
-{
-    // This must be called via p/invoke -- it's a wait operation and we don't want to block thread suspension on this.
-    ASSERT_MSG(!ThreadStore::GetCurrentThread()->IsCurrentThreadInCooperativeMode(),
-        "You must p/invoke to RhYield");
-
-    return PalSwitchToThread();
-}
-
-EXTERN_C void QCALLTYPE RhFlushProcessWriteBuffers()
-{
-    // This must be called via p/invoke -- it's a wait operation and we don't want to block thread suspension on this.
-    ASSERT_MSG(!ThreadStore::GetCurrentThread()->IsCurrentThreadInCooperativeMode(),
-        "You must p/invoke to RhFlushProcessWriteBuffers");
-
-    PalFlushProcessWriteBuffers();
-}
-
-// Get the list of currently loaded Redhawk modules (as OS HMODULE handles). The caller provides a reference
+// Get the list of currently loaded NativeAOT modules (as OS HMODULE handles). The caller provides a reference
 // to an array of pointer-sized elements and we return the total number of modules currently loaded (whether
 // that is less than, equal to or greater than the number of elements in the array). If there are more modules
 // loaded than the array will hold then the array is filled to capacity and the caller can tell further
@@ -195,6 +163,18 @@ inline int32_t GetThumb2BlRel24(uint16_t * p)
     return (ret << 7) >> 7;
 }
 #endif // TARGET_ARM
+
+#if TARGET_ARM64
+//*****************************************************************************
+//  Extract the page address from an adrp instruction
+//*****************************************************************************
+static FORCEINLINE uint8_t * GetArm64AdrpPage(uint32_t * p)
+{
+    // imm = SignExtend(immhi:immlo:Zeros(12), 64), relative to (PC & ~0xfff)
+    int64_t distToPage = (((((int64_t)p[0] & ~0x1f) << 40) >> 31) | ((p[0] >> 17) & 0x3000));
+    return (uint8_t *)(((int64_t)p & ~0xfff) + distToPage);
+}
+#endif // TARGET_ARM64
 
 // Given a pointer to code, find out if this points to an import stub
 // or unboxing stub, and if so, return the address that stub jumps to
@@ -318,12 +298,9 @@ FCIMPL1(uint8_t *, RhGetCodeTarget, uint8_t * pCodeOrg)
         (pCode[1] & 0xffc003ff) == 0xf9400210 &&
         pCode[2] == 0xd61f0200)
     {
-        // normal import stub - dist to IAT cell is relative to (PC & ~0xfff)
-        // adrp: imm = SignExtend(immhi:immlo:Zeros(12), 64);
-        int64_t distToIatCell = (((((int64_t)pCode[0] & ~0x1f) << 40) >> 31) | ((pCode[0] >> 17) & 0x3000));
+        // normal import stub
         // ldr: offset = LSL(ZeroExtend(imm12, 64), 3);
-        distToIatCell += (pCode[1] >> 7) & 0x7ff8;
-        uint8_t ** pIatCell = (uint8_t **)(((int64_t)pCode & ~0xfff) + distToIatCell);
+        uint8_t ** pIatCell = (uint8_t **)(GetArm64AdrpPage(pCode) + ((pCode[1] >> 7) & 0x7ff8));
         return *pIatCell;
     }
     // is this an unboxing stub followed by a relative jump?
@@ -332,8 +309,38 @@ FCIMPL1(uint8_t *, RhGetCodeTarget, uint8_t * pCodeOrg)
         // relative jump - dist is relative to the instruction
         // offset = SignExtend(imm26:'00', 64);
         int64_t distToTarget = ((int64_t)pCode[0] << 38) >> 36;
-        return (uint8_t *)pCode + distToTarget;
+        uint32_t * pTarget = (uint32_t *)((uint8_t *)pCode + distToTarget);
+
+        // is the jump to a range extension thunk the linker placed for a target out of branch range?
+        uint8_t * pThunkTarget = NULL;
+        // adrp xip0,#imm21; add xip0,xip0,#imm12; br xip0
+        if ((pTarget[0] & 0x9f00001f) == 0x90000010 &&
+            (pTarget[1] & 0xffc003ff) == 0x91000210 &&
+            pTarget[2] == 0xd61f0200)
+        {
+            // add: imm = ZeroExtend(imm12, 64);
+            pThunkTarget = GetArm64AdrpPage(pTarget) + ((pTarget[1] >> 10) & 0xfff);
+        }
+        // lld, when the image is not position independent: ldr xip0,#8; br xip0; .xword target
+        else if (pTarget[0] == 0x58000050 && pTarget[1] == 0xd61f0200)
+        {
+            pThunkTarget = *(uint8_t **)(pTarget + 2);
+        }
+        // lld, when the thunk itself is in branch range of the target: b target
+        else if ((pTarget[0] >> 26) == 0x5)
+        {
+            pThunkTarget = (uint8_t *)pTarget + (((int64_t)pTarget[0] << 38) >> 36);
+        }
+
+        // A method can start with the same instructions; a thunk is not part of any method.
+        if (pThunkTarget != NULL && GetRuntimeInstance()->FindMethodStartAddress(pTarget) == NULL)
+        {
+            return pThunkTarget;
+        }
+
+        return (uint8_t *)pTarget;
     }
+
 #elif TARGET_LOONGARCH64
     uint32_t * pCode = (uint32_t *)pCodeOrg;
     // is this "addi.d $a0, $a0, 8"?
@@ -344,7 +351,7 @@ FCIMPL1(uint8_t *, RhGetCodeTarget, uint8_t * pCodeOrg)
         pCode++;
     }
     // is this an indirect jump?
-    // pcalau12i $t7, imm20; ld.d $t7, $t7, imm12; jirl $r0, $t7, 0
+    // pcalau12i $rd, imm20; ld.d $rd, $rj, imm12; jirl $rd, $rj, 0
     if ((pCode[0] & 0xfe000000) == 0x1a000000 &&
         (pCode[1] & 0xffc00000) == 0x28c00000 &&
         (pCode[2] & 0xfc000000) == 0x4c000000)
@@ -369,6 +376,45 @@ FCIMPL1(uint8_t *, RhGetCodeTarget, uint8_t * pCodeOrg)
         distToTarget += ((((int64_t)pCode[1] & ~0x3ff) << 38) >> 46);
         return (uint8_t *)((int64_t)pCode + distToTarget);
     }
+
+#elif TARGET_RISCV64
+    uint32_t * pCode = (uint32_t *)pCodeOrg;
+    if (pCode[0] == 0x00850513)  // Encoding for `addi a0, a0, 8` in 32-bit instruction format
+    {
+        // unboxing sequence
+        unboxingStub = true;
+        pCode++;
+    }
+    // is this an indirect jump?
+    // lui t0, imm; jalr t0, t0, imm12
+    if ((pCode[0] & 0x7f) == 0x17 &&                 // auipc
+        (pCode[1] & 0x707f) == 0x3003 &&             // ld with funct3=011
+        (pCode[2] & 0x707f) == 0x0067)               // jr (jalr with x0 as rd and funct3=000)
+    {
+        // Compute the distance to the IAT cell
+        int64_t distToIatCell = (((int32_t)pCode[0]) >> 12) << 12;  // Extract imm20 from auipc
+        distToIatCell += ((int32_t)pCode[1]) >> 20;                    // Add imm12 from ld
+
+        uint8_t ** pIatCell = (uint8_t **)(((int64_t)pCode & ~0xfff) + distToIatCell);
+        return *pIatCell;
+    }
+
+    // Is this an unboxing stub followed by a relative jump?
+    // auipc t0, imm20; jalr ra, imm12(t0)
+    else if (unboxingStub &&
+            (pCode[0] & 0x7f) == 0x17 &&                 // auipc opcode
+            (pCode[1] & 0x707f) == 0x0067)              // jalr opcode with funct3=000
+    {
+        // Extract imm20 from auipc
+        int64_t distToTarget = (((int32_t)pCode[0]) >> 12) << 12;  // Extract imm20 (bits 31:12)
+
+        // Extract imm12 from jalr
+        distToTarget += ((int32_t)pCode[1]) >> 20;  // Extract imm12 (bits 31:20)
+
+        // Calculate the final target address relative to PC
+        return (uint8_t *)((int64_t)pCode + distToTarget);
+    }
+
 #else
     UNREFERENCED_PARAMETER(unboxingStub);
     PORTABILITY_ASSERT("RhGetCodeTarget");
@@ -377,11 +423,6 @@ FCIMPL1(uint8_t *, RhGetCodeTarget, uint8_t * pCodeOrg)
     return pCodeOrg;
 }
 FCIMPLEND
-
-EXTERN_C uint64_t QCALLTYPE RhpGetTickCount64()
-{
-    return PalGetTickCount64();
-}
 
 EXTERN_C int32_t QCALLTYPE RhpCalculateStackTraceWorker(void* pOutputBuffer, uint32_t outputBufferLength, void* pAddressInCurrentFrame);
 
@@ -394,7 +435,12 @@ EXTERN_C int32_t QCALLTYPE RhpGetCurrentThreadStackTrace(void* pOutputBuffer, ui
     return RhpCalculateStackTraceWorker(pOutputBuffer, outputBufferLength, pAddressInCurrentFrame);
 }
 
-FCIMPL2(FC_BOOL_RET, RhCompareObjectContentsAndPadding, Object* pObj1, Object* pObj2)
+EXTERN_C UInt32_BOOL QCALLTYPE DebugDebugger_IsNativeDebuggerAttached()
+{
+    return minipal_is_native_debugger_present();
+}
+
+FCIMPL2(FC_BOOL_RET, RuntimeHelpers_CompareObjectContentsAndPadding, Object* pObj1, Object* pObj2)
 {
     ASSERT(pObj1->GetMethodTable() == pObj2->GetMethodTable());
     ASSERT(pObj1->GetMethodTable()->IsValueType());
@@ -416,7 +462,7 @@ FCIMPL3(void*, RhpGetModuleSection, TypeManagerHandle *pModule, int32_t headerId
 }
 FCIMPLEND
 
-FCIMPL2(void, RhGetCurrentThreadStackBounds, PTR_VOID * ppStackLow, PTR_VOID * ppStackHigh)
+FCIMPL2(void, RuntimeHelpers_GetCurrentThreadStackBounds, PTR_VOID * ppStackLow, PTR_VOID * ppStackHigh)
 {
     ThreadStore::GetCurrentThread()->GetStackBounds(ppStackLow, ppStackHigh);
 }
@@ -425,32 +471,25 @@ FCIMPLEND
 // Function to call when a thread is detached from the runtime
 ThreadExitCallback g_threadExitCallback;
 
-FCIMPL1(void, RhSetThreadExitCallback, void * pCallback)
+FCIMPL1(void, Thread_SetThreadExitCallback, void * pCallback)
 {
     g_threadExitCallback = (ThreadExitCallback)pCallback;
 }
 FCIMPLEND
 
-FCIMPL0(int32_t, RhGetProcessCpuCount)
+FCIMPL0(int32_t, Environment_GetProcessorCount)
 {
     return PalGetProcessCpuCount();
 }
 FCIMPLEND
 
-FCIMPL2(uint32_t, RhGetKnobValues, char *** pResultKeys, char *** pResultValues)
+FCIMPL2(uint32_t, AppContext_GetKnobValues, char *** pResultKeys, char *** pResultValues)
 {
     *pResultKeys = g_pRhConfig->GetKnobNames();
     *pResultValues = g_pRhConfig->GetKnobValues();
     return g_pRhConfig->GetKnobCount();
 }
 FCIMPLEND
-
-#if defined(TARGET_X86) || defined(TARGET_AMD64)
-EXTERN_C void QCALLTYPE RhCpuIdEx(int* cpuInfo, int functionId, int subFunctionId)
-{
-    __cpuidex(cpuInfo, functionId, subFunctionId);
-}
-#endif
 
 FCIMPL3(int32_t, RhpLockCmpXchg32, int32_t * location, int32_t value, int32_t comparand)
 {

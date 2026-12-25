@@ -218,8 +218,8 @@ namespace System.IO
         {
             FileAccess access = 0;
 
-            if ((rights & FileSystemRights.FullControl) != 0 ||
-                (rights & FileSystemRights.Modify) != 0)
+            if ((rights & FileSystemRights.FullControl) == FileSystemRights.FullControl ||
+                (rights & FileSystemRights.Modify) == FileSystemRights.Modify)
             {
                 return FileAccess.ReadWrite;
             }
@@ -252,7 +252,7 @@ namespace System.IO
             return access;
         }
 
-        private static unsafe SafeFileHandle CreateFileHandle(string fullPath, FileMode mode, FileSystemRights rights, FileShare share, FileOptions options, FileSecurity? security)
+        private static SafeFileHandle CreateFileHandle(string fullPath, FileMode mode, FileSystemRights rights, FileShare share, FileOptions options, FileSecurity? security)
         {
             Debug.Assert(fullPath != null);
 
@@ -269,23 +269,27 @@ namespace System.IO
 
             SafeFileHandle handle;
 
-            var secAttrs = new Interop.Kernel32.SECURITY_ATTRIBUTES
-            {
-                nLength = (uint)sizeof(Interop.Kernel32.SECURITY_ATTRIBUTES),
-                bInheritHandle = ((share & FileShare.Inheritable) != 0) ? Interop.BOOL.TRUE : Interop.BOOL.FALSE,
-            };
+            Interop.Kernel32.SECURITY_ATTRIBUTES secAttrs = Interop.Kernel32.SECURITY_ATTRIBUTES.Create((share & FileShare.Inheritable) != 0);
 
             if (security != null)
             {
                 fixed (byte* pSecurityDescriptor = security.GetSecurityDescriptorBinaryForm())
                 {
-                    secAttrs.lpSecurityDescriptor = pSecurityDescriptor;
-                    handle = CreateFileHandleInternal(fullPath, mode, rights, share, flagsAndAttributes, &secAttrs);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        secAttrs.lpSecurityDescriptor = pSecurityDescriptor;
+                        handle = CreateFileHandleInternal(fullPath, mode, rights, share, flagsAndAttributes, &secAttrs);
+                    }
                 }
             }
             else
             {
-                handle = CreateFileHandleInternal(fullPath, mode, rights, share, flagsAndAttributes, &secAttrs);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    handle = CreateFileHandleInternal(fullPath, mode, rights, share, flagsAndAttributes, &secAttrs);
+                }
             }
 
             return handle;
@@ -297,7 +301,11 @@ namespace System.IO
                 {
                     // The Inheritable bit is only set in the SECURITY_ATTRIBUTES struct,
                     // and should not be passed to the CreateFile P/Invoke.
-                    handle = Interop.Kernel32.CreateFile(fullPath, (int)rights, (share & ~FileShare.Inheritable), secAttrs, mode, flagsAndAttributes, IntPtr.Zero);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        handle = Interop.Kernel32.CreateFile(fullPath, (int)rights, (share & ~FileShare.Inheritable), secAttrs, mode, flagsAndAttributes, IntPtr.Zero);
+                    }
                     ValidateFileHandle(handle, fullPath);
                 }
                 return handle;

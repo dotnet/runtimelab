@@ -10,6 +10,7 @@ internal static partial class Interop
 {
     internal static partial class BCrypt
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.BCrypt, StringMarshalling = StringMarshalling.Utf16)]
         internal static unsafe partial NTSTATUS BCryptGetProperty(
             SafeBCryptHandle hObject,
@@ -19,17 +20,23 @@ internal static partial class Interop
             out int pcbResult,
             int dwFlags);
 
-        internal static unsafe int BCryptGetDWordProperty(SafeBCryptHandle hObject, string pszProperty)
+        internal static int BCryptGetDWordProperty(SafeBCryptHandle hObject, string pszProperty)
         {
             int ret = 0;
 
-            NTSTATUS status = BCryptGetProperty(
-                hObject,
-                pszProperty,
-                &ret,
-                sizeof(int),
-                out int written,
-                0);
+            int written;
+            NTSTATUS status;
+            // SAFETY: To be audited
+            unsafe
+            {
+                status = BCryptGetProperty(
+                    hObject,
+                    pszProperty,
+                    &ret,
+                    sizeof(int),
+                    out written,
+                    0);
+            }
 
             if (status != NTSTATUS.STATUS_SUCCESS)
             {

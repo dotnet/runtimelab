@@ -84,10 +84,7 @@ namespace System.IO.Hashing
         /// </exception>
         public void Append(byte[] source)
         {
-            if (source is null)
-            {
-                throw new ArgumentNullException(nameof(source));
-            }
+            ArgumentNullException.ThrowIfNull(source);
 
             Append(new ReadOnlySpan<byte>(source));
         }
@@ -103,16 +100,13 @@ namespace System.IO.Hashing
         /// <seealso cref="AppendAsync(Stream, CancellationToken)"/>
         public void Append(Stream stream)
         {
-            if (stream is null)
-            {
-                throw new ArgumentNullException(nameof(stream));
-            }
+            ArgumentNullException.ThrowIfNull(stream);
 
             stream.CopyTo(new CopyToDestinationStream(this));
         }
 
         /// <summary>
-        ///   Asychronously reads the contents of <paramref name="stream"/>
+        ///   Asynchronously reads the contents of <paramref name="stream"/>
         ///   and appends them to the data already
         ///   processed for the current hash computation.
         /// </summary>
@@ -129,16 +123,10 @@ namespace System.IO.Hashing
         /// </exception>
         public Task AppendAsync(Stream stream, CancellationToken cancellationToken = default)
         {
-            if (stream is null)
-            {
-                throw new ArgumentNullException(nameof(stream));
-            }
+            ArgumentNullException.ThrowIfNull(stream);
 
             return stream.CopyToAsync(
                 new CopyToDestinationStream(this),
-#if !NET
-                81_920, // default size used by Stream.CopyTo{Async}
-#endif
                 cancellationToken);
         }
 

@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <!-- Needed for CMakeProjectReference -->
+    <CrossGenTest>false</CrossGenTest> <!-- https://github.com/dotnet/runtime/issues/83942 -->
+    <!-- Needed for NativeProjectReference -->
     <RequiresProcessIsolation>true</RequiresProcessIsolation>
   </PropertyGroup>
   <PropertyGroup>
@@ -10,7 +11,10 @@
     <Compile Include="FixupCallsHostWhenLoaded.cs" />
   </ItemGroup>
   <ItemGroup>
-    <CMakeProjectReference Include="../IjwNativeDll/CMakeLists.txt" />
-    <CMakeProjectReference Include="../ijwhostmock/CMakeLists.txt" />
+    <ProjectReference Include="$(TestLibraryProjectPath)" />
+  </ItemGroup>
+  <ItemGroup>
+    <NativeProjectReference Include="../IjwNativeDll/CMakeLists.txt" />
+    <NativeProjectReference Include="../ijwhostmock/CMakeLists.txt" />
   </ItemGroup>
 </Project>

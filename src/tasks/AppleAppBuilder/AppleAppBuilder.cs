@@ -44,15 +44,8 @@ public class AppleAppBuilderTask : Task
     public string AppDir { get; set; } = ""!;
 
     /// <summary>
-    /// Path to Mono public headers (*.h)
-    /// </summary>
-    public string MonoRuntimeHeaders { get; set; } = ""!;
-
-    /// <summary>
-    /// This library will be used as an entry point (e.g. TestRunner.dll). Can
-    /// be empty. If empty, the entry point of the app must be specified in an
-    /// environment variable named "MONO_APPLE_APP_ENTRY_POINT_LIB_NAME" when
-    /// running the resulting app.
+    /// This library will be used as an entry point (e.g. TestRunner.dll).
+    /// Must be set when using the CoreCLR runtime but empty when using the NativeAOT runtime.
     /// </summary>
     public string MainLibraryFileName { get; set; } = ""!;
 
@@ -61,6 +54,11 @@ public class AppleAppBuilderTask : Task
     /// </summary>
     [Required]
     public ITaskItem[] Assemblies { get; set; } = Array.Empty<ITaskItem>();
+
+    /// <summary>
+    /// The set of environment variables
+    /// </summary>
+    public ITaskItem[] EnvironmentVariables { get; set; } = Array.Empty<ITaskItem>();
 
     /// <summary>
     /// Additional linker arguments that apply to the app being built
@@ -126,21 +124,13 @@ public class AppleAppBuilderTask : Task
     /// </summary>
     public string? NativeMainSource { get; set; }
 
+    public string? RuntimeConfigFile { get; set; }
+
     /// <summary>
     /// Use Console-style native UI template
     /// (use NativeMainSource to override)
     /// </summary>
     public bool UseConsoleUITemplate { get; set; }
-
-    /// <summary>
-    /// Prefer FullAOT mode for Simulator over JIT
-    /// </summary>
-    public bool ForceAOT { get; set; }
-
-    /// <summary>
-    /// List of enabled runtime components
-    /// </summary>
-    public string[] RuntimeComponents { get; set; } = Array.Empty<string>();
 
     /// <summary>
     /// Diagnostic ports configuration string
@@ -153,14 +143,11 @@ public class AppleAppBuilderTask : Task
     public bool InvariantGlobalization { get; set; }
 
     /// <summary>
-    /// Forces the runtime to use hybrid(icu files + native functions) mode
+    /// Adds the legacy <c>HYBRID_GLOBALIZATION</c> preprocessor define to the generated native Xcode project.
+    /// This property does not control Apple mobile globalization; Hybrid mode is always used unless
+    /// <see cref="InvariantGlobalization"/> is enabled.
     /// </summary>
     public bool HybridGlobalization { get; set; }
-
-    /// <summary>
-    /// Forces the runtime to use the interpreter
-    /// </summary>
-    public bool ForceInterpreter { get; set; }
 
     /// <summary>
     /// Enables detailed runtime logging
@@ -177,7 +164,7 @@ public class AppleAppBuilderTask : Task
     public bool StripSymbolTable { get; set; }
 
     /// <summary>
-    /// Bundles the application for NativeAOT runtime. Default runtime is Mono.
+    /// Bundles the application for the NativeAOT runtime.
     /// </summary>
     public bool UseNativeAOTRuntime { get; set; }
 
@@ -195,20 +182,8 @@ public class AppleAppBuilderTask : Task
     {
         if (UseNativeAOTRuntime)
         {
-            if (!string.IsNullOrEmpty(MonoRuntimeHeaders))
-                throw new ArgumentException($"Property \"{nameof(MonoRuntimeHeaders)}\" is not supported with NativeAOT runtime and will be ignored.");
-
             if (!string.IsNullOrEmpty(MainLibraryFileName))
                 throw new ArgumentException($"Property \"{nameof(MainLibraryFileName)}\" is not supported with NativeAOT runtime and will be ignored.");
-
-            if (ForceInterpreter)
-                throw new ArgumentException($"Property \"{nameof(ForceInterpreter)}\" is not supported with NativeAOT runtime and will be ignored.");
-
-            if (ForceAOT)
-                throw new ArgumentException($"Property \"{nameof(ForceAOT)}\" is not supported with NativeAOT runtime and will be ignored.");
-
-            if (RuntimeComponents.Length > 0)
-                throw new ArgumentException($"Item \"{nameof(RuntimeComponents)}\" is not supported with NativeAOT runtime and will be ignored.");
 
             if (!string.IsNullOrEmpty(DiagnosticPorts))
                 throw new ArgumentException($"Property \"{nameof(DiagnosticPorts)}\" is not supported with NativeAOT runtime and will be ignored.");
@@ -218,8 +193,8 @@ public class AppleAppBuilderTask : Task
         }
         else
         {
-            if (string.IsNullOrEmpty(MonoRuntimeHeaders))
-                throw new ArgumentException($"The \"{nameof(AppleAppBuilderTask)}\" task was not given a value for the required parameter \"{nameof(MonoRuntimeHeaders)}\" when using Mono runtime.");
+            if (string.IsNullOrEmpty(MainLibraryFileName))
+                throw new ArgumentException($"Property \"{nameof(MainLibraryFileName)}\" must be set when using the CoreCLR runtime.");
         }
     }
 
@@ -230,12 +205,9 @@ public class AppleAppBuilderTask : Task
 
         ValidateRuntimeSelection();
 
-        if (!string.IsNullOrEmpty(MainLibraryFileName))
+        if (!UseNativeAOTRuntime && !File.Exists(Path.Combine(AppDir, MainLibraryFileName)))
         {
-            if (!File.Exists(Path.Combine(AppDir, MainLibraryFileName)))
-            {
-                throw new ArgumentException($"MainLibraryFileName='{MainLibraryFileName}' was not found in AppDir='{AppDir}'");
-            }
+            throw new ArgumentException($"MainLibraryFileName='{MainLibraryFileName}' was not found in AppDir='{AppDir}'");
         }
 
         if (ProjectName.Contains(' '))
@@ -287,16 +259,6 @@ public class AppleAppBuilderTask : Task
                     assemblerFilesToLink.Add(llvmObj);
                 }
             }
-
-            if (!ForceInterpreter && (shouldStaticLink || ForceAOT) && (assemblerFiles.Count == 0 && !UseNativeAOTRuntime))
-            {
-                throw new InvalidOperationException("Need list of AOT files for static linked builds.");
-            }
-        }
-
-        if (!string.IsNullOrEmpty(DiagnosticPorts) && !Array.Exists(RuntimeComponents, runtimeComponent => string.Equals(runtimeComponent, "diagnostics_tracing", StringComparison.OrdinalIgnoreCase)))
-        {
-            throw new ArgumentException($"Using DiagnosticPorts requires diagnostics_tracing runtime component, which was not included in 'RuntimeComponents' item group. @RuntimeComponents: '{string.Join(", ", RuntimeComponents)}'");
         }
 
         if (EnableAppSandbox && (string.IsNullOrEmpty(DevTeamProvisioning) || DevTeamProvisioning == "-"))
@@ -309,10 +271,29 @@ public class AppleAppBuilderTask : Task
             assemblerFilesToLink.Add(nativeDependency);
         }
 
+        List<string> environmentVariables = new List<string>();
+        foreach (ITaskItem item in EnvironmentVariables)
+        {
+            environmentVariables.Add(item.ItemSpec);
+        }
+
         List<string> extraLinkerArgs = new List<string>();
-        foreach(ITaskItem item in ExtraLinkerArguments)
+        foreach (ITaskItem item in ExtraLinkerArguments)
         {
             extraLinkerArgs.Add(item.ItemSpec);
+        }
+
+        if (!UseNativeAOTRuntime)
+        {
+            if (targetOS == TargetNames.MacCatalyst)
+            {
+                extraLinkerArgs.Add("-rpath @executable_path/../Resources");
+            }
+            else
+            {
+                extraLinkerArgs.Add("-rpath @executable_path");
+            }
+            shouldStaticLink = false;
         }
 
         var generator = new Xcode(Log, TargetOS, Arch);
@@ -320,7 +301,7 @@ public class AppleAppBuilderTask : Task
         if (GenerateXcodeProject)
         {
             XcodeProjectPath = generator.GenerateXCode(ProjectName, MainLibraryFileName, assemblerFiles, assemblerDataFiles, assemblerFilesToLink, extraLinkerArgs, excludes,
-                AppDir, binDir, MonoRuntimeHeaders, !shouldStaticLink, UseConsoleUITemplate, ForceAOT, ForceInterpreter, InvariantGlobalization, HybridGlobalization, Optimized, EnableRuntimeLogging, EnableAppSandbox, DiagnosticPorts, RuntimeComponents, NativeMainSource, UseNativeAOTRuntime, IsLibraryMode);
+                AppDir, binDir, !shouldStaticLink, UseConsoleUITemplate, InvariantGlobalization, HybridGlobalization, Optimized, EnableRuntimeLogging, EnableAppSandbox, DiagnosticPorts, environmentVariables, NativeMainSource, UseNativeAOTRuntime, IsLibraryMode, RuntimeConfigFile);
 
             if (BuildAppBundle)
             {
@@ -346,7 +327,7 @@ public class AppleAppBuilderTask : Task
         else if (GenerateCMakeProject)
         {
              generator.GenerateCMake(ProjectName, MainLibraryFileName, assemblerFiles, assemblerDataFiles, assemblerFilesToLink, extraLinkerArgs, excludes,
-                AppDir, binDir, MonoRuntimeHeaders, !shouldStaticLink, UseConsoleUITemplate, ForceAOT, ForceInterpreter, InvariantGlobalization, HybridGlobalization, Optimized, EnableRuntimeLogging, EnableAppSandbox, DiagnosticPorts, RuntimeComponents, NativeMainSource, UseNativeAOTRuntime, IsLibraryMode);
+                AppDir, binDir, !shouldStaticLink, UseConsoleUITemplate, InvariantGlobalization, HybridGlobalization, Optimized, EnableRuntimeLogging, EnableAppSandbox, DiagnosticPorts, environmentVariables, NativeMainSource, UseNativeAOTRuntime, IsLibraryMode, RuntimeConfigFile);
         }
 
         return true;

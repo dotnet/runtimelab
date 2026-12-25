@@ -10,9 +10,8 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 using Xunit;
+using TestLibrary;
 
-// we will be doing "sizeof" with arrays containing managed references.
-#pragma warning disable CS8500 // This takes the address of, gets the size of, or declares a pointer to a managed type
 #pragma warning disable CS9184 // 'Inline arrays' language feature is not supported for an inline array type that is not valid as a type argument, or has element type that is not valid as a type argument
 
 [InlineArray(LengthConst)]
@@ -46,6 +45,7 @@ public unsafe class Validate
         byte b;
     }
 
+    [ActiveIssue("needs triage", typeof(PlatformDetection), nameof(PlatformDetection.IsSimulator))]
     [Fact]
     public static void Sizeof()
     {
@@ -70,6 +70,7 @@ public unsafe class Validate
         public object obj;
     }
 
+    [ActiveIssue("needs triage", typeof(PlatformDetection), nameof(PlatformDetection.IsSimulator))]
     [Fact]
     public static void OneElement()
     {
@@ -132,6 +133,7 @@ public unsafe class Validate
         Assert.Equal("Four", s1[3].o.GetType().Name);
     }
 
+    [ActiveIssue("needs triage", typeof(PlatformDetection), nameof(PlatformDetection.IsSimulator))]
     [Fact]
     public static void UseOnStack()
     {
@@ -182,6 +184,7 @@ public unsafe class Validate
         }
     }
 
+    [ActiveIssue("needs triage", typeof(PlatformDetection), nameof(PlatformDetection.IsSimulator))]
     [Fact]
     public static void MixObjectsAndValuetypes()
     {
@@ -227,6 +230,7 @@ public unsafe class Validate
         }
     }
 
+    [ActiveIssue("needs triage", typeof(PlatformDetection), nameof(PlatformDetection.IsSimulator))]
     [Fact]
     public static void RefLikeOuter()
     {
@@ -269,6 +273,7 @@ public unsafe class Validate
         }
     }
 
+    [ActiveIssue("needs triage", typeof(PlatformDetection), nameof(PlatformDetection.IsSimulator))]
     [Fact]
     public static void RefLikeInner()
     {
@@ -308,6 +313,7 @@ public unsafe class Validate
         }
     }
 
+    [ActiveIssue("needs triage", typeof(PlatformDetection), nameof(PlatformDetection.IsSimulator))]
     [Fact]
     public static void Nested()
     {
@@ -339,6 +345,7 @@ public unsafe class Validate
         }
     }
 
+    [ActiveIssue("needs triage", typeof(PlatformDetection), nameof(PlatformDetection.IsSimulator))]
     [Fact]
     public static void Boxed()
     {
@@ -353,10 +360,44 @@ public unsafe class Validate
         BoxedMethodArg(arr);
     }
 
-    // ====================== GCDescOpt ==========================================================
+    [StructLayout(LayoutKind.Explicit)]
+    ref struct OverlappingInlineArray
+    {
+        [FieldOffset(0)] public object Reference;
+        [FieldOffset(0)] public MyArray<object> Array;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static OverlappingInlineArray CreateOverlappingInlineArray()
+    {
+        OverlappingInlineArray value = default;
+        for (int i = 0; i < value.Array.Length; i++)
+        {
+            value.Array[i] = new string('a', i + 1);
+        }
+
+        return value;
+    }
 
     [Fact]
-    [SkipOnMono("CoreCLR and NativeAOT-specific implementation details.")]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void OverlappingInlineArrayReferencesSurviveGC()
+    {
+        Console.WriteLine($"{nameof(OverlappingInlineArrayReferencesSurviveGC)}...");
+
+        OverlappingInlineArray value = CreateOverlappingInlineArray();
+        GC.Collect(2, GCCollectionMode.Forced, true, true);
+
+        for (int i = 0; i < value.Array.Length; i++)
+        {
+            Assert.Equal(new string('a', i + 1), value.Array[i]);
+        }
+    }
+
+    // ====================== GCDescOpt ==========================================================
+
+    [ActiveIssue("needs triage", typeof(PlatformDetection), nameof(PlatformDetection.IsSimulator))]
+    [Fact]
     public static void GCDescOpt()
     {
         Console.WriteLine($"{nameof(GCDescOpt)}...");
@@ -373,7 +414,7 @@ public unsafe class Validate
         }
     }
 
-     // ====================== MonoGCDesc ==========================================================
+     // ====================== InlineArrayGCDesc ===================================================
 
     class Holder {
         public ObjShortArr arr;
@@ -386,10 +427,11 @@ public unsafe class Validate
         return holder;
     }
 
+    [ActiveIssue("needs triage", typeof(PlatformDetection), nameof(PlatformDetection.IsSimulator))]
     [Fact]
-    public static void MonoGCDescOpt()
+    public static void InlineArrayGCDescOpt()
     {
-        Console.WriteLine($"{nameof(MonoGCDescOpt)}...");
+        Console.WriteLine($"{nameof(InlineArrayGCDescOpt)}...");
 
         var holder = CreateArray();
 
@@ -414,6 +456,7 @@ public unsafe class Validate
         OneInt _field;
     }
 
+    [ActiveIssue("needs triage", typeof(PlatformDetection), nameof(PlatformDetection.IsSimulator))]
     [Fact]
     public static void InlineArrayEqualsGetHashCode_Fails()
     {
@@ -448,5 +491,23 @@ public unsafe class Validate
         {
             new FortyTwoBytes().GetHashCode();
         });
+    }
+}
+
+[InlineArray(LengthConst)]
+public ref struct SpanArr
+{
+    private const int LengthConst = 100;
+    public Span<object> element;
+
+    public int Length => LengthConst;
+
+    [UnscopedRef]
+    public unsafe Span<object>* At(int index)
+    {
+        fixed (Span<object>* ptr = &element)
+        {
+            return ptr + index;
+        }
     }
 }

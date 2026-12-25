@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using InvalidCSharp;
 
 using Xunit;
+using TestLibrary;
 
 public class GenericTypeSubstitution
 {
@@ -20,7 +21,6 @@ public class GenericTypeSubstitution
         Console.WriteLine($" -- Instantiate: {Exec.TypeSubstitutionInheritanceAllowByRefLike()}");
         Console.WriteLine($" -- Instantiate: {Exec.TypeSubstitutionFieldAllowByRefLike()}");
     }
-
     [Fact]
     public static void NonByRefLike_Substituted_For_AllowByRefLike()
     {
@@ -30,7 +30,6 @@ public class GenericTypeSubstitution
         Console.WriteLine($" -- Instantiate: {Exec.TypeSubstitutionInheritanceNonByRefLike()}");
         Console.WriteLine($" -- Instantiate: {Exec.TypeSubstitutionFieldNonByRefLike()}");
     }
-
     [Fact]
     public static void AllowByRefLike_Substituted_For_NonByRefLike()
     {

@@ -9,7 +9,7 @@ namespace Microsoft.Extensions.Logging.Console.Test
 {
     public class SimpleConsoleFormatterTests : ConsoleFormatterTests
     {
-        [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         [InlineData(LoggerColorBehavior.Default)]
         [InlineData(LoggerColorBehavior.Enabled)]
         [InlineData(LoggerColorBehavior.Disabled)]
@@ -54,7 +54,7 @@ namespace Microsoft.Extensions.Logging.Console.Test
             }
         }
 
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         public void Log_NoLogScope_DoesNotWriteAnyScopeContentToOutput()
         {
             // Arrange
@@ -78,7 +78,7 @@ namespace Microsoft.Extensions.Logging.Console.Test
             Assert.Equal(TestConsole.DefaultForegroundColor, write.ForegroundColor);
         }
 
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         public void Log_SingleLine_LogsWhenMessageIsNotProvided()
         {
             // Arrange
@@ -109,7 +109,7 @@ namespace Microsoft.Extensions.Logging.Console.Test
                 GetMessage(sink.Writes.GetRange(2 * t.WritesPerMsg, t.WritesPerMsg)));
         }
 
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         public void Log_SingleLine_LogsWhenBothMessageAndExceptionProvided()
         {
             // Arrange
@@ -134,6 +134,36 @@ namespace Microsoft.Extensions.Logging.Console.Test
             Assert.Equal(
                 "crit: test[0]" + " " + "exception happened" + " " + "System.InvalidOperationException: Invalid value" + Environment.NewLine,
                 GetMessage(sink.Writes.GetRange(1 * t.WritesPerMsg, t.WritesPerMsg)));
+        }
+
+        [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
+        [InlineData("line1\nline2", new[] { "line1", "line2" })]
+        [InlineData("line1\r\nline2", new[] { "line1", "line2" })]
+        [InlineData("line1\rline2", new[] { "line1", "line2" })]
+        [InlineData("line1\n\rline2", new[] { "line1", "", "line2" })]
+        [InlineData("line1\r\r\nline2", new[] { "line1", "", "line2" })]
+        [InlineData("line1\u2028mid\u2029line2", new[] { "line1\\u2028mid\\u2029line2" })]
+        [InlineData("\r\nline2", new[] { "", "line2" })]
+        [InlineData("line1\r", new[] { "line1", "" })]
+        [InlineData("line1\r\n", new[] { "line1", "" })]
+        public void Log_MultiLine_AllLineBreakVariants_AreNormalizedAndIndented(string payload, string[] expectedLines)
+        {
+            using var t = SetUp(
+                new ConsoleLoggerOptions { FormatterName = ConsoleFormatterNames.Simple },
+                new SimpleConsoleFormatterOptions { ColorBehavior = LoggerColorBehavior.Disabled });
+            var logger = (ILogger)t.Logger;
+            var sink = t.Sink;
+            var exception = new Exception("ex1\rex2\nex3\r\nex4\u2028ex5");
+
+            logger.LogInformation(exception, "{Payload}", payload);
+
+            string nl = Environment.NewLine;
+            string indent = "      ";
+            string expectedMessage = indent + string.Join(nl + indent, expectedLines) + nl;
+            string expectedException = indent + string.Join(nl + indent, "System.Exception: ex1", "ex2", "ex3", "ex4\\u2028ex5") + nl;
+            string expected = "info: test[0]" + nl + expectedMessage + expectedException;
+
+            Assert.Equal(expected, GetMessage(sink.Writes));
         }
     }
 }

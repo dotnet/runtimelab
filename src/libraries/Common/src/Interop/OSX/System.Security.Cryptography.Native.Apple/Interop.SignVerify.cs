@@ -15,14 +15,13 @@ internal static partial class Interop
         internal enum PAL_SignatureAlgorithm : uint
         {
             Unknown = 0,
-            DSA = 1,
             RsaPkcs1 = 2,
             RsaPss = 3,
             RsaRaw = 4,
             EC = 5,
         }
 
-        private static unsafe int AppleCryptoNative_SecKeyVerifySignature(
+        private static int AppleCryptoNative_SecKeyVerifySignature(
             SafeSecKeyRefHandle publicKey,
             ReadOnlySpan<byte> dataHash,
             ReadOnlySpan<byte> signature,
@@ -33,15 +32,19 @@ internal static partial class Interop
             fixed (byte* pDataHash = dataHash)
             fixed (byte* pSignature = signature)
             {
-                return AppleCryptoNative_SecKeyVerifySignature(
-                    publicKey,
-                    pDataHash,
-                    dataHash.Length,
-                    pSignature,
-                    signature.Length,
-                    hashAlgorithm,
-                    signatureAlgorithm,
-                    out pErrorOut);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    return AppleCryptoNative_SecKeyVerifySignature(
+                        publicKey,
+                        pDataHash,
+                        dataHash.Length,
+                        pSignature,
+                        signature.Length,
+                        hashAlgorithm,
+                        signatureAlgorithm,
+                        out pErrorOut);
+                }
             }
         }
 
@@ -56,7 +59,7 @@ internal static partial class Interop
             PAL_SignatureAlgorithm signatureAlgorithm,
             out SafeCFErrorHandle pErrorOut);
 
-        private static unsafe int AppleCryptoNative_SecKeyCreateSignature(
+        private static int AppleCryptoNative_SecKeyCreateSignature(
             SafeSecKeyRefHandle privateKey,
             ReadOnlySpan<byte> dataHash,
             PAL_HashAlgorithm hashAlgorithm,
@@ -66,14 +69,18 @@ internal static partial class Interop
         {
             fixed (byte* pDataHash = dataHash)
             {
-                return AppleCryptoNative_SecKeyCreateSignature(
-                    privateKey,
-                    pDataHash,
-                    dataHash.Length,
-                    hashAlgorithm,
-                    signatureAlgorithm,
-                    out pSignatureOut,
-                    out pErrorOut);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    return AppleCryptoNative_SecKeyCreateSignature(
+                        privateKey,
+                        pDataHash,
+                        dataHash.Length,
+                        hashAlgorithm,
+                        signatureAlgorithm,
+                        out pSignatureOut,
+                        out pErrorOut);
+                }
             }
         }
 

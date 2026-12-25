@@ -9,7 +9,6 @@ using Xunit;
 
 namespace System.Net.Tests
 {
-    [ActiveIssue("https://github.com/dotnet/runtime/issues/2391", TestRuntimes.Mono)]
     [ConditionalClass(typeof(PlatformDetection), nameof(PlatformDetection.IsNotWindowsNanoServer))] // httpsys component missing in Nano.
     public class WebSocketTests : IDisposable
     {
@@ -27,12 +26,6 @@ namespace System.Net.Tests
         [Fact]
         public async Task AcceptWebSocketAsync_NullSubProtocol_Succeeds()
         {
-            if (PlatformDetection.IsWindows7)
-            {
-                // Websockets is supported only from Windows 8+
-                return;
-            }
-
             UriBuilder uriBuilder = new UriBuilder(_factory.ListeningUrl);
             uriBuilder.Scheme = "ws";
 

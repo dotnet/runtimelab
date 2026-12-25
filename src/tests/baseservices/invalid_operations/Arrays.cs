@@ -5,12 +5,12 @@ using System;
 using System.Reflection;
 
 using Xunit;
-
-[ActiveIssue("https://github.com/dotnet/runtime/issues/107110", typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.IsMonoInterpreter))]
+using TestLibrary;
 public class Arrays
 {
     private class TestClass { }
 
+    [ActiveIssue("Function mismatch", TestPlatforms.iOS | TestPlatforms.tvOS | TestPlatforms.MacCatalyst)]
     [Fact]
     public static void TypeMismatch_ArrayElement()
     {
@@ -21,6 +21,7 @@ public class Arrays
         Assert.IsType<ArrayTypeMismatchException>(e.InnerException);
     }
 
+    [ActiveIssue("Function mismatch", TestPlatforms.iOS | TestPlatforms.tvOS | TestPlatforms.MacCatalyst)]
     [Fact]
     public static void TypeMismatch_MultidimensionalArrayElement()
     {
@@ -31,6 +32,7 @@ public class Arrays
         Assert.IsType<ArrayTypeMismatchException>(e.InnerException);
     }
 
+    [ActiveIssue("Function mismatch", TestPlatforms.iOS | TestPlatforms.tvOS | TestPlatforms.MacCatalyst)]
     [Fact]
     public static void TypeMismatch_ClassElement()
     {

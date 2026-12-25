@@ -5,6 +5,7 @@ using System.Buffers;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 #pragma warning disable IDE0060
 
@@ -14,11 +15,15 @@ namespace System
     {
         public NSLogStream(Encoding encoding) : base(encoding) { }
 
-        protected override unsafe void Print(ReadOnlySpan<char> line)
+        protected override void Print(ReadOnlySpan<char> line)
         {
             fixed (char* ptr = line)
             {
-                Interop.Sys.Log((byte*)ptr, line.Length * 2);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    Interop.Sys.Log((byte*)ptr, line.Length * 2);
+                }
             }
         }
     }
@@ -33,6 +38,12 @@ namespace System
         public static Stream OpenStandardOutput() => new NSLogStream(OutputEncoding);
 
         public static Stream OpenStandardError() => new NSLogStream(OutputEncoding);
+
+        public static SafeFileHandle OpenStandardInputHandle() => throw new PlatformNotSupportedException();
+
+        public static SafeFileHandle OpenStandardOutputHandle() => throw new PlatformNotSupportedException();
+
+        public static SafeFileHandle OpenStandardErrorHandle() => throw new PlatformNotSupportedException();
 
         public static Encoding InputEncoding => throw new PlatformNotSupportedException();
 

@@ -19,10 +19,6 @@ add_executable(
 
 %Defines%
 
-if(NOT %UseNativeAOTRuntime%)
-    include_directories("%MonoInclude%")
-endif()
-
 set_target_properties(%ProjectName% PROPERTIES
     MACOSX_BUNDLE TRUE
     MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist
@@ -61,6 +57,7 @@ target_link_libraries(
     %ProjectName%
     PRIVATE
     "-framework Foundation"
+    "-framework Network"
     "-framework Security"
     "-framework CryptoKit"
     "-framework UIKit"
@@ -76,7 +73,7 @@ target_link_libraries(
 )
 
 set_target_properties(
-    %ProjectName% 
+    %ProjectName%
     PROPERTIES LINK_FLAGS
     %EXTRA_LINKER_ARGS%
 )

@@ -10,6 +10,7 @@ internal static partial class Interop
 {
     internal static partial class BCrypt
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.BCrypt, StringMarshalling = StringMarshalling.Utf16)]
         private static unsafe partial NTSTATUS BCryptImportKeyPair(
             SafeBCryptAlgorithmHandle hAlgorithm,
@@ -20,24 +21,29 @@ internal static partial class Interop
             int cbInput,
             uint dwFlags);
 
-        internal static unsafe SafeBCryptKeyHandle BCryptImportKeyPair(
+        internal static SafeBCryptKeyHandle BCryptImportKeyPair(
             SafeBCryptAlgorithmHandle algorithm,
             string blobType,
-            ReadOnlySpan<byte> keyBlob)
+            ReadOnlySpan<byte> keyBlob,
+            BCryptImportKeyPairFlags flags = BCryptImportKeyPairFlags.None)
         {
             NTSTATUS status;
             SafeBCryptKeyHandle key;
 
             fixed (byte* pBlob = keyBlob)
             {
-                status = BCryptImportKeyPair(
-                    algorithm,
-                    IntPtr.Zero,
-                    blobType,
-                    out key,
-                    pBlob,
-                    keyBlob.Length,
-                    0);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    status = BCryptImportKeyPair(
+                        algorithm,
+                        IntPtr.Zero,
+                        blobType,
+                        out key,
+                        pBlob,
+                        keyBlob.Length,
+                        (uint)flags);
+                }
             }
 
             if (status != NTSTATUS.STATUS_SUCCESS)
@@ -47,6 +53,13 @@ internal static partial class Interop
             }
 
             return key;
+        }
+
+        [Flags]
+        internal enum BCryptImportKeyPairFlags : uint
+        {
+            None = 0x00000000,
+            BCRYPT_NO_KEY_VALIDATION = 0x00000008,
         }
     }
 }

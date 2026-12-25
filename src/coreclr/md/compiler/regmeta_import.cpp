@@ -27,18 +27,10 @@
 
 #include <metamodelrw.h>
 
-#define DEFINE_CUSTOM_NODUPCHECK    1
-#define DEFINE_CUSTOM_DUPCHECK      2
-#define SET_CUSTOM                  3
-
 #if defined(_DEBUG)
 #define LOGGING
 #endif
 #include <log.h>
-
-#ifdef _MSC_VER
-#pragma warning(disable: 4102)
-#endif
 
 //*****************************************************************************
 // determine if a token is valid or not
@@ -153,34 +145,12 @@ STDMETHODIMP RegMeta::EnumTypeDefs(
         // instantiating a new ENUM
         CMiniMdRW       *pMiniMd = &(m_pStgdb->m_MiniMd);
 
-        if (pMiniMd->HasDelete() &&
-            ((m_OptionValue.m_ImportOption & MDImportOptionAllTypeDefs) == 0))
-        {
-            IfFailGo( HENUMInternal::CreateDynamicArrayEnum( mdtTypeDef, &pEnum) );
-
-            // add all Types to the dynamic array if name is not _Delete
-            for (ULONG index = 2; index <= pMiniMd->getCountTypeDefs(); index ++ )
-            {
-                TypeDefRec *pRec;
-                IfFailGo(pMiniMd->GetTypeDefRecord(index, &pRec));
-                LPCSTR szTypeDefName;
-                IfFailGo(pMiniMd->getNameOfTypeDef(pRec, &szTypeDefName));
-                if (IsDeletedName(szTypeDefName))
-                {
-                    continue;
-                }
-                IfFailGo( HENUMInternal::AddElementToEnum(pEnum, TokenFromRid(index, mdtTypeDef) ) );
-            }
-        }
-        else
-        {
-            // create the enumerator
-            IfFailGo( HENUMInternal::CreateSimpleEnum(
-                mdtTypeDef,
-                2,
-                pMiniMd->getCountTypeDefs() + 1,
-                &pEnum) );
-        }
+        // create the enumerator
+        IfFailGo( HENUMInternal::CreateSimpleEnum(
+            mdtTypeDef,
+            2,
+            pMiniMd->getCountTypeDefs() + 1,
+            &pEnum) );
 
         // set the output parameter
         *ppmdEnum = pEnum;
@@ -577,7 +547,7 @@ STDMETHODIMP RegMeta::FindTypeDefByName(// S_OK or error.
 
     if (wzTypeDef == NULL)
         IfFailGo(E_INVALIDARG);
-    PREFIX_ASSUME(wzTypeDef != NULL);
+    _ASSERTE(wzTypeDef != NULL);
     LPSTR       szTypeDef;
     UTF8STR(wzTypeDef, szTypeDef);
     LPCSTR      szNamespace;
@@ -937,7 +907,7 @@ STDMETHODIMP RegMeta::FindTypeRef(      // S_OK or error.
     LOCKREAD();
 
     // Convert the  name to UTF8.
-    PREFIX_ASSUME(wzTypeName != NULL); // caller might pass NULL, but they'll AV.
+    _ASSERTE(wzTypeName != NULL); // caller might pass NULL, but they'll AV.
     UTF8STR(wzTypeName, szFullName);
     ns::SplitInline(szFullName, szNamespace, szName);
 

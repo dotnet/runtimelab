@@ -11,6 +11,7 @@ using System.Threading;
 
 using Internal.Metadata.NativeFormat;
 using Internal.NativeFormat;
+using Internal.Runtime;
 using Internal.Runtime.Augments;
 using Internal.Runtime.CompilerServices;
 using Internal.TypeSystem;
@@ -24,7 +25,7 @@ namespace Internal.Runtime.TypeLoader
         public override bool TryGetOwningTypeForMethodDictionary(IntPtr dictionary, out RuntimeTypeHandle owningType)
         {
             // PERF: computing NameAndSignature and the instantiation (that we discard) was useless
-            return TypeLoaderEnvironment.Instance.TryGetGenericMethodComponents(dictionary, out owningType, out _, out _);
+            return TypeLoaderEnvironment.Instance.TryGetGenericMethodComponents(dictionary, out owningType, out _, out _, out _);
         }
 
         public override TypeManagerHandle GetModuleForMetadataReader(MetadataReader reader)
@@ -37,30 +38,22 @@ namespace Internal.Runtime.TypeLoader
             return TypeLoaderEnvironment.Instance.TryGetConstructedGenericTypeForComponents(genericTypeDefinitionHandle, genericTypeArgumentHandles, out runtimeTypeHandle);
         }
 
+#if FEATURE_MULTITHREADING
         public override IntPtr GetThreadStaticGCDescForDynamicType(TypeManagerHandle typeManagerHandle, int index)
         {
             // We can use InstanceOrNull because we can't have a reference to a dynamic type without creating type loader first
             return TypeLoaderEnvironment.InstanceOrNull.GetThreadStaticGCDescForDynamicType(typeManagerHandle, (uint)index);
         }
+#endif
 
         public override IntPtr GenericLookupFromContextAndSignature(IntPtr context, IntPtr signature, out IntPtr auxResult)
         {
             return TypeLoaderEnvironment.Instance.GenericLookupFromContextAndSignature(context, signature, out auxResult);
         }
 
-        public override bool GetRuntimeMethodHandleComponents(RuntimeMethodHandle runtimeMethodHandle, out RuntimeTypeHandle declaringTypeHandle, out MethodNameAndSignature nameAndSignature, out RuntimeTypeHandle[] genericMethodArgs)
+        public override RuntimeMethodHandle GetRuntimeMethodHandleForComponents(RuntimeTypeHandle declaringTypeHandle, MethodHandle handle, RuntimeTypeHandle[] genericMethodArgs)
         {
-            return TypeLoaderEnvironment.Instance.TryGetRuntimeMethodHandleComponents(runtimeMethodHandle, out declaringTypeHandle, out nameAndSignature, out genericMethodArgs);
-        }
-
-        public override RuntimeMethodHandle GetRuntimeMethodHandleForComponents(RuntimeTypeHandle declaringTypeHandle, string methodName, RuntimeSignature methodSignature, RuntimeTypeHandle[] genericMethodArgs)
-        {
-            return TypeLoaderEnvironment.Instance.GetRuntimeMethodHandleForComponents(declaringTypeHandle, methodName, methodSignature, genericMethodArgs);
-        }
-
-        public override bool CompareMethodSignatures(RuntimeSignature signature1, RuntimeSignature signature2)
-        {
-            return TypeLoaderEnvironment.Instance.CompareMethodSignatures(signature1, signature2);
+            return TypeLoaderEnvironment.Instance.GetRuntimeMethodHandleForComponents(declaringTypeHandle, handle, genericMethodArgs);
         }
 
         public override IntPtr TryGetDefaultConstructorForType(RuntimeTypeHandle runtimeTypeHandle)
@@ -68,19 +61,17 @@ namespace Internal.Runtime.TypeLoader
             return TypeLoaderEnvironment.Instance.TryGetDefaultConstructorForType(runtimeTypeHandle);
         }
 
-        public override IntPtr ResolveGenericVirtualMethodTarget(RuntimeTypeHandle targetTypeHandle, RuntimeMethodHandle declMethod)
+        public override unsafe IntPtr ResolveGenericVirtualMethodTarget(RuntimeTypeHandle targetTypeHandle, RuntimeTypeHandle declaringTypeHandle, MethodHandle methodHandle, bool isAsyncVariant, void* methodInstantiation, bool isMethodInstantiationDataRelative)
         {
-            return TypeLoaderEnvironment.Instance.ResolveGenericVirtualMethodTarget(targetTypeHandle, declMethod);
+            if (TypeLoaderEnvironment.GenericVirtualMethodsPresent())
+                return TypeLoaderEnvironment.Instance.ResolveGenericVirtualMethodTarget(targetTypeHandle, declaringTypeHandle, methodHandle, isAsyncVariant, methodInstantiation, isMethodInstantiationDataRelative);
+
+            return 0;
         }
 
-        public override bool GetRuntimeFieldHandleComponents(RuntimeFieldHandle runtimeFieldHandle, out RuntimeTypeHandle declaringTypeHandle, out string fieldName)
+        public override RuntimeFieldHandle GetRuntimeFieldHandleForComponents(RuntimeTypeHandle declaringTypeHandle, FieldHandle handle)
         {
-            return TypeLoaderEnvironment.Instance.TryGetRuntimeFieldHandleComponents(runtimeFieldHandle, out declaringTypeHandle, out fieldName);
-        }
-
-        public override RuntimeFieldHandle GetRuntimeFieldHandleForComponents(RuntimeTypeHandle declaringTypeHandle, string fieldName)
-        {
-            return TypeLoaderEnvironment.Instance.GetRuntimeFieldHandleForComponents(declaringTypeHandle, fieldName);
+            return TypeLoaderEnvironment.Instance.GetRuntimeFieldHandleForComponents(declaringTypeHandle, handle);
         }
 
         public override IntPtr ConvertUnboxingFunctionPointerToUnderlyingNonUnboxingPointer(IntPtr unboxingFunctionPointer, RuntimeTypeHandle declaringType)
@@ -96,18 +87,6 @@ namespace Internal.Runtime.TypeLoader
         public override bool TryGetArrayTypeForElementType(RuntimeTypeHandle elementTypeHandle, bool isMdArray, int rank, out RuntimeTypeHandle arrayTypeHandle)
         {
             return TypeLoaderEnvironment.Instance.TryGetArrayTypeForElementType(elementTypeHandle, isMdArray, rank, out arrayTypeHandle);
-        }
-    }
-
-    public static class RuntimeSignatureExtensions
-    {
-        public static IntPtr NativeLayoutSignature(this RuntimeSignature signature)
-        {
-            if (!signature.IsNativeLayoutSignature)
-                Environment.FailFast("Not a valid native layout signature");
-
-            NativeReader reader = TypeLoaderEnvironment.GetNativeLayoutInfoReader(signature);
-            return reader.OffsetToAddress(signature.NativeLayoutOffset);
         }
     }
 
@@ -137,6 +116,10 @@ namespace Internal.Runtime.TypeLoader
         // small enough in size (which is the case today).
         [ThreadStatic]
         private static LowLevelDictionary<TypeManagerHandle, NativeReader> t_moduleNativeReaders;
+
+        [Intrinsic]
+        [AnalysisCharacteristic]
+        internal static extern bool GenericVirtualMethodsPresent();
 
         // Eager initialization called from LibraryInitializer for the assembly.
         internal static void Initialize()
@@ -208,67 +191,6 @@ namespace Internal.Runtime.TypeLoader
             // Returned type has to have a valid type handle value
             Debug.Assert(!type.RuntimeTypeHandle.IsNull());
             return !type.RuntimeTypeHandle.IsNull();
-        }
-
-        //
-        // Parse a native layout signature pointed to by "signature" in the executable image, optionally using
-        // "typeArgs" and "methodArgs" for generic type parameter substitution.  The first field in "signature"
-        // must be an encoded type but any data beyond that is user-defined and returned in "remainingSignature"
-        //
-        internal bool GetTypeFromSignatureAndContext(RuntimeSignature signature, RuntimeTypeHandle[] typeArgs, RuntimeTypeHandle[] methodArgs, out RuntimeTypeHandle createdType, out RuntimeSignature remainingSignature)
-        {
-            NativeReader reader = GetNativeLayoutInfoReader(signature);
-            NativeParser parser = new NativeParser(reader, signature.NativeLayoutOffset);
-
-            bool result = GetTypeFromSignatureAndContext(ref parser, new TypeManagerHandle(signature.ModuleHandle), typeArgs, methodArgs, out createdType);
-
-            remainingSignature = RuntimeSignature.CreateFromNativeLayoutSignature(signature, parser.Offset);
-
-            return result;
-        }
-
-        internal bool GetTypeFromSignatureAndContext(ref NativeParser parser, TypeManagerHandle moduleHandle, RuntimeTypeHandle[] typeArgs, RuntimeTypeHandle[] methodArgs, out RuntimeTypeHandle createdType)
-        {
-            createdType = default(RuntimeTypeHandle);
-            TypeSystemContext context = TypeSystemContextFactory.Create();
-
-            TypeDesc parsedType = TryParseNativeSignatureWorker(context, moduleHandle, ref parser, typeArgs, methodArgs, false) as TypeDesc;
-            if (parsedType == null)
-                return false;
-
-            if (!EnsureTypeHandleForType(parsedType))
-                return false;
-
-            createdType = parsedType.RuntimeTypeHandle;
-
-            TypeSystemContextFactory.Recycle(context);
-            return true;
-        }
-
-        //
-        // Parse a native layout signature pointed to by "signature" in the executable image, optionally using
-        // "typeArgs" and "methodArgs" for generic type parameter substitution.  The first field in "signature"
-        // must be an encoded method but any data beyond that is user-defined and returned in "remainingSignature"
-        //
-        public MethodDesc GetMethodFromSignatureAndContext(TypeSystemContext context, RuntimeSignature signature, RuntimeTypeHandle[] typeArgs, RuntimeTypeHandle[] methodArgs, out RuntimeSignature remainingSignature)
-        {
-            NativeReader reader = GetNativeLayoutInfoReader(signature);
-            NativeParser parser = new NativeParser(reader, signature.NativeLayoutOffset);
-
-            MethodDesc result = TryParseNativeSignatureWorker(context, new TypeManagerHandle(signature.ModuleHandle), ref parser, typeArgs, methodArgs, true) as MethodDesc;
-
-            remainingSignature = RuntimeSignature.CreateFromNativeLayoutSignature(signature, parser.Offset);
-
-            return result;
-        }
-
-        //
-        // Returns the native layout info reader
-        //
-        internal static unsafe NativeReader GetNativeLayoutInfoReader(RuntimeSignature signature)
-        {
-            Debug.Assert(signature.IsNativeLayoutSignature);
-            return GetNativeLayoutInfoReader(new TypeManagerHandle(signature.ModuleHandle));
         }
 
         //
@@ -360,12 +282,6 @@ namespace Internal.Runtime.TypeLoader
 
             using (_typeLoaderLock.EnterScope())
             {
-                if (isMdArray && (rank < MDArray.MinRank) && (rank > MDArray.MaxRank))
-                {
-                    arrayTypeHandle = default(RuntimeTypeHandle);
-                    return false;
-                }
-
                 if (TypeSystemContext.GetArrayTypesCache(isMdArray, rank).TryGetValue(elementTypeHandle, out arrayTypeHandle))
                     return true;
 
@@ -376,12 +292,6 @@ namespace Internal.Runtime.TypeLoader
         // Looks up an array RuntimeTypeHandle given an element's RuntimeTypeHandle and rank. A rank of -1 indicates SzArray
         internal static bool TryGetArrayTypeForElementType_LookupOnly(RuntimeTypeHandle elementTypeHandle, bool isMdArray, int rank, out RuntimeTypeHandle arrayTypeHandle)
         {
-            if (isMdArray && (rank < MDArray.MinRank) && (rank > MDArray.MaxRank))
-            {
-                arrayTypeHandle = default(RuntimeTypeHandle);
-                return false;
-            }
-
             if (TypeSystemContext.GetArrayTypesCache(isMdArray, rank).TryGetValue(elementTypeHandle, out arrayTypeHandle))
                 return true;
 
@@ -453,31 +363,14 @@ namespace Internal.Runtime.TypeLoader
             return false;
         }
 
-        public int GetCanonicalHashCode(RuntimeTypeHandle typeHandle, CanonicalFormKind kind)
+        public int GetCanonicalHashCode(RuntimeTypeHandle typeHandle)
         {
             TypeSystemContext context = TypeSystemContextFactory.Create();
             TypeDesc type = context.ResolveRuntimeTypeHandle(typeHandle);
-            int hashCode = type.ConvertToCanonForm(kind).GetHashCode();
+            int hashCode = type.ConvertToCanonForm(CanonicalFormKind.Specific).GetHashCode();
             TypeSystemContextFactory.Recycle(context);
 
             return hashCode;
-        }
-
-        private static object TryParseNativeSignatureWorker(TypeSystemContext typeSystemContext, TypeManagerHandle moduleHandle, ref NativeParser parser, RuntimeTypeHandle[] typeGenericArgumentHandles, RuntimeTypeHandle[] methodGenericArgumentHandles, bool isMethodSignature)
-        {
-            Instantiation typeGenericArguments = typeSystemContext.ResolveRuntimeTypeHandles(typeGenericArgumentHandles ?? Array.Empty<RuntimeTypeHandle>());
-            Instantiation methodGenericArguments = typeSystemContext.ResolveRuntimeTypeHandles(methodGenericArgumentHandles ?? Array.Empty<RuntimeTypeHandle>());
-
-            NativeLayoutInfoLoadContext nativeLayoutContext = new NativeLayoutInfoLoadContext();
-            nativeLayoutContext._module = ModuleList.Instance.GetModuleInfoByHandle(moduleHandle);
-            nativeLayoutContext._typeSystemContext = typeSystemContext;
-            nativeLayoutContext._typeArgumentHandles = typeGenericArguments;
-            nativeLayoutContext._methodArgumentHandles = methodGenericArguments;
-
-            if (isMethodSignature)
-                return nativeLayoutContext.GetMethod(ref parser);
-            else
-                return nativeLayoutContext.GetType(ref parser);
         }
 
         public bool TryGetGenericMethodDictionaryForComponents(RuntimeTypeHandle declaringTypeHandle, RuntimeTypeHandle[] genericMethodArgHandles, MethodNameAndSignature nameAndSignature, out IntPtr methodDictionary)
@@ -485,9 +378,9 @@ namespace Internal.Runtime.TypeLoader
             TypeSystemContext context = TypeSystemContextFactory.Create();
 
             DefType declaringType = (DefType)context.ResolveRuntimeTypeHandle(declaringTypeHandle);
-            InstantiatedMethod methodBeingLoaded = (InstantiatedMethod)context.ResolveGenericMethodInstantiation(false, declaringType, nameAndSignature, context.ResolveRuntimeTypeHandles(genericMethodArgHandles));
+            InstantiatedMethod methodBeingLoaded = (InstantiatedMethod)context.ResolveGenericMethodInstantiation(false, asyncVariant: false, returnDroppingAsyncThunk: false, declaringType, nameAndSignature, context.ResolveRuntimeTypeHandles(genericMethodArgHandles));
 
-            if (TryLookupGenericMethodDictionary(new MethodDescBasedGenericMethodLookup(methodBeingLoaded), out methodDictionary))
+            if (TryLookupGenericMethodDictionary(new GenericMethodLookupData(methodBeingLoaded), out methodDictionary))
             {
                 TypeSystemContextFactory.Recycle(context);
                 return true;
@@ -505,7 +398,7 @@ namespace Internal.Runtime.TypeLoader
             }
         }
 
-        public bool CanInstantiationsShareCode(RuntimeTypeHandle[] genericArgHandles1, RuntimeTypeHandle[] genericArgHandles2, CanonicalFormKind kind)
+        public bool CanInstantiationsShareCode(RuntimeTypeHandle[] genericArgHandles1, RuntimeTypeHandle[] genericArgHandles2)
         {
             if (genericArgHandles1.Length != genericArgHandles2.Length)
                 return false;
@@ -519,7 +412,7 @@ namespace Internal.Runtime.TypeLoader
                 TypeDesc genericArg1 = context.ResolveRuntimeTypeHandle(genericArgHandles1[i]);
                 TypeDesc genericArg2 = context.ResolveRuntimeTypeHandle(genericArgHandles2[i]);
 
-                if (context.ConvertToCanon(genericArg1, kind) != context.ConvertToCanon(genericArg2, kind))
+                if (context.ConvertToCanon(genericArg1, CanonicalFormKind.Specific) != context.ConvertToCanon(genericArg2, CanonicalFormKind.Specific))
                 {
                     match = false;
                     break;
@@ -552,12 +445,6 @@ namespace Internal.Runtime.TypeLoader
             return externalReferencesLookup.InitializeNativeReferences(module);
         }
 
-        public static unsafe bool TryGetTargetOfUnboxingAndInstantiatingStub(IntPtr maybeInstantiatingAndUnboxingStub, out IntPtr targetMethod)
-        {
-            targetMethod = RuntimeAugments.GetTargetOfUnboxingAndInstantiatingStub(maybeInstantiatingAndUnboxingStub);
-            return (targetMethod != IntPtr.Zero);
-        }
-
         public static IntPtr ConvertUnboxingFunctionPointerToUnderlyingNonUnboxingPointer(IntPtr unboxingFunctionPointer, RuntimeTypeHandle declaringType)
         {
             if (FunctionPointerOps.IsGenericMethodPointer(unboxingFunctionPointer))
@@ -566,27 +453,19 @@ namespace Internal.Runtime.TypeLoader
                 unsafe
                 {
                     GenericMethodDescriptor* functionPointerDescriptor = FunctionPointerOps.ConvertToGenericDescriptor(unboxingFunctionPointer);
-                    IntPtr nonUnboxingTarget = RuntimeAugments.GetCodeTarget(functionPointerDescriptor->MethodFunctionPointer);
+                    IntPtr nonUnboxingTarget = RuntimeAugments.GetTargetOfWrapperStub(functionPointerDescriptor->MethodFunctionPointer, includeInstantiatingStubs: false);
                     Debug.Assert(nonUnboxingTarget != functionPointerDescriptor->MethodFunctionPointer);
-                    Debug.Assert(nonUnboxingTarget == RuntimeAugments.GetCodeTarget(nonUnboxingTarget));
+                    Debug.Assert(nonUnboxingTarget == RuntimeAugments.GetTargetOfWrapperStub(nonUnboxingTarget, includeInstantiatingStubs: false));
                     return FunctionPointerOps.GetGenericMethodFunctionPointer(nonUnboxingTarget, functionPointerDescriptor->InstantiationArgument);
                 }
             }
 
-            // GetCodeTarget will look through simple unboxing stubs (ones that consist of adjusting the this pointer and then
-            // jumping to the target.
-            IntPtr exactTarget = RuntimeAugments.GetCodeTarget(unboxingFunctionPointer);
-            if (RuntimeAugments.IsGenericType(declaringType))
+            IntPtr exactTarget = RuntimeAugments.GetTargetOfWrapperStub(unboxingFunctionPointer,
+                includeInstantiatingStubs: RuntimeAugments.IsGenericType(declaringType), out bool isInstantiatingStub);
+            if (isInstantiatingStub)
             {
-                IntPtr fatFunctionPointerTarget;
-
-                // This check looks for unboxing and instantiating stubs generated via the compiler backend
-                if (TypeLoaderEnvironment.TryGetTargetOfUnboxingAndInstantiatingStub(exactTarget, out fatFunctionPointerTarget))
-                {
-                    // If this is an unboxing and instantiating stub, use separate table, find target, and create fat function pointer
-                    exactTarget = FunctionPointerOps.GetGenericMethodFunctionPointer(fatFunctionPointerTarget,
-                                                                                        declaringType.ToIntPtr());
-                }
+                // Instantiating unboxing stubs supply the declaring type as the generic context.
+                exactTarget = FunctionPointerOps.GetGenericMethodFunctionPointer(exactTarget, declaringType.ToIntPtr());
             }
 
             return exactTarget;

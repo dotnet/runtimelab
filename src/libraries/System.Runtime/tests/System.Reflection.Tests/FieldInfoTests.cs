@@ -99,10 +99,25 @@ namespace System.Reflection.Tests
         public void GetValue(Type type, string name, object obj, object expected)
         {
             FieldInfo fieldInfo = GetField(type, name);
-            Assert.Equal(expected, fieldInfo.GetValue(obj));
+            object actual = fieldInfo.GetValue(obj);
+            Assert.Equal(expected, actual);
+            AssertPointerMatches(expected, actual);
 
             // Perform a second time to rule out cases of slow-path vs. fast-path.
-            Assert.Equal(expected, fieldInfo.GetValue(obj));
+            actual = fieldInfo.GetValue(obj);
+            Assert.Equal(expected, actual);
+            AssertPointerMatches(expected, actual);
+        }
+
+        private static unsafe void AssertPointerMatches(object expected, object actual)
+        {
+            // Pointer.Equals compares only the address, so the type is checked here.
+            if (expected is Pointer expectedPointer)
+            {
+                Pointer actualPointer = Assert.IsType<Pointer>(actual);
+                Assert.Equal(expectedPointer.PointerType, actualPointer.PointerType);
+                Assert.Equal((IntPtr)expectedPointer.Value, (IntPtr)actualPointer.Value);
+            }
         }
 
         public static IEnumerable<object[]> GetValue_TestData_WithFunctionPointers()
@@ -145,6 +160,20 @@ namespace System.Reflection.Tests
                 object value = fieldInfo.GetValue(null);
                 Assert.Equal(valueArray, MemoryMarshal.CreateReadOnlySpan(ref Unsafe.As<object, RawData>(ref value).Data, valueArray.Length));
             }
+        }
+
+        [Fact]
+        public void GetValue_EnumLiteralFieldOnOpenGenericType_ReturnsUnderlyingValue()
+        {
+            // An enum nested in a generic type definition is an open generic type, so its constants
+            // can't be boxed as the enum and are returned as the underlying type instead.
+            Type openEnumType = typeof(FI_GenericEnumContainer<>.FI_NestedEnum);
+            Assert.True(openEnumType.ContainsGenericParameters);
+
+            FieldInfo fieldInfo = GetField(openEnumType, nameof(FI_GenericEnumContainer<int>.FI_NestedEnum.One));
+            object value = fieldInfo.GetValue(null);
+
+            Assert.Equal((byte)1, Assert.IsType<byte>(value));
         }
 
         [Fact]
@@ -305,7 +334,6 @@ namespace System.Reflection.Tests
         }
 
         [Theory]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/97829", TestRuntimes.Mono)]
         [MemberData(nameof(SetValue_Invalid_TestData))]
         public void SetValue_Invalid(Type type, string name, object obj, object value, Type exceptionType)
         {
@@ -331,6 +359,27 @@ namespace System.Reflection.Tests
         {
             FieldInfo fieldInfo = GetField(typeof(FieldInfoTests), nameof(FieldInfoTests.stringField));
             Assert.NotEqual(0, fieldInfo.GetHashCode());
+        }
+
+        [Fact]
+        public void GetHashCode_MultipleSubClasses_ShouldBeUnique()
+        {
+            var numberOfCollisions = 0;
+            var hashset = new HashSet<int>();
+
+            foreach (var type in new Type[] { typeof(FI_FieldArray), typeof(FI_FieldArraySubClassA), typeof(FI_FieldArraySubClassB), typeof(FI_FieldArraySubClassC) })
+            {
+                foreach (var fieldInfo in type.GetFields())
+                {
+                    if (!hashset.Add(fieldInfo.GetHashCode()))
+                    {
+                        numberOfCollisions++;
+                    }
+                }
+            }
+
+            // If intermittent failures are observed, it's acceptable to relax the assertion to allow some collisions.
+            Assert.Equal(0, numberOfCollisions);
         }
 
         [Theory]
@@ -736,8 +785,16 @@ namespace System.Reflection.Tests
             public int[] intArray;
             public object[] objectArray;
         }
+        public class FI_FieldArraySubClassA : FI_FieldArray { }
+        public class FI_FieldArraySubClassB : FI_FieldArray { }
+        public class FI_FieldArraySubClassC : FI_FieldArray { }
 
         public class FI_GenericClass<T> { public FI_GenericClass() { } }
+
+        public class FI_GenericEnumContainer<T>
+        {
+            public enum FI_NestedEnum : byte { Zero = 0, One = 1 }
+        }
 
         public class FI_GenericClassField<T>
         {
@@ -777,7 +834,7 @@ namespace System.Reflection.Tests
         [InlineData(long.MaxValue)]
         [InlineData(byte.MaxValue)]
         [InlineData(null)]
-        public static void SetValueDirect_GetValueDirectRoundDataTest(object value)
+        public static void SetValueDirect_GetValueDirectRoundDataTest(object? value)
         {
             FieldData testField = new FieldData { inner = new Inner() { field = -1 } };
             FieldInfo innerFieldInfo = typeof(FieldData).GetField(nameof(FieldData.inner));
@@ -868,7 +925,9 @@ namespace System.Reflection.Tests
 
         private class RawData
         {
+            #pragma warning disable CS0649 // Field is never assigned to, and will always have its default value null
             public byte Data;
+            #pragma warning restore CS0649
         }
     }
 }

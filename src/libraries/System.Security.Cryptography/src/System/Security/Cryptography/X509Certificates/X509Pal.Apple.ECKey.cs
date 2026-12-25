@@ -7,16 +7,16 @@ namespace System.Security.Cryptography.X509Certificates
 {
     internal partial class X509Pal
     {
-        private sealed partial class AppleX509Pal : ManagedX509ExtensionProcessor, IX509Pal
+        private sealed partial class AppleX509Pal : IX509Pal
         {
             public ECDsa DecodeECDsaPublicKey(ICertificatePal? certificatePal)
             {
-                return new ECDsaImplementation.ECDsaSecurityTransforms(DecodeECPublicKey(certificatePal));
+                return new ECDsaImplementation.ECDsaAppleCrypto(DecodeECPublicKey(certificatePal));
             }
 
             public ECDiffieHellman DecodeECDiffieHellmanPublicKey(ICertificatePal? certificatePal)
             {
-                return new ECDiffieHellmanImplementation.ECDiffieHellmanSecurityTransforms(DecodeECPublicKey(certificatePal));
+                return new ECDiffieHellmanImplementation.ECDiffieHellmanAppleCrypto(DecodeECPublicKey(certificatePal));
             }
 
             private static SafeSecKeyRefHandle DecodeECPublicKey(ICertificatePal? certificatePal)
@@ -44,10 +44,14 @@ namespace System.Security.Cryptography.X509Certificates
                 // implementation will need to be adjusted to handle these values. Second, we deliberately
                 // return 0 from the native code to prevent hitting buggy API implementations in Apple code
                 // later.
-                if (Interop.AppleCrypto.EccGetKeySizeInBits(key) == 0)
+                // SAFETY: To be audited
+                unsafe
                 {
-                    key.Dispose();
-                    throw Interop.AppleCrypto.CreateExceptionForOSStatus(errSecUnsupportedKeySize);
+                    if (Interop.AppleCrypto.EccGetKeySizeInBits(key) == 0)
+                    {
+                        key.Dispose();
+                        throw Interop.AppleCrypto.CreateExceptionForOSStatus(errSecUnsupportedKeySize);
+                    }
                 }
 
                 return key;

@@ -9,7 +9,8 @@ internal static partial class Interop
 {
     internal static partial class BCrypt
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.BCrypt)]
-        internal static partial NTSTATUS BCryptDestroyKey(IntPtr hKey);
+        internal static unsafe partial NTSTATUS BCryptDestroyKey(IntPtr hKey);
     }
 }

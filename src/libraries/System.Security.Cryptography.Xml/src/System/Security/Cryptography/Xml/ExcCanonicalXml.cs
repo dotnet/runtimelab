@@ -14,23 +14,26 @@ namespace System.Security.Cryptography.Xml
 
         internal ExcCanonicalXml(Stream inputStream, bool includeComments, string inclusiveNamespacesPrefixList, XmlResolver resolver, string strBaseUri)
         {
-            if (inputStream is null)
-            {
-                throw new ArgumentNullException(nameof(inputStream));
-            }
+            ArgumentNullException.ThrowIfNull(inputStream);
 
             _c14nDoc = new CanonicalXmlDocument(true, includeComments);
             _c14nDoc.XmlResolver = resolver;
-            _c14nDoc.Load(Utils.PreProcessStreamInput(inputStream, resolver, strBaseUri));
+            long maxDepth = LocalAppContextSwitches.CryptoXmlMaxInputDocumentDepth;
+            if (maxDepth > 0)
+            {
+                Utils.LoadXmlDocumentWithMaxDepthCheck(_c14nDoc, Utils.PreProcessStreamInput(inputStream, resolver, strBaseUri), maxDepth);
+            }
+            else
+            {
+                _c14nDoc.Load(Utils.PreProcessStreamInput(inputStream, resolver, strBaseUri));
+            }
+
             _ancMgr = new ExcAncestralNamespaceContextManager(inclusiveNamespacesPrefixList);
         }
 
         internal ExcCanonicalXml(XmlDocument document, bool includeComments, string inclusiveNamespacesPrefixList, XmlResolver resolver)
         {
-            if (document is null)
-            {
-                throw new ArgumentNullException(nameof(document));
-            }
+            ArgumentNullException.ThrowIfNull(document);
 
             _c14nDoc = new CanonicalXmlDocument(true, includeComments);
             _c14nDoc.XmlResolver = resolver;
@@ -40,10 +43,7 @@ namespace System.Security.Cryptography.Xml
 
         internal ExcCanonicalXml(XmlNodeList nodeList, bool includeComments, string inclusiveNamespacesPrefixList, XmlResolver resolver)
         {
-            if (nodeList is null)
-            {
-                throw new ArgumentNullException(nameof(nodeList));
-            }
+            ArgumentNullException.ThrowIfNull(nodeList);
 
             XmlDocument? doc = Utils.GetOwnerDocument(nodeList);
             if (doc == null)

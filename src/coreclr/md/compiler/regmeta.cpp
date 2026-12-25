@@ -21,24 +21,16 @@
 #include "posterror.h"
 #include "stgio.h"
 #include "sstring.h"
+#include <minipal/guid.h>
 
 #include "mdinternalrw.h"
 
-
 #include <metamodelrw.h>
-
-#define DEFINE_CUSTOM_NODUPCHECK    1
-#define DEFINE_CUSTOM_DUPCHECK      2
-#define SET_CUSTOM                  3
 
 #if defined(_DEBUG)
 #define LOGGING
 #endif
 #include <log.h>
-
-#ifdef _MSC_VER
-#pragma warning(disable: 4102)
-#endif
 
 RegMeta::RegMeta() :
     m_pStgdb(0),
@@ -48,8 +40,8 @@ RegMeta::RegMeta() :
 #ifdef FEATURE_METADATA_INTERNAL_APIS
     m_pInternalImport(NULL),
 #endif
-    m_pSemReadWrite(NULL),
-    m_fOwnSem(false),
+    m_pReadWriteLock(NULL),
+    m_fOwnLock(false),
     m_bRemap(false),
     m_bSaveOptimized(false),
     m_hasOptimizedRefToDef(false),
@@ -62,10 +54,8 @@ RegMeta::RegMeta() :
     m_cRef(0),
 	m_pFreeThreadedMarshaler(NULL),
     m_bCached(false),
-    m_trLanguageType(0),
     m_SetAPICaller(EXTERNAL_CALLER),
     m_ModuleType(ValidatorModuleTypeInvalid),
-    m_bKeepKnownCa(false),
     m_ReorderingOptions(NoReordering)
 #ifdef FEATURE_METADATA_RELEASE_MEMORY_ON_REOPEN
     , m_safeToDeleteStgdb(true)
@@ -78,8 +68,6 @@ RegMeta::RegMeta() :
     {
         _ASSERTE(!"RegMeta()");
     }
-    if (CLRConfig::GetConfigValue(CLRConfig::INTERNAL_MD_KeepKnownCA))
-        m_bKeepKnownCa = true;
 #endif // _DEBUG
 
 } // RegMeta::RegMeta()
@@ -107,7 +95,7 @@ RegMeta::~RegMeta()
             {   // Do nothing on error
             }
             m_pInternalImport = NULL;
-            m_fOwnSem = false;
+            m_fOwnLock = false;
         }
 #endif //FEATURE_METADATA_INTERNAL_APIS
 
@@ -120,8 +108,8 @@ RegMeta::~RegMeta()
         m_pFreeThreadedMarshaler = NULL;
     }
 
-    if (m_pSemReadWrite && m_fOwnSem)
-        delete m_pSemReadWrite;
+    if (m_pReadWriteLock && m_fOwnLock)
+        DestroyMDReadWriteLock(m_pReadWriteLock);
 
     // If this RegMeta is a wrapper on an external StgDB, release it.
     if (IsOfExternalStgDB(m_OpenFlags))
@@ -246,7 +234,7 @@ RegMeta::CreateNewMD()
     ModuleRec *pModule;
     GUID       mvid;
     IfFailGo(m_pStgdb->m_MiniMd.AddModuleRecord(&pModule, &iRecord));
-    IfFailGo(CoCreateGuid(&mvid));
+    IfFailGo(minipal_guid_v4_create(&mvid) ? S_OK : E_FAIL);
     IfFailGo(m_pStgdb->m_MiniMd.PutGuid(TBL_Module, ModuleRec::COL_Mvid, pModule, mvid));
 
     // Add the dummy module typedef which we are using to parent global items.
@@ -258,64 +246,16 @@ RegMeta::CreateNewMD()
 
     if (IsThreadSafetyOn())
     {
-        m_pSemReadWrite = new (nothrow) UTSemReadWrite();
-        IfNullGo(m_pSemReadWrite);
-        IfFailGo(m_pSemReadWrite->Init());
-        m_fOwnSem = true;
+        IfFailGo(CreateMDReadWriteLock(&m_pReadWriteLock));
+        m_fOwnLock = true;
 
-        INDEBUG(m_pStgdb->m_MiniMd.Debug_SetLock(m_pSemReadWrite);)
+        INDEBUG(m_pStgdb->m_MiniMd.Debug_EnableLockCheck();)
     }
 
 ErrExit:
     return hr;
 } // RegMeta::CreateNewMD
 
-#ifdef FEATURE_METADATA_EMIT_PORTABLE_PDB
-//*****************************************************************************
-// Create new stgdb for portable pdb
-//*****************************************************************************
-__checkReturn
-HRESULT
-RegMeta::CreateNewPortablePdbMD()
-{
-    HRESULT hr = NOERROR;
-    // TODO: move the constant to a better location
-    static const char* PDB_VERSION = "PDB v1.0";
-    size_t len = strlen(PDB_VERSION) + 1;
-
-    m_OpenFlags = ofWrite;
-
-    // Allocate our m_pStgdb.
-    _ASSERTE(m_pStgdb == NULL);
-    IfNullGo(m_pStgdb = new (nothrow) CLiteWeightStgdbRW);
-
-    // Initialize the new, empty database.
-
-    // First tell the new database what sort of metadata to create
-    m_pStgdb->m_MiniMd.m_OptionValue.m_MetadataVersion = m_OptionValue.m_MetadataVersion;
-    m_pStgdb->m_MiniMd.m_OptionValue.m_InitialSize = m_OptionValue.m_InitialSize;
-    IfFailGo(m_pStgdb->InitNew());
-
-    // Set up the pdb version
-    m_OptionValue.m_RuntimeVersion = new char[len];
-    strcpy_s(m_OptionValue.m_RuntimeVersion, len, PDB_VERSION);
-
-    IfFailGo(m_pStgdb->m_MiniMd.SetOption(&m_OptionValue));
-
-    if (IsThreadSafetyOn())
-    {
-        m_pSemReadWrite = new (nothrow) UTSemReadWrite();
-        IfNullGo(m_pSemReadWrite);
-        IfFailGo(m_pSemReadWrite->Init());
-        m_fOwnSem = true;
-
-        INDEBUG(m_pStgdb->m_MiniMd.Debug_SetLock(m_pSemReadWrite);)
-    }
-
-ErrExit:
-    return hr;
-} // RegMeta::CreateNewPortablePdbMD
-#endif // FEATURE_METADATA_EMIT_PORTABLE_PDB
 
 #endif //FEATURE_METADATA_EMIT
 
@@ -361,12 +301,13 @@ HRESULT RegMeta::OpenExistingMD(
 
     if (IsThreadSafetyOn())
     {
-        m_pSemReadWrite = new (nothrow) UTSemReadWrite();
-        IfNullGo(m_pSemReadWrite);
-        IfFailGo(m_pSemReadWrite->Init());
-        m_fOwnSem = true;
+        if (m_pReadWriteLock == NULL)
+        {
+            IfFailGo(CreateMDReadWriteLock(&m_pReadWriteLock));
+            m_fOwnLock = true;
+        }
 
-        INDEBUG(m_pStgdb->m_MiniMd.Debug_SetLock(m_pSemReadWrite);)
+        INDEBUG(m_pStgdb->m_MiniMd.Debug_EnableLockCheck();)
     }
 
     if (!IsOfReOpen(dwOpenFlags))
@@ -380,60 +321,6 @@ ErrExit:
 
     return hr;
 } //RegMeta::OpenExistingMD
-
-#ifdef FEATURE_METADATA_CUSTOM_DATA_SOURCE
-HRESULT RegMeta::OpenExistingMD(
-    IMDCustomDataSource* pDataSource,   // Name of database.
-    ULONG       dwOpenFlags)                // Flags to control open.
-{
-    HRESULT     hr = NOERROR;
-
-    m_OpenFlags = dwOpenFlags;
-
-    if (!IsOfReOpen(dwOpenFlags))
-    {
-        // Allocate our m_pStgdb, if we should.
-        _ASSERTE(m_pStgdb == NULL);
-        IfNullGo(m_pStgdb = new (nothrow)CLiteWeightStgdbRW);
-    }
-
-    IfFailGo(m_pStgdb->OpenForRead(
-        pDataSource,
-        m_OpenFlags));
-
-    if (m_pStgdb->m_MiniMd.m_Schema.m_major == METAMODEL_MAJOR_VER_V1_0 &&
-        m_pStgdb->m_MiniMd.m_Schema.m_minor == METAMODEL_MINOR_VER_V1_0)
-        m_OptionValue.m_MetadataVersion = MDVersion1;
-
-    else
-        m_OptionValue.m_MetadataVersion = MDVersion2;
-
-
-
-    IfFailGo(m_pStgdb->m_MiniMd.SetOption(&m_OptionValue));
-
-    if (IsThreadSafetyOn())
-    {
-        m_pSemReadWrite = new (nothrow)UTSemReadWrite();
-        IfNullGo(m_pSemReadWrite);
-        IfFailGo(m_pSemReadWrite->Init());
-        m_fOwnSem = true;
-
-        INDEBUG(m_pStgdb->m_MiniMd.Debug_SetLock(m_pSemReadWrite);)
-    }
-
-    if (!IsOfReOpen(dwOpenFlags))
-    {
-        // There must always be a Global Module class and its the first entry in
-        // the TypeDef table.
-        m_tdModule = TokenFromRid(1, mdtTypeDef);
-    }
-
-ErrExit:
-
-    return hr;
-} //RegMeta::OpenExistingMD
-#endif // FEATURE_METADATA_CUSTOM_DATA_SOURCE
 
 #ifdef FEATURE_METADATA_INTERNAL_APIS
 
@@ -513,7 +400,7 @@ HRESULT RegMeta::SetCachedInternalInterface(IUnknown *pUnk)
     {
         // Internal interface is going away before the public interface. Take ownership on the
         // reader writer lock.
-        m_fOwnSem = true;
+        m_fOwnLock = true;
         m_pInternalImport = NULL;
     }
     return hr;
@@ -542,12 +429,17 @@ RegMeta::QueryInterface(
 
     if (riid == IID_IUnknown)
     {
+#ifdef FEATURE_METADATA_PUBLIC_INTERFACES
         *ppUnk = (IUnknown *)(IMetaDataImport2 *)this;
+#else
+        *ppUnk = static_cast<IUnknown *>(static_cast<IMDCommon *>(this));
+#endif
     }
     else if (riid == IID_IMDCommon)
     {
         *ppUnk = (IMDCommon *)this;
     }
+#ifdef FEATURE_METADATA_PUBLIC_INTERFACES
     else if (riid == IID_IMetaDataImport)
     {
         *ppUnk = (IMetaDataImport2 *)this;
@@ -560,6 +452,8 @@ RegMeta::QueryInterface(
     {
         *ppUnk = (IMetaDataAssemblyImport *)this;
     }
+#endif
+#ifdef FEATURE_METADATA_PUBLIC_INTERFACES
     else if (riid == IID_IMetaDataTables)
     {
         *ppUnk = static_cast<IMetaDataTables *>(this);
@@ -573,8 +467,9 @@ RegMeta::QueryInterface(
     {
         *ppUnk = static_cast<IMetaDataInfo *>(this);
     }
+#endif
 
-#ifdef FEATURE_METADATA_EMIT
+#if defined(FEATURE_METADATA_EMIT) && defined(FEATURE_METADATA_PUBLIC_INTERFACES)
     else if (riid == IID_IMetaDataEmit)
     {
         *ppUnk = (IMetaDataEmit2 *)this;
@@ -585,19 +480,12 @@ RegMeta::QueryInterface(
         *ppUnk = (IMetaDataEmit2 *)this;
         fIsInterfaceRW = true;
     }
-#ifdef FEATURE_METADATA_EMIT_PORTABLE_PDB
-    else if (riid == IID_IMetaDataEmit3)
-    {
-        *ppUnk = (IMetaDataEmit3 *)this;
-        fIsInterfaceRW = true;
-    }
-#endif
     else if (riid == IID_IMetaDataAssemblyEmit)
     {
         *ppUnk = (IMetaDataAssemblyEmit *)this;
         fIsInterfaceRW = true;
     }
-#endif //FEATURE_METADATA_EMIT
+#endif // FEATURE_METADATA_EMIT && FEATURE_METADATA_PUBLIC_INTERFACES
 
 
 #ifdef FEATURE_METADATA_EMIT_ALL
@@ -615,20 +503,13 @@ RegMeta::QueryInterface(
     else if (riid == IID_IMDInternalEmit)
     {
         *ppUnk = static_cast<IMDInternalEmit *>(this);
+        fIsInterfaceRW = true;
     }
     else if (riid == IID_IGetIMDInternalImport)
     {
         *ppUnk = static_cast<IGetIMDInternalImport *>(this);
     }
 #endif //FEATURE_METADATA_INTERNAL_APIS
-
-#if defined(FEATURE_METADATA_EMIT) && defined(FEATURE_METADATA_INTERNAL_APIS)
-    else if (riid == IID_IMetaDataEmitHelper)
-    {
-        *ppUnk = (IMetaDataEmitHelper *)this;
-        fIsInterfaceRW = true;
-    }
-#endif //FEATURE_METADATA_EMIT && FEATURE_METADATA_INTERNAL_APIS
 
 #ifdef FEATURE_METADATA_IN_VM
 #ifdef FEATURE_COMINTEROP
@@ -644,7 +525,9 @@ RegMeta::QueryInterface(
                 if (m_pFreeThreadedMarshaler == NULL)
                 {
                     // First time! Create the FreeThreadedMarshaler
-                    IfFailGo(CoCreateFreeThreadedMarshaler((IUnknown *)(IMetaDataEmit2 *)this, &m_pFreeThreadedMarshaler));
+                    IfFailGo(CoCreateFreeThreadedMarshaler(
+                        (IUnknown *)(IMetaDataEmit2 *)this,
+                        &m_pFreeThreadedMarshaler));
                 }
             }
 
@@ -730,6 +613,7 @@ ErrExit:
 //          - The file is not NT PE file (e.g. it is NT OBJ = .obj file produced by managed C++).
 //    E_INVALIDARG       - NULL was passed as an argument value.
 //
+#ifdef FEATURE_METADATA_PUBLIC_INTERFACES
 HRESULT
 RegMeta::GetFileMapping(
     const void ** ppvData,
@@ -791,26 +675,27 @@ ErrExit:
 
     return hr;
 } // RegMeta::GetFileMapping
+#endif
 
 
 //------------------------------------------------------------------------------
 // Metadata dump
 //
-#ifdef _DEBUG
+#if defined(_DEBUG) && defined(FEATURE_METADATA_PUBLIC_INTERFACES)
 
 #define STRING_BUFFER_LEN 1024
 #define ENUM_BUFFER_SIZE 10
 
 int DumpMD_Write(_In_ _In_z_ const char *str)
 {
-    OutputDebugStringA(str);
+    OutputDebugStringUtf8(str);
     return 0; // strlen(str);
 } // int DumpMD_Write()
 
 int DumpMD_WriteLine(_In_ _In_z_ const char *str)
 {
-    OutputDebugStringA(str);
-    OutputDebugStringA("\n");
+    OutputDebugStringUtf8(str);
+    OutputDebugStringUtf8("\n");
     return 0; // strlen(str);
 } // int DumpMD_Write()
 
@@ -832,7 +717,7 @@ int DumpMD_VWriteMarker(_In_ _In_z_ const char *str, va_list marker)
         va_end(markerCopy);
         i *= 2;
     }
-    OutputDebugStringA((LPCSTR)m_output.Ptr());
+    OutputDebugStringUtf8((LPCSTR)m_output.Ptr());
     return count;
 } // int DumpMD_VWriteMarker()
 
@@ -1337,7 +1222,7 @@ int DumpMD(UINT_PTR iMD)
     return DumpMD_impl(pMD);
 }
 
-#endif //_DEBUG
+#endif // _DEBUG && FEATURE_METADATA_PUBLIC_INTERFACES
 
 //*****************************************************************************
 // Using the existing RegMeta and reopen with another chuck of memory. Make sure that all stgdb
@@ -1398,6 +1283,7 @@ ErrExit:
             // of the APIs were ever called then we can safely delete.
             CLiteWeightStgdbRW* pStgdb = m_pStgdbFreeList;
             m_pStgdbFreeList = m_pStgdbFreeList->m_pNextStgdb;
+            INDEBUG(lockHolder.Debug_DetachMiniMd();)
             delete pStgdb;
         }
 
@@ -1413,9 +1299,9 @@ ErrExit:
 //*****************************************************************************
 // This function returns the requested public interface based on the given
 // internal import interface.
-// A common path to call this is updating the matedata for dynamic modules.
+// A common path to call this is updating the metadata for dynamic modules.
 //*****************************************************************************
-STDAPI MDReOpenMetaDataWithMemoryEx(
+STDAPI MDReOpenMetaDataWithMemory(
     void        *pImport,               // [IN] Given scope. public interfaces
     LPCVOID     pData,                  // [in] Location of scope data.
     ULONG       cbData,                 // [in] Size of the data pointed to by pData.
@@ -1438,53 +1324,7 @@ ErrExit:
         pMDImport->Release();
 
     return hr;
-} // MDReOpenMetaDataWithMemoryEx
-
-STDAPI MDReOpenMetaDataWithMemory(
-    void        *pImport,               // [IN] Given scope. public interfaces
-    LPCVOID     pData,                  // [in] Location of scope data.
-    ULONG       cbData)                 // [in] Size of the data pointed to by pData.
-{
-    return MDReOpenMetaDataWithMemoryEx(pImport, pData, cbData, 0);
-}
-
-// --------------------------------------------------------------------------------------
-//
-// Zeros used by public APIs as return value (or pointer to this memory) for invalid input.
-// It is used by methods:
-//  * code:RegMeta::GetPublicApiCompatibilityZeros, and
-//  * code:RegMeta::GetPublicApiCompatibilityZerosOfSize.
-//
-const BYTE
-RegMeta::s_rgMetaDataPublicApiCompatibilityZeros[64] =
-{
-    0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0,
-};
-
-// --------------------------------------------------------------------------------------
-//
-// Returns pointer to zeros of size (cbSize).
-// Used by public APIs to return compatible values with previous releases.
-//
-const BYTE *
-RegMeta::GetPublicApiCompatibilityZerosOfSize(UINT32 cbSize)
-{
-    if (cbSize <= sizeof(s_rgMetaDataPublicApiCompatibilityZeros))
-    {
-        return s_rgMetaDataPublicApiCompatibilityZeros;
-    }
-    _ASSERTE(!"Dangerous call to this method! Reconsider fixing the caller.");
-    return NULL;
-} // RegMeta::GetPublicApiCompatibilityZerosOfSize
-
-
+} // MDReOpenMetaDataWithMemory
 
 
 //
@@ -1496,19 +1336,7 @@ HRESULT RegMeta::GetVersionString(      // S_OK or error.
     _ASSERTE(pVer != NULL);
     HRESULT hr;
     LOCKREAD();
-#ifdef FEATURE_METADATA_CUSTOM_DATA_SOURCE
-    if (m_pStgdb->m_pvMd != NULL)
-    {
-#endif
-        *pVer = reinterpret_cast<const char*>(reinterpret_cast<const STORAGESIGNATURE*>(m_pStgdb->m_pvMd)->pVersion);
-#ifdef FEATURE_METADATA_CUSTOM_DATA_SOURCE
-    }
-    else
-    {
-        //This emptry string matches the fallback behavior we have in other places that query the version string.
-        *pVer = "";
-    }
-#endif
+    *pVer = reinterpret_cast<const char*>(reinterpret_cast<const STORAGESIGNATURE*>(m_pStgdb->m_pvMd)->pVersion);
     hr = S_OK;
  ErrExit:
     return hr;
@@ -1526,7 +1354,11 @@ HRESULT RegMeta::GetIMDInternalImport(
     MDInternalRW *pInternalRW = NULL;
     bool          isLockedForWrite = false;
     IUnknown     *pIUnkInternal = NULL;
+#ifdef FEATURE_METADATA_PUBLIC_INTERFACES
     IUnknown     *pThis = (IMetaDataImport2*)this;
+#else
+    IUnknown     *pThis = static_cast<IUnknown *>(static_cast<IMDCommon *>(this));
+#endif
 
     pIUnkInternal = this->GetCachedInternalInterface(TRUE);
     if (pIUnkInternal)
@@ -1540,7 +1372,7 @@ HRESULT RegMeta::GetIMDInternalImport(
     if (this->IsThreadSafetyOn())
     {
         _ASSERTE( this->GetReaderWriterLock() );
-        IfFailGo(this->GetReaderWriterLock()->LockWrite());
+        IfFailGo(AcquireMDWriteLock(this->GetReaderWriterLock() COMMA_INDEBUG(this->GetMiniMd())));
         isLockedForWrite = true;
     }
 
@@ -1569,7 +1401,7 @@ HRESULT RegMeta::GetIMDInternalImport(
 
 ErrExit:
     if (isLockedForWrite == true)
-        this->GetReaderWriterLock()->UnlockWrite();
+        ReleaseMDWriteLock(this->GetReaderWriterLock() COMMA_INDEBUG(this->GetMiniMd()));
     if (pIUnkInternal)
         pIUnkInternal->Release();
     if (pInternalRW)
@@ -1582,4 +1414,3 @@ ErrExit:
     return hr;
 }
 #endif //FEATURE_METADATA_INTERNAL_APIS
-

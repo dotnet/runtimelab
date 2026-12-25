@@ -46,9 +46,58 @@ namespace System.Net.Security.Tests
             SslApplicationProtocol byteProtocol = new SslApplicationProtocol(expected);
 
             ArraySegment<byte> arraySegment;
-            Assert.True(MemoryMarshal.TryGetArray(byteProtocol.Protocol, out arraySegment));
+            // SAFETY: To be audited
+            unsafe
+            {
+                Assert.True(MemoryMarshal.TryGetArray(byteProtocol.Protocol, out arraySegment));
+            }
             Assert.Equal(expected, arraySegment.Array);
             Assert.NotSame(expected, arraySegment.Array);
+        }
+
+        [Theory]
+        [InlineData(0, true)]
+        [InlineData(1, false)]
+        [InlineData(254, false)]
+        [InlineData(255, false)]
+        [InlineData(256, true)]
+        [InlineData(512, true)]
+        public void Constructor_ProtocolSizeBoundary_ThrowsForInvalidSize(int size, bool shouldThrow)
+        {
+            byte[] protocol = new byte[size];
+            protocol.AsSpan().Fill((byte)'a');
+
+            if (shouldThrow)
+            {
+                AssertExtensions.Throws<ArgumentException>("protocol", () => new SslApplicationProtocol(protocol));
+            }
+            else
+            {
+                SslApplicationProtocol alpn = new SslApplicationProtocol(protocol);
+                Assert.Equal(size, alpn.Protocol.Length);
+            }
+        }
+
+        [Theory]
+        [InlineData(0, true)]
+        [InlineData(1, false)]
+        [InlineData(254, false)]
+        [InlineData(255, false)]
+        [InlineData(256, true)]
+        [InlineData(512, true)]
+        public void Constructor_StringSizeBoundary_ThrowsForInvalidSize(int size, bool shouldThrow)
+        {
+            string protocol = new string('a', size);
+
+            if (shouldThrow)
+            {
+                AssertExtensions.Throws<ArgumentException>("protocol", () => new SslApplicationProtocol(protocol));
+            }
+            else
+            {
+                SslApplicationProtocol alpn = new SslApplicationProtocol(protocol);
+                Assert.Equal(size, alpn.Protocol.Length);
+            }
         }
 
         [Theory]

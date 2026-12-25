@@ -6,6 +6,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using Xunit;
+using TestLibrary;
 
 
 public unsafe class StackallocTests

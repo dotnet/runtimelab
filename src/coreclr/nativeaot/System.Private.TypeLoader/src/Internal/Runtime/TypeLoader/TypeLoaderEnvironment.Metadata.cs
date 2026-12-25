@@ -32,16 +32,6 @@ namespace Internal.Runtime.TypeLoader
         public IntPtr MethodEntryPoint;
 
         /// <summary>
-        /// Raw method entrypoint
-        /// </summary>
-        public IntPtr RawMethodEntryPoint;
-
-        /// <summary>
-        /// Method dictionary for components
-        /// </summary>
-        public IntPtr DictionaryComponent;
-
-        /// <summary>
         /// Dynamic invoke cookie
         /// </summary>
         public uint DynamicInvokeCookie;
@@ -54,25 +44,6 @@ namespace Internal.Runtime.TypeLoader
 
     public sealed partial class TypeLoaderEnvironment
     {
-        /// <summary>
-        /// Compare two arrays sequentially.
-        /// </summary>
-        /// <param name="seq1">First array to compare</param>
-        /// <param name="seq2">Second array to compare</param>
-        /// <returns>
-        /// true = arrays have the same values and Equals holds for all pairs of elements
-        /// with the same indices
-        /// </returns>
-        private static bool SequenceEqual<T>(T[] seq1, T[] seq2)
-        {
-            if (seq1.Length != seq2.Length)
-                return false;
-            for (int i = 0; i < seq1.Length; i++)
-                if (!seq1[i].Equals(seq2[i]))
-                    return false;
-            return true;
-        }
-
         /// <summary>
         /// Locate blob with given ID and create native reader on it.
         /// </summary>
@@ -202,7 +173,7 @@ namespace Internal.Runtime.TypeLoader
             arrayTypeHandle = default(RuntimeTypeHandle);
 
             Debug.Assert(isMdArray || rank == -1);
-            int arrayHashcode = TypeHashingAlgorithms.ComputeArrayTypeHashCode(elementTypeHandle.GetHashCode(), rank);
+            int arrayHashcode = VersionResilientHashCode.ArrayTypeHashCode(elementTypeHandle.GetHashCode(), rank == -1 ? 1 : rank);
 
             // Note: ReflectionMapBlob.ArrayMap may not exist in the module that contains the element type.
             // So we must enumerate all loaded modules in order to find ArrayMap and the array type for
@@ -239,13 +210,13 @@ namespace Internal.Runtime.TypeLoader
 
         public static unsafe bool TryGetByRefTypeForNonDynamicElementType(RuntimeTypeHandle elementTypeHandle, out RuntimeTypeHandle pointerTypeHandle)
         {
-            int byRefHashcode = TypeHashingAlgorithms.ComputeByrefTypeHashCode(elementTypeHandle.GetHashCode());
+            int byRefHashcode = VersionResilientHashCode.ByrefTypeHashCode(elementTypeHandle.GetHashCode());
             return TryGetParameterizedTypeForNonDynamicElementType(elementTypeHandle, byRefHashcode, ReflectionMapBlob.ByRefTypeMap, out pointerTypeHandle);
         }
 
         public static unsafe bool TryGetPointerTypeForNonDynamicElementType(RuntimeTypeHandle elementTypeHandle, out RuntimeTypeHandle pointerTypeHandle)
         {
-            int pointerHashcode = TypeHashingAlgorithms.ComputePointerTypeHashCode(elementTypeHandle.GetHashCode());
+            int pointerHashcode = VersionResilientHashCode.PointerTypeHashCode(elementTypeHandle.GetHashCode());
             return TryGetParameterizedTypeForNonDynamicElementType(elementTypeHandle, pointerHashcode, ReflectionMapBlob.PointerTypeMap, out pointerTypeHandle);
         }
 
@@ -414,7 +385,7 @@ namespace Internal.Runtime.TypeLoader
         {
             if (type is DefType defType)
             {
-                CanonicallyEquivalentEntryLocator canonHelperSpecific = new CanonicallyEquivalentEntryLocator(defType, CanonicalFormKind.Specific);
+                CanonicallyEquivalentEntryLocator canonHelperSpecific = new CanonicallyEquivalentEntryLocator(defType);
 
                 foreach (NativeFormatModuleInfo module in ModuleList.EnumerateModules())
                 {
@@ -436,7 +407,7 @@ namespace Internal.Runtime.TypeLoader
         /// <returns>Function pointer representing the constructor, IntPtr.Zero when not found</returns>
         public IntPtr TryGetDefaultConstructorForType(RuntimeTypeHandle runtimeTypeHandle)
         {
-            CanonicallyEquivalentEntryLocator canonHelperSpecific = new CanonicallyEquivalentEntryLocator(runtimeTypeHandle, CanonicalFormKind.Specific);
+            CanonicallyEquivalentEntryLocator canonHelperSpecific = new CanonicallyEquivalentEntryLocator(runtimeTypeHandle);
 
             foreach (NativeFormatModuleInfo module in ModuleList.EnumerateModules(RuntimeAugments.GetModuleFromTypeHandle(runtimeTypeHandle)))
             {
@@ -495,11 +466,12 @@ namespace Internal.Runtime.TypeLoader
             public bool IsGVM;
         }
 
-        public static bool TryGetVirtualResolveData(NativeFormatModuleInfo module,
-            RuntimeTypeHandle methodHandleDeclaringType, RuntimeTypeHandle[] genericArgs,
-            ref MethodSignatureComparer methodSignatureComparer,
+        public static bool TryGetVirtualResolveData(
+            RuntimeTypeHandle methodHandleDeclaringType, QMethodDefinition method, RuntimeTypeHandle[] genericArgs,
             out VirtualResolveDataResult lookupResult)
         {
+            NativeFormatModuleInfo module = ModuleList.Instance.GetModuleInfoForMetadataReader(method.NativeFormatReader);
+
             lookupResult = default(VirtualResolveDataResult);
             NativeReader invokeMapReader = GetNativeReaderForBlob(module, ReflectionMapBlob.VirtualInvokeMap);
             NativeParser invokeMapParser = new NativeParser(invokeMapReader, 0);
@@ -520,9 +492,7 @@ namespace Internal.Runtime.TypeLoader
             // of the method's containing type instead of the open type definition.
             //
 
-            CanonicallyEquivalentEntryLocator canonHelper = new CanonicallyEquivalentEntryLocator(
-                methodHandleDeclaringType,
-                CanonicalFormKind.Specific);
+            CanonicallyEquivalentEntryLocator canonHelper = new CanonicallyEquivalentEntryLocator(methodHandleDeclaringType);
 
             var lookup = invokeHashtable.Lookup(canonHelper.LookupHashCode);
 
@@ -531,19 +501,18 @@ namespace Internal.Runtime.TypeLoader
             {
                 // Grammar of an entry in the hash table:
                 // Virtual Method uses a normal slot
-                // TypeKey + NameAndSig metadata offset into the native layout metadata + (NumberOfStepsUpParentHierarchyToType << 1) + slot
+                // TypeKey + Handle + (NumberOfStepsUpParentHierarchyToType << 1) + slot
                 // OR
                 // Generic Virtual Method
-                // TypeKey + NameAndSig metadata offset into the native layout metadata + (NumberOfStepsUpParentHierarchyToType << 1 + 1)
+                // TypeKey + Handle + (NumberOfStepsUpParentHierarchyToType << 1 + 1)
 
                 RuntimeTypeHandle entryType = externalReferences.GetRuntimeTypeHandleFromIndex(entryParser.GetUnsigned());
                 if (!canonHelper.IsCanonicallyEquivalent(entryType))
                     continue;
 
-                uint nameAndSigPointerToken = entryParser.GetUnsigned();
+                int token = (int)entryParser.GetUnsigned();
 
-                MethodNameAndSignature nameAndSig = TypeLoaderEnvironment.Instance.GetMethodNameAndSignatureFromNativeLayoutOffset(module.Handle, nameAndSigPointerToken);
-                if (!methodSignatureComparer.IsMatchingNativeLayoutMethodNameAndSignature(nameAndSig.Name, nameAndSig.Signature))
+                if (!token.AsHandle().ToMethodHandle(module.MetadataReader).Equals(method.NativeFormatHandle))
                 {
                     continue;
                 }
@@ -567,16 +536,7 @@ namespace Internal.Runtime.TypeLoader
 
                 if (isGenericVirtualMethod)
                 {
-                    RuntimeSignature methodName;
-                    RuntimeSignature methodSignature;
-
-                    if (!TypeLoaderEnvironment.Instance.TryGetMethodNameAndSignaturePointersFromNativeLayoutSignature(module.Handle, nameAndSigPointerToken, out methodName, out methodSignature))
-                    {
-                        Debug.Assert(false);
-                        return false;
-                    }
-
-                    RuntimeMethodHandle gvmSlot = TypeLoaderEnvironment.Instance.GetRuntimeMethodHandleForComponents(declaringTypeOfVirtualInvoke, methodName.NativeLayoutSignature(), methodSignature, genericArgs);
+                    RuntimeMethodHandle gvmSlot = TypeLoaderEnvironment.Instance.GetRuntimeMethodHandleForComponents(declaringTypeOfVirtualInvoke, token, genericArgs);
 
                     lookupResult = new VirtualResolveDataResult
                     {
@@ -610,16 +570,12 @@ namespace Internal.Runtime.TypeLoader
         /// <param name="declaringTypeHandle">Declaring type for the method</param>
         /// <param name="methodHandle">Method handle</param>
         /// <param name="genericMethodTypeArgumentHandles">Handles of generic argument types</param>
-        /// <param name="methodSignatureComparer">Helper class used to compare method signatures</param>
-        /// <param name="canonFormKind">Canonical form to use</param>
         /// <param name="methodInvokeMetadata">Output - metadata information for method invoker construction</param>
         /// <returns>true when found, false otherwise</returns>
         public static bool TryGetMethodInvokeMetadata(
             RuntimeTypeHandle declaringTypeHandle,
             QMethodDefinition methodHandle,
             RuntimeTypeHandle[] genericMethodTypeArgumentHandles,
-            ref MethodSignatureComparer methodSignatureComparer,
-            CanonicalFormKind canonFormKind,
             out MethodInvokeMetadata methodInvokeMetadata)
         {
             if (methodHandle.IsNativeFormatMetadataBased)
@@ -629,8 +585,6 @@ namespace Internal.Runtime.TypeLoader
                     declaringTypeHandle,
                     methodHandle.NativeFormatHandle,
                     genericMethodTypeArgumentHandles,
-                    ref methodSignatureComparer,
-                    canonFormKind,
                     out methodInvokeMetadata))
                 {
                     return true;
@@ -648,8 +602,6 @@ namespace Internal.Runtime.TypeLoader
         /// <param name="declaringTypeHandle">Declaring type for the method</param>
         /// <param name="methodHandle">Method handle</param>
         /// <param name="genericMethodTypeArgumentHandles">Handles of generic argument types</param>
-        /// <param name="methodSignatureComparer">Helper class used to compare method signatures</param>
-        /// <param name="canonFormKind">Canonical form to use</param>
         /// <param name="methodInvokeMetadata">Output - metadata information for method invoker construction</param>
         /// <returns>true when found, false otherwise</returns>
         private static bool TryGetMethodInvokeMetadataFromInvokeMap(
@@ -657,15 +609,17 @@ namespace Internal.Runtime.TypeLoader
             RuntimeTypeHandle declaringTypeHandle,
             MethodHandle methodHandle,
             RuntimeTypeHandle[] genericMethodTypeArgumentHandles,
-            ref MethodSignatureComparer methodSignatureComparer,
-            CanonicalFormKind canonFormKind,
             out MethodInvokeMetadata methodInvokeMetadata)
         {
-            CanonicallyEquivalentEntryLocator canonHelper = new CanonicallyEquivalentEntryLocator(declaringTypeHandle, canonFormKind);
+            CanonicallyEquivalentEntryLocator canonHelper = new CanonicallyEquivalentEntryLocator(declaringTypeHandle);
             TypeManagerHandle methodHandleModule = ModuleList.Instance.GetModuleForMetadataReader(metadataReader);
 
             foreach (NativeFormatModuleInfo module in ModuleList.EnumerateModules(RuntimeAugments.GetModuleFromTypeHandle(declaringTypeHandle)))
             {
+                // Metadata handles cannot be compared across modules.
+                if (module.Handle != methodHandleModule)
+                    continue;
+
                 NativeReader invokeMapReader;
                 if (!TryGetNativeReaderForBlob(module, ReflectionMapBlob.InvokeMap, out invokeMapReader))
                 {
@@ -679,320 +633,68 @@ namespace Internal.Runtime.TypeLoader
                 externalReferences.InitializeCommonFixupsTable(module);
 
                 var lookup = invokeHashtable.Lookup(canonHelper.LookupHashCode);
-                var entryData = new InvokeMapEntryDataEnumerator<PreloadedTypeComparator, IntPtr>(
-                    new PreloadedTypeComparator(declaringTypeHandle, genericMethodTypeArgumentHandles),
-                    canonFormKind,
-                    module.Handle,
-                    methodHandle,
-                    methodHandleModule);
-
                 NativeParser entryParser;
                 while (!(entryParser = lookup.GetNext()).IsNull)
                 {
-                    entryData.GetNext(ref entryParser, ref externalReferences, ref methodSignatureComparer, canonHelper);
-
-                    if (!entryData.IsMatchingOrCompatibleEntry())
+                    InvokeTableFlags flags = (InvokeTableFlags)entryParser.GetUnsigned();
+                    Handle entryMethodHandle = (((uint)HandleType.Method << 25) | entryParser.GetUnsigned()).AsHandle();
+                    if (!methodHandle.Equals(entryMethodHandle))
                         continue;
 
-                    if (entryData.GetMethodEntryPoint(
-                        out methodInvokeMetadata.MethodEntryPoint,
-                        out methodInvokeMetadata.DictionaryComponent,
-                        out methodInvokeMetadata.RawMethodEntryPoint))
+                    RuntimeTypeHandle entryType = externalReferences.GetRuntimeTypeHandleFromIndex(entryParser.GetUnsigned());
+                    if (!canonHelper.IsCanonicallyEquivalent(entryType))
+                        continue;
+
+                    bool hasEntryPoint = (flags & InvokeTableFlags.HasEntrypoint) != 0;
+                    IntPtr methodEntryPoint = hasEntryPoint
+                        ? externalReferences.GetFunctionPointerFromIndex(entryParser.GetUnsigned())
+                        : IntPtr.Zero;
+                    if ((flags & InvokeTableFlags.HasVirtualIP) != 0)
+                        entryParser.SkipInteger();
+                    uint dynamicInvokeCookie = (flags & InvokeTableFlags.NeedsParameterInterpretation) == 0
+                        ? entryParser.GetUnsigned()
+                        : uint.MaxValue;
+
+                    bool isGenericMethod = (flags & InvokeTableFlags.IsGenericMethod) != 0;
+                    if (isGenericMethod)
                     {
-                        methodInvokeMetadata.MappingTableModule = module;
-                        methodInvokeMetadata.DynamicInvokeCookie = entryData._dynamicInvokeCookie;
-                        methodInvokeMetadata.InvokeTableFlags = entryData._flags;
-
-                        return true;
+                        RuntimeTypeHandle[] methodInstantiation = GetTypeSequence(ref externalReferences, ref entryParser);
+                        if (!TypeLoaderEnvironment.Instance.CanInstantiationsShareCode(methodInstantiation, genericMethodTypeArgumentHandles))
+                            continue;
                     }
-                }
-            }
 
-            methodInvokeMetadata = default(MethodInvokeMetadata);
-            return false;
-        }
-
-        // Api surface for controlling invoke map enumeration.
-        private interface IInvokeMapEntryDataDeclaringTypeAndGenericMethodParameterHandling<TDictionaryComponentType>
-        {
-            bool GetTypeDictionary(out TDictionaryComponentType dictionary);
-            bool GetMethodDictionary(MethodNameAndSignature nameAndSignature, out TDictionaryComponentType dictionary);
-            bool IsUninterestingDictionaryComponent(TDictionaryComponentType dictionary);
-            bool CompareMethodInstantiation(RuntimeTypeHandle[] methodInstantiation);
-            bool CanInstantiationsShareCode(RuntimeTypeHandle[] methodInstantiation, CanonicalFormKind canonFormKind);
-            IntPtr ProduceFatFunctionPointerMethodEntryPoint(IntPtr methodEntrypoint, TDictionaryComponentType dictionary);
-        }
-
-        // Comparator for invoke map when used to find an invoke map entry and the search data is a set of
-        // pre-loaded types, and metadata handles.
-        private struct PreloadedTypeComparator : IInvokeMapEntryDataDeclaringTypeAndGenericMethodParameterHandling<IntPtr>
-        {
-            private readonly RuntimeTypeHandle _declaringTypeHandle;
-            private readonly RuntimeTypeHandle[] _genericMethodTypeArgumentHandles;
-
-            public PreloadedTypeComparator(RuntimeTypeHandle declaringTypeHandle, RuntimeTypeHandle[] genericMethodTypeArgumentHandles)
-            {
-                _declaringTypeHandle = declaringTypeHandle;
-                _genericMethodTypeArgumentHandles = genericMethodTypeArgumentHandles;
-            }
-
-            public bool GetTypeDictionary(out IntPtr dictionary)
-            {
-                dictionary = RuntimeAugments.GetPointerFromTypeHandle(_declaringTypeHandle);
-                Debug.Assert(dictionary != IntPtr.Zero);
-                return true;
-            }
-
-            public bool GetMethodDictionary(MethodNameAndSignature nameAndSignature, out IntPtr dictionary)
-            {
-                return TypeLoaderEnvironment.Instance.TryGetGenericMethodDictionaryForComponents(_declaringTypeHandle,
-                    _genericMethodTypeArgumentHandles,
-                    nameAndSignature,
-                    out dictionary);
-            }
-
-            public bool IsUninterestingDictionaryComponent(IntPtr dictionary)
-            {
-                return dictionary == IntPtr.Zero;
-            }
-
-            public IntPtr ProduceFatFunctionPointerMethodEntryPoint(IntPtr methodEntrypoint, IntPtr dictionary)
-            {
-                return FunctionPointerOps.GetGenericMethodFunctionPointer(methodEntrypoint, dictionary);
-            }
-
-            public bool CompareMethodInstantiation(RuntimeTypeHandle[] methodInstantiation)
-            {
-                return SequenceEqual(_genericMethodTypeArgumentHandles, methodInstantiation);
-            }
-
-            public bool CanInstantiationsShareCode(RuntimeTypeHandle[] methodInstantiation, CanonicalFormKind canonFormKind)
-            {
-                return TypeLoaderEnvironment.Instance.CanInstantiationsShareCode(methodInstantiation, _genericMethodTypeArgumentHandles, canonFormKind);
-            }
-        }
-
-        // Enumerator for discovering methods in the InvokeMap. This is generic to allow highly efficient
-        // searching of this table with multiple different input data formats.
-        private struct InvokeMapEntryDataEnumerator<TLookupMethodInfo, TDictionaryComponentType> where TLookupMethodInfo : IInvokeMapEntryDataDeclaringTypeAndGenericMethodParameterHandling<TDictionaryComponentType>
-        {
-            // Read-only inputs
-            private TLookupMethodInfo _lookupMethodInfo;
-            private readonly CanonicalFormKind _canonFormKind;
-            private readonly TypeManagerHandle _moduleHandle;
-            private readonly TypeManagerHandle _moduleForMethodHandle;
-            private readonly MethodHandle _methodHandle;
-
-            // Parsed data from entry in the hashtable
-            public InvokeTableFlags _flags;
-            public RuntimeTypeHandle _entryType;
-            public IntPtr _methodEntrypoint;
-            public uint _dynamicInvokeCookie;
-            public RuntimeTypeHandle[] _methodInstantiation;
-
-            // Computed data
-            private bool _hasEntryPoint;
-            private bool _isMatchingMethodHandleAndDeclaringType;
-            private MethodNameAndSignature _nameAndSignature;
-
-            public InvokeMapEntryDataEnumerator(
-                TLookupMethodInfo lookupMethodInfo,
-                CanonicalFormKind canonFormKind,
-                TypeManagerHandle moduleHandle,
-                MethodHandle methodHandle,
-                TypeManagerHandle moduleForMethodHandle)
-            {
-                _lookupMethodInfo = lookupMethodInfo;
-                _canonFormKind = canonFormKind;
-                _moduleHandle = moduleHandle;
-                _methodHandle = methodHandle;
-                _moduleForMethodHandle = moduleForMethodHandle;
-
-                _flags = 0;
-                _entryType = default(RuntimeTypeHandle);
-                _methodEntrypoint = IntPtr.Zero;
-                _dynamicInvokeCookie = 0xffffffff;
-                _hasEntryPoint = false;
-                _isMatchingMethodHandleAndDeclaringType = false;
-                _methodInstantiation = null;
-                _nameAndSignature = null;
-            }
-
-            public void GetNext(
-                ref NativeParser entryParser,
-                ref ExternalReferencesTable extRefTable,
-                ref MethodSignatureComparer methodSignatureComparer,
-                CanonicallyEquivalentEntryLocator canonHelper)
-            {
-                // Read flags and reset members data
-                _flags = (InvokeTableFlags)entryParser.GetUnsigned();
-                _hasEntryPoint = ((_flags & InvokeTableFlags.HasEntrypoint) != 0);
-                _isMatchingMethodHandleAndDeclaringType = false;
-                _entryType = default(RuntimeTypeHandle);
-                _methodEntrypoint = IntPtr.Zero;
-                _dynamicInvokeCookie = 0xffffffff;
-                _methodInstantiation = null;
-                _nameAndSignature = null;
-
-                // If the current entry is not a canonical entry of the same canonical form kind we are looking for, then this cannot be a match
-                if (((_flags & InvokeTableFlags.IsUniversalCanonicalEntry) != 0) != (_canonFormKind == CanonicalFormKind.Universal))
-                    return;
-
-                if ((_flags & InvokeTableFlags.HasMetadataHandle) != 0)
-                {
-                    // Metadata handles are not known cross module, and cannot be compared across modules.
-                    if (_moduleHandle != _moduleForMethodHandle)
-                        return;
-
-                    Handle entryMethodHandle = (((uint)HandleType.Method << 24) | entryParser.GetUnsigned()).AsHandle();
-                    if (!_methodHandle.Equals(entryMethodHandle))
-                        return;
-                }
-                else
-                {
-                    uint nameAndSigToken = entryParser.GetUnsigned();
-                    MethodNameAndSignature nameAndSig = TypeLoaderEnvironment.Instance.GetMethodNameAndSignatureFromNativeLayoutOffset(_moduleHandle, nameAndSigToken);
-                    Debug.Assert(nameAndSig.Signature.IsNativeLayoutSignature);
-                    if (!methodSignatureComparer.IsMatchingNativeLayoutMethodNameAndSignature(nameAndSig.Name, nameAndSig.Signature))
-                        return;
-                }
-
-                _entryType = extRefTable.GetRuntimeTypeHandleFromIndex(entryParser.GetUnsigned());
-                if (!canonHelper.IsCanonicallyEquivalent(_entryType))
-                    return;
-
-                // Method handle and entry type match at this point. Continue reading data from the entry...
-                _isMatchingMethodHandleAndDeclaringType = true;
-
-                if (_hasEntryPoint)
-                    _methodEntrypoint = extRefTable.GetFunctionPointerFromIndex(entryParser.GetUnsigned());
-
-                if ((_flags & InvokeTableFlags.NeedsParameterInterpretation) == 0)
-                    _dynamicInvokeCookie = entryParser.GetUnsigned();
-
-                if ((_flags & InvokeTableFlags.IsGenericMethod) == 0)
-                    return;
-
-                if ((_flags & InvokeTableFlags.RequiresInstArg) != 0)
-                {
-                    Debug.Assert(_hasEntryPoint || ((_flags & InvokeTableFlags.HasVirtualInvoke) != 0));
-
-                    uint nameAndSigPointerToken = entryParser.GetUnsigned();
-                    _nameAndSignature = TypeLoaderEnvironment.Instance.GetMethodNameAndSignatureFromNativeLayoutOffset(_moduleHandle, nameAndSigPointerToken);
-                }
-
-                if ((_flags & InvokeTableFlags.IsUniversalCanonicalEntry) == 0)
-                {
-                    _methodInstantiation = GetTypeSequence(ref extRefTable, ref entryParser);
-                }
-            }
-
-            public bool IsMatchingOrCompatibleEntry()
-            {
-                // Check if method handle and entry type were matching or compatible
-                if (!_isMatchingMethodHandleAndDeclaringType)
-                    return false;
-
-                // Nothing special about non-generic methods.
-                if ((_flags & InvokeTableFlags.IsGenericMethod) == 0)
-                    return true;
-
-                // A universal canonical method entry can share code with any method instantiation (no need to call CanInstantiationsShareCode())
-                if ((_flags & InvokeTableFlags.IsUniversalCanonicalEntry) != 0)
-                {
-                    Debug.Assert(_canonFormKind == CanonicalFormKind.Universal);
-                    return true;
-                }
-
-                return _lookupMethodInfo.CanInstantiationsShareCode(_methodInstantiation, _canonFormKind);
-            }
-
-            public bool GetMethodEntryPoint(out IntPtr methodEntrypoint, out TDictionaryComponentType dictionaryComponent, out IntPtr rawMethodEntrypoint)
-            {
-                // Debug-only sanity check before proceeding (IsMatchingOrCompatibleEntry is called from TryGetDynamicMethodInvokeInfo)
-                Debug.Assert(IsMatchingOrCompatibleEntry());
-
-                rawMethodEntrypoint = _methodEntrypoint;
-                methodEntrypoint = IntPtr.Zero;
-
-                if (!GetDictionaryComponent(out dictionaryComponent) || !GetMethodEntryPointComponent(dictionaryComponent, out methodEntrypoint))
-                    return false;
-
-                return true;
-            }
-
-            private bool GetDictionaryComponent(out TDictionaryComponentType dictionaryComponent)
-            {
-                dictionaryComponent = default(TDictionaryComponentType);
-
-                if (((_flags & InvokeTableFlags.RequiresInstArg) == 0) || !_hasEntryPoint)
-                    return true;
-
-                // Dictionary for non-generic method is the type handle of the declaring type
-                if ((_flags & InvokeTableFlags.IsGenericMethod) == 0)
-                {
-                    return _lookupMethodInfo.GetTypeDictionary(out dictionaryComponent);
-                }
-
-                // Dictionary for generic method (either found statically or constructed dynamically)
-                return _lookupMethodInfo.GetMethodDictionary(_nameAndSignature, out dictionaryComponent);
-            }
-
-            private bool GetMethodEntryPointComponent(TDictionaryComponentType dictionaryComponent, out IntPtr methodEntrypoint)
-            {
-                methodEntrypoint = _methodEntrypoint;
-
-                if (_lookupMethodInfo.IsUninterestingDictionaryComponent(dictionaryComponent))
-                    return true;
-
-                // Do not use a fat function-pointer for universal canonical methods because the converter data block already holds the
-                // dictionary pointer so it serves as its own instantiating stub
-                if ((_flags & InvokeTableFlags.IsUniversalCanonicalEntry) == 0)
-                    methodEntrypoint = _lookupMethodInfo.ProduceFatFunctionPointerMethodEntryPoint(_methodEntrypoint, dictionaryComponent);
-
-                return true;
-            }
-        }
-
-        public bool TryGetMetadataForTypeMethodNameAndSignature(RuntimeTypeHandle declaringTypeHandle, MethodNameAndSignature nameAndSignature, out QMethodDefinition methodHandle)
-        {
-            if (!nameAndSignature.Signature.IsNativeLayoutSignature)
-            {
-                ModuleInfo moduleInfo = nameAndSignature.Signature.GetModuleInfo();
-                methodHandle = new QMethodDefinition(((NativeFormatModuleInfo)moduleInfo).MetadataReader, nameAndSignature.Signature.Token.AsHandle().ToMethodHandle(null));
-
-                // When working with method signature that draw directly from metadata, just return the metadata token
-                return true;
-            }
-
-            QTypeDefinition qTypeDefinition;
-            RuntimeTypeHandle metadataLookupTypeHandle = GetTypeDefinition(declaringTypeHandle);
-            methodHandle = default(QMethodDefinition);
-
-            if (!TryGetMetadataForNamedType(metadataLookupTypeHandle, out qTypeDefinition))
-                return false;
-
-            MetadataReader reader = qTypeDefinition.NativeFormatReader;
-            TypeDefinitionHandle typeDefinitionHandle = qTypeDefinition.NativeFormatHandle;
-
-            TypeDefinition typeDefinition = typeDefinitionHandle.GetTypeDefinition(reader);
-
-            Debug.Assert(nameAndSignature.Signature.IsNativeLayoutSignature);
-
-            foreach (MethodHandle mh in typeDefinition.Methods)
-            {
-                Method method = mh.GetMethod(reader);
-                if (method.Name.StringEquals(nameAndSignature.Name, reader))
-                {
-                    MethodSignatureComparer methodSignatureComparer = new MethodSignatureComparer(reader, mh);
-                    if (methodSignatureComparer.IsMatchingNativeLayoutMethodSignature(nameAndSignature.Signature))
+                    if (hasEntryPoint && (flags & InvokeTableFlags.RequiresInstArg) != 0)
                     {
-                        methodHandle = new QMethodDefinition(reader, mh);
-                        return true;
+                        IntPtr dictionary;
+                        if (isGenericMethod)
+                        {
+                            if (!TypeLoaderEnvironment.Instance.TryGetGenericMethodDictionaryForComponents(
+                                declaringTypeHandle, genericMethodTypeArgumentHandles,
+                                new MethodNameAndSignature(metadataReader, methodHandle), out dictionary))
+                                continue;
+                        }
+                        else
+                        {
+                            dictionary = RuntimeAugments.GetPointerFromTypeHandle(declaringTypeHandle);
+                            Debug.Assert(dictionary != IntPtr.Zero);
+                        }
+
+                        if (dictionary != IntPtr.Zero)
+                            methodEntryPoint = FunctionPointerOps.GetGenericMethodFunctionPointer(methodEntryPoint, dictionary);
                     }
+
+                    methodInvokeMetadata = new MethodInvokeMetadata
+                    {
+                        MappingTableModule = module,
+                        MethodEntryPoint = methodEntryPoint,
+                        DynamicInvokeCookie = dynamicInvokeCookie,
+                        InvokeTableFlags = flags,
+                    };
+                    return true;
                 }
             }
 
+            methodInvokeMetadata = default;
             return false;
         }
     }

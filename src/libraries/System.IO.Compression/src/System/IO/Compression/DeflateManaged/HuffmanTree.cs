@@ -89,8 +89,7 @@ namespace System.IO.Compression
 
         private static byte[] GetStaticDistanceTreeLength()
         {
-            byte[] staticDistanceTreeLength = new byte[MaxDistTreeElements];
-            Array.Fill(staticDistanceTreeLength, (byte)5);
+            byte[] staticDistanceTreeLength = Array.CreateFilled<byte>(MaxDistTreeElements, 5);
             return staticDistanceTreeLength;
         }
 
@@ -246,6 +245,12 @@ namespace System.IO.Compression
                                 array = _right;
                             }
                             index = -value; // go to next node
+
+                            if (index >= array.Length)
+                            {
+                                // prevent an IndexOutOfRangeException from array[index]
+                                throw new InvalidDataException(SR.InvalidHuffmanData);
+                            }
 
                             codeBitMask <<= 1;
                             overflowBits--;

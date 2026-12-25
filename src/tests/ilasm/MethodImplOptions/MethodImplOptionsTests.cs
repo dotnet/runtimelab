@@ -54,10 +54,13 @@ public class MethodImplOptionsTests : IDisposable
     }
 
     [Theory]
-    [InlineData("AggressiveOptimizationTest", "MiAggressiveOptimization.il", "aggressiveoptimization")]
+    [InlineData("AggressiveOptimizationTest", "MiAggressiveOptimization.il", "Main", "aggressiveoptimization")]
+    [InlineData("AsyncIdentifierTest", "MiAsUnquotedIdentifier.il", "'async'", "async")]
+    [InlineData("RuntimeIdentifierNoInliningTest", "MiAsUnquotedIdentifier.il", "'runtime'", "noinlining")]
     public void RunMethodImplOptionsTest(
         string testName,
         string ilFileName,
+        string methodName,
         string ilDisasmAttributeKeyword)
     {
         Console.WriteLine(testName);
@@ -66,18 +69,16 @@ public class MethodImplOptionsTests : IDisposable
         ProcessStartInfo ilasmPsi, ildasmPsi;
         GetIlasmProcessStartInfos(_ilasmFile, _ildasmFile, ilFileName, out disasmIlFileName, out ilasmPsi, out ildasmPsi);
 
-        Process ilasmProcess = Process.Start(ilasmPsi);
-        ilasmProcess.WaitForExit();
-        Assert.Equal(0, ilasmProcess.ExitCode);
+        ProcessExitStatus ilasmStatus = Process.Run(ilasmPsi);
+        Assert.Equal(0, ilasmStatus.ExitCode);
 
-        Process ildasmProcess = Process.Start(ildasmPsi);
-        ildasmProcess.WaitForExit();
-        Assert.Equal(0, ildasmProcess.ExitCode);
+        ProcessExitStatus ildasmStatus = Process.Run(ildasmPsi);
+        Assert.Equal(0, ildasmStatus.ExitCode);
 
         string disasmIl = File.ReadAllText(disasmIlFileName);
         var findMainAttributeRegex =
             new Regex(
-                @"\bvoid\s+Main\s*\(\s*\).*?\b" + ilDisasmAttributeKeyword + @"\b",
+                $@"\bvoid\s+{methodName}\s*\(.*?\).*?\b{ilDisasmAttributeKeyword}\b",
                 RegexOptions.Compiled | RegexOptions.Multiline);
 
         Assert.True(findMainAttributeRegex.IsMatch(disasmIl), $"Attribute '{ilDisasmAttributeKeyword}' did not round-trip through ilasm and ildasm");
@@ -99,20 +100,15 @@ public class MethodImplOptionsTests : IDisposable
 
         string currentDirectory = Environment.CurrentDirectory;
 
-        ilasmPsi = new ProcessStartInfo();
-        ilasmPsi.UseShellExecute = false;
-        ilasmPsi.WorkingDirectory = currentDirectory;
-        ilasmPsi.FileName = ilasmFile;
         string asmDllFileName = $"{Path.GetFileNameWithoutExtension(ilFileName)}.dll";
-        ilasmPsi.Arguments =
-            $"-nologo -dll -optimize -output={asmDllFileName} {ilFileName}";
+        ilasmPsi = new ProcessStartInfo(ilasmFile, ["-nologo", "-dll", "-optimize", $"-output={asmDllFileName}", ilFileName]);
+        ilasmPsi.InheritedHandles = [];
+        ilasmPsi.WorkingDirectory = currentDirectory;
 
-        ildasmPsi = new ProcessStartInfo();
-        ildasmPsi.UseShellExecute = false;
-        ildasmPsi.WorkingDirectory = currentDirectory;
-        ildasmPsi.FileName = ildasmFile;
         disasmIlFileName = $"{Path.GetFileNameWithoutExtension(ilFileName)}_dis{Path.GetExtension(ilFileName)}";
-        ildasmPsi.Arguments = $"-out={disasmIlFileName} {asmDllFileName}";
+        ildasmPsi = new ProcessStartInfo(ildasmFile, [$"-out={disasmIlFileName}", asmDllFileName]);
+        ildasmPsi.InheritedHandles = [];
+        ildasmPsi.WorkingDirectory = currentDirectory;
     }
 
     public void Dispose() {}

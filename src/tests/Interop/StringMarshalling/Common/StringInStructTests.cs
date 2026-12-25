@@ -8,18 +8,18 @@ using System.Text;
 using Xunit;
 
 using static StringMarshalingTestNative;
+using TestLibrary;
 
 [ActiveIssue("https://github.com/dotnet/runtime/issues/91388", typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
 public partial class StringInStructTests
 {
     private static readonly string InitialString = "Hello World";
-
     [Fact]
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/131811", typeof(PlatformDetection), nameof(PlatformDetection.IsCoreCLR), nameof(PlatformDetection.IsWasm))]
     public static void ByValue()
     {
         Assert.True(MatchFunctionNameInStruct(new StringInStruct { str = nameof(MatchFunctionNameInStruct)}));
     }
-
     [Fact]
     public static void ByRef()
     {

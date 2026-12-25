@@ -119,7 +119,7 @@ namespace System.Net.WebSockets.Compression
             }
         }
 
-        private unsafe void UnsafeDeflate(ReadOnlySpan<byte> input, Span<byte> output, out int consumed, out int written, out bool needsMoreBuffer)
+        private void UnsafeDeflate(ReadOnlySpan<byte> input, Span<byte> output, out int consumed, out int written, out bool needsMoreBuffer)
         {
             Debug.Assert(_stream is not null);
 
@@ -150,7 +150,7 @@ namespace System.Net.WebSockets.Compression
             }
         }
 
-        private unsafe int UnsafeFlush(Span<byte> output, out bool needsMoreBuffer)
+        private int UnsafeFlush(Span<byte> output, out bool needsMoreBuffer)
         {
             Debug.Assert(_stream is not null);
             Debug.Assert(_stream.AvailIn == 0);
@@ -206,33 +206,17 @@ namespace System.Net.WebSockets.Compression
 
         private ZLibStreamHandle CreateDeflater()
         {
-            ZLibStreamHandle? stream = null;
-            ErrorCode errorCode;
             try
             {
-                errorCode = CreateZLibStreamForDeflate(out stream,
-                    level: CompressionLevel.DefaultCompression,
+                return ZLibStreamHandle.CreateForDeflate(level: CompressionLevel.DefaultCompression,
                     windowBits: _windowBits,
                     memLevel: Deflate_DefaultMemLevel,
                     strategy: CompressionStrategy.DefaultStrategy);
             }
-            catch (Exception cause)
+            catch (Exception ex)
             {
-                stream?.Dispose();
-                throw new WebSocketException(SR.ZLibErrorDLLLoadError, cause);
+                throw new WebSocketException(ex.Message, ex.InnerException);
             }
-
-            if (errorCode == ErrorCode.Ok)
-            {
-                return stream;
-            }
-
-            stream.Dispose();
-
-            string message = errorCode == ErrorCode.MemError
-                ? SR.ZLibErrorNotEnoughMemory
-                : SR.Format(SR.ZLibErrorUnexpected, (int)errorCode);
-            throw new WebSocketException(message);
         }
     }
 }

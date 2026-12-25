@@ -45,6 +45,14 @@ namespace System.Globalization.Tests
         }
 
         [Fact]
+        [PlatformSpecific(TestPlatforms.OSX | TestPlatforms.iOS | TestPlatforms.MacCatalyst | TestPlatforms.tvOS)]
+        public void CurrentCulture_Default_Is_Specific()
+        {
+            // On OSX-like platforms, the current culture taken from default system culture should be specific.
+            Assert.False(CultureInfo.CurrentCulture.IsNeutralCulture);
+        }
+
+        [Fact]
         public void CurrentCulture_Set_Null_ThrowsArgumentNullException()
         {
             AssertExtensions.Throws<ArgumentNullException>("value", () => CultureInfo.CurrentCulture = null);
@@ -118,12 +126,19 @@ namespace System.Globalization.Tests
         [InlineData("en_GB", "en-GB")]
         [InlineData("fr-FR", "fr-FR")]
         [InlineData("ru", "ru")]
+        [InlineData("uz@latin", "uz-LATIN")]
+        [InlineData("ca@valencia", "ca-VALENCIA")]
+        [InlineData("de-1901", "de-1901")]
+        [InlineData("uz_Latn@latin", "uz-Latn-LATIN")]
+        [InlineData("uz_UZ@latin", "uz-UZ-LATIN")]
+        [InlineData("ca_ES@valencia", "ca-ES-VALENCIA")]
+        [InlineData("de_DE@1901", "de-DE-1901")]
+        [InlineData("de-1901-u-co-phonebk", "de-1901_phoneboo")]
+        [InlineData("de-DE-u-co-phonebk", "de-DE")]
         public void CurrentCulture_BasedOnLangEnvVar(string langEnvVar, string expectedCultureName)
         {
             var psi = new ProcessStartInfo();
-            psi.Environment.Clear();
-
-            CopyEssentialTestEnvironment(psi.Environment);
+            TestEnvironment.ClearGlobalizationEnvironmentVars(psi.Environment);
 
             psi.Environment["LANG"] = langEnvVar;
 
@@ -142,12 +157,10 @@ namespace System.Globalization.Tests
         [ConditionalTheory(typeof(RemoteExecutor), nameof(RemoteExecutor.IsSupported))]
         [InlineData("")]
         [InlineData(null)]
-        public void CurrentCulture_DefaultWithNoLang(string langEnvVar)
+        public void CurrentCulture_DefaultWithNoLang(string? langEnvVar)
         {
             var psi = new ProcessStartInfo();
-            psi.Environment.Clear();
-
-            CopyEssentialTestEnvironment(psi.Environment);
+            TestEnvironment.ClearGlobalizationEnvironmentVars(psi.Environment);
 
             if (langEnvVar != null)
             {
@@ -177,21 +190,6 @@ namespace System.Globalization.Tests
                     Assert.Equal("", CultureInfo.CurrentUICulture.Name);
                 }
             }, new RemoteInvokeOptions { StartInfo = psi }).Dispose();
-        }
-
-        private static void CopyEssentialTestEnvironment(IDictionary<string, string> environment)
-        {
-            string[] essentialVariables = { "HOME", "LD_LIBRARY_PATH", "ICU_DATA" };
-            string[] prefixedVariables = { "DOTNET_", "COMPlus_", "SuperPMIShim" };
-
-            foreach (DictionaryEntry de in Environment.GetEnvironmentVariables())
-            {
-                if (Array.FindIndex(essentialVariables, x => x.Equals(de.Key)) >= 0 ||
-                    Array.FindIndex(prefixedVariables, x => ((string)de.Key).StartsWith(x, StringComparison.OrdinalIgnoreCase)) >= 0)
-                {
-                    environment[(string)de.Key] = (string)de.Value;
-                }
-            }
         }
     }
 }

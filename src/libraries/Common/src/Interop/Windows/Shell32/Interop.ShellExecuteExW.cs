@@ -9,15 +9,15 @@ internal static partial class Interop
     internal static partial class Shell32
     {
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        internal unsafe struct SHELLEXECUTEINFO
+        internal struct SHELLEXECUTEINFO
         {
             public uint cbSize;
             public uint fMask;
             public IntPtr hwnd;
-            public char* lpVerb;
-            public char* lpFile;
-            public char* lpParameters;
-            public char* lpDirectory;
+            public unsafe char* lpVerb;
+            public unsafe char* lpFile;
+            public unsafe char* lpParameters;
+            public unsafe char* lpDirectory;
             public int nShow;
             public IntPtr hInstApp;
             public IntPtr lpIDList;
@@ -50,6 +50,7 @@ internal static partial class Interop
         internal const uint SEE_MASK_NOCLOSEPROCESS = 0x00000040;
         internal const uint SEE_MASK_FLAG_NO_UI = 0x00000400;
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Shell32, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static unsafe partial bool ShellExecuteExW(

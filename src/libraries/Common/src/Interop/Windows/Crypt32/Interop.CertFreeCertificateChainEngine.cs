@@ -8,7 +8,8 @@ internal static partial class Interop
 {
     internal static partial class Crypt32
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Crypt32)]
-        internal static partial void CertFreeCertificateChainEngine(IntPtr hChainEngine);
+        internal static unsafe partial void CertFreeCertificateChainEngine(IntPtr hChainEngine);
     }
 }

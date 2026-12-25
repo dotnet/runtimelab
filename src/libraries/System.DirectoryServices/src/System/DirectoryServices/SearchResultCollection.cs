@@ -47,7 +47,7 @@ namespace System.DirectoryServices
             {
                 if (_innerList == null)
                 {
-                    _innerList = new ArrayList();
+                    var eagerList = new ArrayList();
                     var enumerator = new ResultsEnumerator(
                         this,
                         _rootEntry.GetUsername(),
@@ -55,7 +55,9 @@ namespace System.DirectoryServices
                         _rootEntry.AuthenticationType);
 
                     while (enumerator.MoveNext())
-                        _innerList.Add(enumerator.Current);
+                        eagerList.Add(enumerator.Current);
+
+                    _innerList = eagerList;
                 }
 
                 return _innerList;
@@ -91,7 +93,7 @@ namespace System.DirectoryServices
 
         internal DirectoryVirtualListView VLVResponse => RetrieveVLVResponse();
 
-        private unsafe byte[] RetrieveDirectorySynchronizationCookie()
+        private byte[] RetrieveDirectorySynchronizationCookie()
         {
             if (_disposed)
                 throw new ObjectDisposedException(GetType().Name);
@@ -102,8 +104,13 @@ namespace System.DirectoryServices
             SearchObject.GetColumn(Handle, _adsDirsynCookieName, (INTPTR_INTPTRCAST)pColumn);
             try
             {
-                AdsValue* pValue = column.pADsValues;
-                byte[] value = (byte[])new AdsValueHelper(*pValue).GetValue();
+                byte[] value;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    AdsValue* pValue = column.pADsValues;
+                    value = (byte[])new AdsValueHelper(*pValue).GetValue();
+                }
 
                 return value;
             }
@@ -119,7 +126,7 @@ namespace System.DirectoryServices
             }
         }
 
-        private unsafe DirectoryVirtualListView RetrieveVLVResponse()
+        private DirectoryVirtualListView RetrieveVLVResponse()
         {
             if (_disposed)
                 throw new ObjectDisposedException(GetType().Name);
@@ -130,8 +137,13 @@ namespace System.DirectoryServices
             SearchObject.GetColumn(Handle, _adsVLVResponseName, (INTPTR_INTPTRCAST)pColumn);
             try
             {
-                AdsValue* pValue = column.pADsValues;
-                DirectoryVirtualListView value = (DirectoryVirtualListView)new AdsValueHelper(*pValue).GetVlvValue();
+                DirectoryVirtualListView value;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    AdsValue* pValue = column.pADsValues;
+                    value = (DirectoryVirtualListView)new AdsValueHelper(*pValue).GetVlvValue();
+                }
                 return value;
             }
             finally
@@ -175,10 +187,22 @@ namespace System.DirectoryServices
                     _rootEntry.Dispose();
 
                 if (_adsDirsynCookieName != (IntPtr)0)
-                    Marshal.FreeCoTaskMem(_adsDirsynCookieName);
+                {
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.FreeCoTaskMem(_adsDirsynCookieName);
+                    }
+                }
 
                 if (_adsVLVResponseName != (IntPtr)0)
-                    Marshal.FreeCoTaskMem(_adsVLVResponseName);
+                {
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.FreeCoTaskMem(_adsVLVResponseName);
+                    }
+                }
 
                 _disposed = true;
             }
@@ -188,12 +212,10 @@ namespace System.DirectoryServices
 
         public IEnumerator GetEnumerator()
         {
-            // Two ResultsEnumerators can't exist at the same time over the
-            // same object. Need to get a new handle, which means re-querying.
-            return new ResultsEnumerator(this,
-                                                       _rootEntry.GetUsername(),
-                                                       _rootEntry.GetPassword(),
-                                                       _rootEntry.AuthenticationType);
+            if (_innerList != null)
+                return new AlreadyReadResultsEnumerator(_innerList);
+            else
+                return new ResultsEnumerator(this, _rootEntry.GetUsername(), _rootEntry.GetPassword(), _rootEntry.AuthenticationType);
         }
 
         public bool Contains(SearchResult result) => InnerList.Contains(result);
@@ -212,6 +234,51 @@ namespace System.DirectoryServices
         void ICollection.CopyTo(Array array, int index)
         {
             InnerList.CopyTo(array, index);
+        }
+
+        /// <summary>Provides an enumerator implementation for the array of <see cref="SearchResult"/>.</summary>
+        private sealed class AlreadyReadResultsEnumerator : IEnumerator
+        {
+            private readonly IEnumerator _innerEnumerator;
+
+            /// <summary>Initialize the enumerator.</summary>
+            /// <param name="innerList">The ArrayList to enumerate.</param>
+            internal AlreadyReadResultsEnumerator(ArrayList innerList)
+            {
+                _innerEnumerator = innerList.GetEnumerator();
+            }
+
+            /// <summary>
+            /// Current <see cref="SearchResult"/> value of the <see cref="IEnumerator"/>
+            /// </summary>
+            public SearchResult Current
+            {
+                get
+                {
+                    return (SearchResult)(_innerEnumerator.Current);
+                }
+            }
+
+            /// <summary>
+            /// Advances the enumerator to the next <see cref="SearchResult"/> element of the arrray.
+            /// </summary>
+            public bool MoveNext()
+            {
+                return _innerEnumerator.MoveNext();
+            }
+
+            /// <summary>
+            /// Resets the enumerator to the beginning of the array.
+            /// </summary>
+            public void Reset()
+            {
+                _innerEnumerator.Reset();
+            }
+
+            /// <summary>
+            /// Current <see cref="object"/> of the <see cref="IEnumerator"/>
+            /// </summary>
+            object IEnumerator.Current => Current;
         }
 
         /// <devdoc>
@@ -250,7 +317,7 @@ namespace System.DirectoryServices
                 }
             }
 
-            private unsafe SearchResult GetCurrentResult()
+            private SearchResult GetCurrentResult()
             {
                 SearchResult entry = new SearchResult(_parentCredentials, _parentAuthenticationType);
                 int hr = 0;
@@ -266,14 +333,27 @@ namespace System.DirectoryServices
                         try
                         {
                             int numValues = column.dwNumValues;
-                            AdsValue* pValue = column.pADsValues;
+                            AdsValue* pValue;
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                pValue = column.pADsValues;
+                            }
                             object[] values = new object[numValues];
                             for (int i = 0; i < numValues; i++)
                             {
-                                values[i] = new AdsValueHelper(*pValue).GetValue();
+                                // SAFETY: To be audited
+                                unsafe
+                                {
+                                    values[i] = new AdsValueHelper(*pValue).GetValue();
+                                }
                                 pValue++;
                             }
-                            entry.Properties.Add(Marshal.PtrToStringUni(pszColumnName)!, new ResultPropertyValueCollection(values));
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                entry.Properties.Add(Marshal.PtrToStringUni(pszColumnName)!, new ResultPropertyValueCollection(values));
+                            }
                         }
                         finally
                         {
@@ -288,7 +368,11 @@ namespace System.DirectoryServices
                     }
                     finally
                     {
-                        Interop.Activeds.FreeADsMem(pszColumnName);
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Interop.Activeds.FreeADsMem(pszColumnName);
+                        }
                     }
                     hr = _results.SearchObject.GetNextColumnName(_results.Handle, (INTPTR_INTPTRCAST)(&pszColumnName));
                 }
@@ -310,6 +394,7 @@ namespace System.DirectoryServices
                     return false;
 
                 _currentResult = null;
+
                 if (!_initialized)
                 {
                     int hr = _results.SearchObject.GetFirstRow(_results.Handle);
@@ -397,7 +482,11 @@ namespace System.DirectoryServices
 
             private void CleanLastError()
             {
-                Interop.Activeds.ADsSetLastError(Interop.Errors.ERROR_SUCCESS, null, null);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    Interop.Activeds.ADsSetLastError(Interop.Errors.ERROR_SUCCESS, null, null);
+                }
             }
 
             private int GetLastError(ref int errorCode)
@@ -405,7 +494,11 @@ namespace System.DirectoryServices
                 char[] errorBuffer = Array.Empty<char>();
                 char[] nameBuffer = Array.Empty<char>();
                 errorCode = Interop.Errors.ERROR_SUCCESS;
-                return Interop.Activeds.ADsGetLastError(out errorCode, errorBuffer, errorBuffer.Length, nameBuffer, nameBuffer.Length);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    return Interop.Activeds.ADsGetLastError(out errorCode, errorBuffer, errorBuffer.Length, nameBuffer, nameBuffer.Length);
+                }
             }
         }
     }

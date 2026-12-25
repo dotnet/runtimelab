@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 /*
+using TestLibrary;
  * TEST NAME: NullHandle
  * DESCRIPTION: operates on Weakhandles whose m_handle is null
  */

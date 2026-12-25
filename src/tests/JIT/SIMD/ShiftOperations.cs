@@ -6,6 +6,9 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Collections.Generic;
 using Xunit;
+using TestLibrary;
+
+namespace SIMDTests.ShiftOperationsTests;
 
 public class Test
 {

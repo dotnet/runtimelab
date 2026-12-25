@@ -9,31 +9,30 @@ using Internal.Text;
 using Internal.TypeSystem;
 using Internal.NativeFormat;
 using Internal.Runtime;
+using ILCompiler.DependencyAnalysisFramework;
 
 namespace ILCompiler.DependencyAnalysis
 {
     /// <summary>
     /// Represents a map between reflection metadata and generated method bodies.
     /// </summary>
-    public sealed class InterfaceGenericVirtualMethodTableNode : ObjectNode, ISymbolDefinitionNode, INodeWithSize
+    public sealed class InterfaceGenericVirtualMethodTableNode : ObjectNode, ISymbolDefinitionNode
     {
-        private int? _size;
         private ExternalReferencesTableNode _externalReferences;
         private Dictionary<MethodDesc, HashSet<object>> _interfaceGvmSlots;
-        private Dictionary<object, Dictionary<TypeDesc, HashSet<int>>> _interfaceImpls;
+        private Dictionary<object, Dictionary<TypeDesc, HashSet<TypeDesc>>> _interfaceImpls;
 
         public InterfaceGenericVirtualMethodTableNode(ExternalReferencesTableNode externalReferences)
         {
             _externalReferences = externalReferences;
             _interfaceGvmSlots = new Dictionary<MethodDesc, HashSet<object>>();
-            _interfaceImpls = new Dictionary<object, Dictionary<TypeDesc, HashSet<int>>>();
+            _interfaceImpls = new Dictionary<object, Dictionary<TypeDesc, HashSet<TypeDesc>>>();
         }
 
         public void AppendMangledName(NameMangler nameMangler, Utf8StringBuilder sb)
         {
             sb.Append(nameMangler.CompilationUnitPrefix).Append("__interface_gvm_table"u8);
         }
-        int INodeWithSize.Size => _size.Value;
         public int Offset => 0;
         public override bool IsShareable => false;
         public override ObjectNodeSection GetSection(NodeFactory factory) => _externalReferences.GetSection(factory);
@@ -47,38 +46,27 @@ namespace ILCompiler.DependencyAnalysis
         /// The dependencies returned from this function will be reported as static dependencies of the TypeGVMEntriesNode,
         /// which we create for each type that has generic virtual methods.
         /// </summary>
-        public static void GetGenericVirtualMethodImplementationDependencies(ref DependencyList dependencies, NodeFactory factory, MethodDesc callingMethod, TypeDesc implementationType, MethodDesc implementationMethod)
+        public static void AddGenericVirtualMethodImplementationDependencies(DependencySink dependencies, NodeFactory factory, MethodDesc callingMethod, TypeDesc implementationType, MethodDesc implementationMethod)
         {
             Debug.Assert(callingMethod.OwningType.IsInterface);
 
             // Compute the open method signatures
             MethodDesc openCallingMethod = callingMethod.GetTypicalMethodDefinition();
-            TypeDesc openImplementationType = implementationType.GetTypeDefinition();
 
-            var openCallingMethodNameAndSig = factory.NativeLayout.MethodNameAndSignatureVertex(openCallingMethod);
-            dependencies.Add(new DependencyListEntry(factory.NativeLayout.PlacedSignatureVertex(openCallingMethodNameAndSig), "interface gvm table calling method signature"));
+            dependencies.Add(factory.NecessaryTypeSymbol(implementationType.GetTypeDefinition()), "Interface GVM implementation type");
+            factory.MetadataManager.AddNativeLayoutMetadataDependencies(dependencies, factory, openCallingMethod);
 
             // Implementation could be null if this is a default interface method reabstraction or diamond. We need to record those.
             if (implementationMethod != null)
             {
                 MethodDesc openImplementationMethod = implementationMethod.GetTypicalMethodDefinition();
                 dependencies.Add(new DependencyListEntry(factory.NecessaryTypeSymbol(openImplementationMethod.OwningType), "interface gvm table implementation method owning type"));
-                var openImplementationMethodNameAndSig = factory.NativeLayout.MethodNameAndSignatureVertex(openImplementationMethod);
-                dependencies.Add(new DependencyListEntry(factory.NativeLayout.PlacedSignatureVertex(openImplementationMethodNameAndSig), "interface gvm table implementation method signature"));
+
+                factory.MetadataManager.AddNativeLayoutMetadataDependencies(dependencies, factory, openImplementationMethod);
             }
 
-            if (!openImplementationType.IsInterface)
-            {
-                for(int index = 0; index < openImplementationType.RuntimeInterfaces.Length; index++)
-                {
-                    if (openImplementationType.RuntimeInterfaces[index] == callingMethod.OwningType)
-                    {
-                        TypeDesc currentInterface = openImplementationType.RuntimeInterfaces[index];
-                        var currentInterfaceSignature = factory.NativeLayout.TypeSignatureVertex(currentInterface);
-                        dependencies.Add(new DependencyListEntry(factory.NativeLayout.PlacedSignatureVertex(currentInterfaceSignature), "interface gvm table interface signature"));
-                    }
-                }
-            }
+            var currentInterfaceSignature = factory.NativeLayout.TypeSignatureVertex(callingMethod.OwningType);
+            dependencies.Add(new DependencyListEntry(factory.NativeLayout.PlacedSignatureVertex(currentInterfaceSignature), "interface gvm table interface signature"));
         }
 
         private void AddGenericVirtualMethodImplementation(MethodDesc callingMethod, TypeDesc implementationType, MethodDesc implementationMethod, DefaultInterfaceMethodResolution resolution)
@@ -95,29 +83,14 @@ namespace ILCompiler.DependencyAnalysis
                 _interfaceGvmSlots[openCallingMethod] = new HashSet<object>();
             _interfaceGvmSlots[openCallingMethod].Add(openImplementationMethod);
 
-            // If the implementation method is implementing some interface method, compute which
-            // interface explicitly implemented on the type that the current method implements an interface method for.
-            // We need this because at runtime, the interfaces explicitly implemented on the type will have
-            // runtime-determined signatures that we can use to make generic substitutions and check for interface matching.
-            if (!openImplementationType.IsInterface)
-            {
-                if (!_interfaceImpls.ContainsKey(openImplementationMethod))
-                    _interfaceImpls[openImplementationMethod] = new Dictionary<TypeDesc, HashSet<int>>();
-                if (!_interfaceImpls[openImplementationMethod].ContainsKey(openImplementationType))
-                    _interfaceImpls[openImplementationMethod][openImplementationType] = new HashSet<int>();
+            // Runtime resolution substitutes the implementation type's arguments into this
+            // interface signature, which may name the implementation type itself.
+            if (!_interfaceImpls.ContainsKey(openImplementationMethod))
+                _interfaceImpls[openImplementationMethod] = new Dictionary<TypeDesc, HashSet<TypeDesc>>();
+            if (!_interfaceImpls[openImplementationMethod].ContainsKey(openImplementationType))
+                _interfaceImpls[openImplementationMethod][openImplementationType] = new HashSet<TypeDesc>();
 
-                int numIfacesAdded = 0;
-                for (int index = 0; index < openImplementationType.RuntimeInterfaces.Length; index++)
-                {
-                    if (openImplementationType.RuntimeInterfaces[index] == callingMethod.OwningType)
-                    {
-                        _interfaceImpls[openImplementationMethod][openImplementationType].Add(index);
-                        numIfacesAdded++;
-                    }
-                }
-
-                Debug.Assert(numIfacesAdded > 0);
-            }
+            _interfaceImpls[openImplementationMethod][openImplementationType].Add(callingMethod.OwningType);
         }
 
         public override ObjectData GetData(NodeFactory factory, bool relocsOnly = false)
@@ -153,10 +126,10 @@ namespace ILCompiler.DependencyAnalysis
 
                 // Emit the method signature and containing type of the current interface method
                 uint typeId = _externalReferences.GetIndex(factory.NecessaryTypeSymbol(callingMethod.OwningType));
-                var nameAndSig = factory.NativeLayout.PlacedSignatureVertex(factory.NativeLayout.MethodNameAndSignatureVertex(callingMethod));
+                int callingMethodToken = factory.MetadataManager.GetMetadataHandleForMethod(factory, callingMethod);
                 Vertex vertex = nativeFormatWriter.GetTuple(
                     nativeFormatWriter.GetUnsignedConstant(typeId),
-                    nativeFormatWriter.GetUnsignedConstant((uint)nameAndSig.SavedVertex.VertexOffset));
+                    nativeFormatWriter.GetUnsignedConstant((uint)callingMethodToken));
 
                 // Emit the method name / sig and containing type of each GVM target method for the current interface method entry
                 vertex = nativeFormatWriter.GetTuple(vertex, nativeFormatWriter.GetUnsignedConstant((uint)gvmEntry.Value.Count));
@@ -164,11 +137,11 @@ namespace ILCompiler.DependencyAnalysis
                 {
                     if (impl is MethodDesc implementationMethod)
                     {
-                        nameAndSig = factory.NativeLayout.PlacedSignatureVertex(factory.NativeLayout.MethodNameAndSignatureVertex(implementationMethod));
+                        int implementationMethodToken = factory.MetadataManager.GetMetadataHandleForMethod(factory, implementationMethod);
                         typeId = _externalReferences.GetIndex(factory.NecessaryTypeSymbol(implementationMethod.OwningType));
                         vertex = nativeFormatWriter.GetTuple(
                             vertex,
-                            nativeFormatWriter.GetUnsignedConstant((uint)nameAndSig.SavedVertex.VertexOffset),
+                            nativeFormatWriter.GetUnsignedConstant((uint)implementationMethodToken),
                             nativeFormatWriter.GetUnsignedConstant(typeId));
                     }
                     else
@@ -204,11 +177,9 @@ namespace ILCompiler.DependencyAnalysis
 
                             // Emit information on which interfaces the current method entry provides implementations for
                             vertex = nativeFormatWriter.GetTuple(vertex, nativeFormatWriter.GetUnsignedConstant((uint)currentImpl.Value.Count));
-                            foreach (var ifaceId in currentImpl.Value)
+                            foreach (TypeDesc currentInterface in currentImpl.Value)
                             {
                                 // Emit the signature of the current interface implemented by the method
-                                Debug.Assert(((uint)ifaceId) < implementationType.RuntimeInterfaces.Length);
-                                TypeDesc currentInterface = implementationType.RuntimeInterfaces[ifaceId];
                                 var typeSig = factory.NativeLayout.PlacedSignatureVertex(factory.NativeLayout.TypeSignatureVertex(currentInterface));
                                 vertex = nativeFormatWriter.GetTuple(vertex, nativeFormatWriter.GetUnsignedConstant((uint)typeSig.SavedVertex.VertexOffset));
                             }
@@ -224,8 +195,6 @@ namespace ILCompiler.DependencyAnalysis
             _interfaceGvmSlots = null;
 
             byte[] streamBytes = nativeFormatWriter.Save();
-
-            _size = streamBytes.Length;
 
             return new ObjectData(streamBytes, Array.Empty<Relocation>(), 1, new ISymbolDefinitionNode[] { this });
         }

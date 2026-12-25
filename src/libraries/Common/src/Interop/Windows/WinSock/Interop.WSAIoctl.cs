@@ -10,8 +10,9 @@ internal static partial class Interop
     internal static partial class Winsock
     {
         // Used with SIOGETEXTENSIONFUNCTIONPOINTER - we're assuming that will never block.
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.Ws2_32, SetLastError = true)]
-        internal static partial SocketError WSAIoctl(
+        internal static unsafe partial SocketError WSAIoctl(
             SafeSocketHandle socketHandle,
             int ioControlCode,
             ref Guid guid,
@@ -22,8 +23,9 @@ internal static partial class Interop
             IntPtr shouldBeNull,
             IntPtr shouldBeNull2);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.Ws2_32, EntryPoint = "WSAIoctl", SetLastError = true)]
-        internal static partial SocketError WSAIoctl_Blocking(
+        internal static unsafe partial SocketError WSAIoctl_Blocking(
             SafeSocketHandle socketHandle,
             int ioControlCode,
             byte[]? inBuffer,

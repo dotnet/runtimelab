@@ -37,40 +37,14 @@ namespace System.Reflection.Runtime.General
 {
     internal static partial class TypeUnifier
     {
-        [FeatureSwitchDefinition("System.Reflection.IsTypeConstructionEagerlyValidated")]
-        // This can be replaced at native compile time using a feature switch.
-        internal static bool IsTypeConstructionEagerlyValidated => true;
-
         public static RuntimeTypeInfo GetArrayType(this RuntimeTypeInfo elementType)
         {
             return RuntimeArrayTypeInfo.GetArrayTypeInfo(elementType, multiDim: false, rank: 1);
         }
 
-        public static RuntimeTypeInfo GetArrayTypeWithTypeHandle(this RuntimeTypeInfo elementType)
-        {
-            return RuntimeArrayTypeInfo.GetArrayTypeInfo(elementType, multiDim: false, rank: 1).WithVerifiedTypeHandle(elementType);
-        }
-
         public static RuntimeTypeInfo GetMultiDimArrayType(this RuntimeTypeInfo elementType, int rank)
         {
             return RuntimeArrayTypeInfo.GetArrayTypeInfo(elementType, multiDim: true, rank: rank);
-        }
-
-        public static RuntimeTypeInfo GetMultiDimArrayTypeWithTypeHandle(this RuntimeTypeInfo elementType, int rank)
-        {
-            return RuntimeArrayTypeInfo.GetArrayTypeInfo(elementType, multiDim: true, rank: rank).WithVerifiedTypeHandle(elementType);
-        }
-
-        private static RuntimeArrayTypeInfo WithVerifiedTypeHandle(this RuntimeArrayTypeInfo arrayType, RuntimeTypeInfo elementType)
-        {
-            // We only permit creating parameterized types if the pay-for-play policy specifically allows them *or* if the result
-            // type would be an open type.
-            RuntimeTypeHandle typeHandle = arrayType.InternalTypeHandleIfAvailable;
-            if (IsTypeConstructionEagerlyValidated
-                && typeHandle.IsNull() && !elementType.ContainsGenericParameters)
-                throw ReflectionCoreExecution.ExecutionEnvironment.CreateMissingMetadataException(arrayType.ToType());
-
-            return arrayType;
         }
 
         public static RuntimeTypeInfo GetByRefType(this RuntimeTypeInfo targetType)
@@ -83,34 +57,19 @@ namespace System.Reflection.Runtime.General
             return RuntimePointerTypeInfo.GetPointerTypeInfo(targetType);
         }
 
+        public static RuntimeTypeInfo GetFunctionPointerType(this RuntimeTypeInfo returnType, RuntimeTypeInfo[] parameterTypes, bool isUnmanaged)
+        {
+            return RuntimeFunctionPointerTypeInfo.GetFunctionPointerTypeInfo(returnType, parameterTypes, isUnmanaged);
+        }
+
         public static RuntimeTypeInfo GetConstructedGenericTypeNoConstraintCheck(this RuntimeTypeInfo genericTypeDefinition, RuntimeTypeInfo[] genericTypeArguments)
         {
             return RuntimeConstructedGenericTypeInfo.GetRuntimeConstructedGenericTypeInfoNoConstraintCheck(genericTypeDefinition, genericTypeArguments);
         }
 
-        public static RuntimeTypeInfo GetConstructedGenericTypeWithTypeHandle(this RuntimeTypeInfo genericTypeDefinition, RuntimeTypeInfo[] genericTypeArguments)
+        public static RuntimeTypeInfo GetConstructedGenericType(this RuntimeTypeInfo genericTypeDefinition, RuntimeTypeInfo[] genericTypeArguments)
         {
-            return RuntimeConstructedGenericTypeInfo.GetRuntimeConstructedGenericTypeInfo(genericTypeDefinition, genericTypeArguments).WithVerifiedTypeHandle(genericTypeArguments);
-        }
-
-        private static RuntimeConstructedGenericTypeInfo WithVerifiedTypeHandle(this RuntimeConstructedGenericTypeInfo genericType, RuntimeTypeInfo[] genericTypeArguments)
-        {
-            // We only permit creating parameterized types if the pay-for-play policy specifically allows them *or* if the result
-            // type would be an open type.
-            RuntimeTypeHandle typeHandle = genericType.InternalTypeHandleIfAvailable;
-            if (IsTypeConstructionEagerlyValidated && typeHandle.IsNull())
-            {
-                bool atLeastOneOpenType = false;
-                foreach (RuntimeTypeInfo genericTypeArgument in genericTypeArguments)
-                {
-                    if (genericTypeArgument.ContainsGenericParameters)
-                        atLeastOneOpenType = true;
-                }
-                if (!atLeastOneOpenType)
-                    throw ReflectionCoreExecution.ExecutionEnvironment.CreateMissingMetadataException(genericType.ToType());
-            }
-
-            return genericType;
+            return RuntimeConstructedGenericTypeInfo.GetRuntimeConstructedGenericTypeInfo(genericTypeDefinition, genericTypeArguments);
         }
 
         public static RuntimeTypeInfo GetRuntimeTypeInfoForRuntimeTypeHandle(this RuntimeTypeHandle typeHandle)
@@ -150,17 +109,12 @@ namespace System.Reflection.Runtime.TypeInfos
         {
             Debug.Assert(multiDim || rank == 1);
 
+            if (elementType.IsByRef || elementType.IsVoid || elementType.IsByRefLike)
+                throw new TypeLoadException(SR.Format(SR.ArgumentException_InvalidArrayElementType, elementType));
+
             RuntimeTypeHandle elementTypeHandle = elementType.InternalTypeHandleIfAvailable;
             if (elementTypeHandle.IsNull())
                 return default(RuntimeTypeHandle);
-
-            // The check is here on purpose - one of the implementations of IsByRefLike contains a custom attribute
-            // search and those are very expensive from size on disk footprint perspective. We purposefully
-            // place this call in a path that won't be part of the executable image unless more advanced reflection services
-            // are also needed ("pay for play"). We really don't want a typeof() to push the app into requiring the full reflection
-            // stack to be compiled into the final executable.
-            if (elementType.IsByRefLike)
-                throw new TypeLoadException(SR.Format(SR.ArgumentException_InvalidArrayElementType, elementType));
 
             RuntimeTypeHandle typeHandle;
             if (!multiDim)
@@ -181,8 +135,6 @@ namespace System.Reflection.Runtime.TypeInfos
         {
             protected sealed override RuntimeArrayTypeInfo Factory(UnificationKey key)
             {
-                ValidateElementType(key.ElementType, multiDim: false, rank: 1);
-
                 return new RuntimeArrayTypeInfo(key, multiDim: false, rank: 1);
             }
 
@@ -198,8 +150,6 @@ namespace System.Reflection.Runtime.TypeInfos
 
             protected sealed override RuntimeArrayTypeInfo Factory(UnificationKey key)
             {
-                ValidateElementType(key.ElementType, multiDim: true, rank: _rank);
-
                 return new RuntimeArrayTypeInfo(key, multiDim: true, rank: _rank);
             }
 
@@ -218,14 +168,6 @@ namespace System.Reflection.Runtime.TypeInfos
             }
 
             public static readonly TypeTableForMultiDimArrayTypeTables Table = new TypeTableForMultiDimArrayTypeTables();
-        }
-
-        private static void ValidateElementType(RuntimeTypeInfo elementType, bool multiDim, int rank)
-        {
-            Debug.Assert(multiDim || rank == 1);
-
-            if (elementType.IsByRef || elementType.IsVoid)
-                throw new TypeLoadException(SR.Format(SR.ArgumentException_InvalidArrayElementType, elementType));
         }
     }
 

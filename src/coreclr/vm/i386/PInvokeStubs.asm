@@ -20,12 +20,6 @@
         option  casemap:none
         .code
 
-extern _s_gsCookie:DWORD
-extern ??_7InlinedCallFrame@@6B@:DWORD
-extern _g_TrapReturningThreads:DWORD
-
-extern @JIT_PInvokeEndRarePath@0:proc
-
 .686P
 .XMM
 
@@ -37,13 +31,8 @@ extern @JIT_PInvokeEndRarePath@0:proc
 ;
 _JIT_PInvokeBegin@4 PROC public
 
-        mov             eax, dword ptr [_s_gsCookie]
-        mov             dword ptr [ecx], eax
-        add             ecx, SIZEOF_GSCookie
-
-        ;; set first slot to the value of InlinedCallFrame::`vftable' (checked by runtime code)
-        lea             eax,[??_7InlinedCallFrame@@6B@]
-        mov             dword ptr [ecx], eax
+        ;; set first slot to the value of InlinedCallFrame identifier (checked by runtime code)
+        mov             dword ptr [ecx], FRAMETYPE_InlinedCallFrame
 
         mov             dword ptr [ecx + InlinedCallFrame__m_Datum], edx
 
@@ -75,36 +64,35 @@ _JIT_PInvokeBegin@4 ENDP
 
 ;
 ; in:
-; InlinedCallFrame (ecx) = pointer to the InlinedCallFrame data, including the GS cookie slot (GS cookie right
-;                          before actual InlinedCallFrame data)
+; InlinedCallFrame (edi) = pointer to the InlinedCallFrame data
+; out:
+; Thread (esi) = pointer to Thread data
 ;
 ;
-_JIT_PInvokeEnd@4 PROC public
+_JIT_InitPInvokeFrame@4 PROC public
 
-        add             ecx, SIZEOF_GSCookie
+        ;; esi = GetThread(). Trashes eax
+        INLINE_GETTHREAD esi, eax
 
-        ;; edx = GetThread(). Trashes eax
-        INLINE_GETTHREAD edx, eax
+        ;; edi = pFrame
+        ;; esi = pThread
 
-        ;; ecx = pFrame
-        ;; edx = pThread
+        ;; set first slot to the value of InlinedCallFrame identifier (checked by runtime code)
+        mov             dword ptr [edi], FRAMETYPE_InlinedCallFrame
 
-        ;; pThread->m_fPreemptiveGCDisabled = 1
-        mov             dword ptr [edx + Thread_m_fPreemptiveGCDisabled], 1
+        ;; pFrame->m_Next = pThread->m_pFrame;
+        mov             eax, dword ptr [esi + Thread_m_pFrame]
+        mov             dword ptr [edi + Frame__m_Next], eax
 
-        ;; Check return trap
-        cmp             [_g_TrapReturningThreads], 0
-        jnz             RarePath
+        mov             dword ptr [edi + InlinedCallFrame__m_pCalleeSavedFP], ebp
+        mov             dword ptr [edi + InlinedCallFrame__m_pCallerReturnAddress], 0
 
-        ;; pThread->m_pFrame = pFrame->m_Next
-        mov             eax, dword ptr [ecx + Frame__m_Next]
-        mov             dword ptr [edx + Thread_m_pFrame], eax
+        ;; pThread->m_pFrame = pFrame;
+        mov             dword ptr [esi + Thread_m_pFrame], edi
 
+        ;; leave current Thread in ESI
         ret
 
-RarePath:
-        jmp             @JIT_PInvokeEndRarePath@0
-
-_JIT_PInvokeEnd@4 ENDP
+_JIT_InitPInvokeFrame@4 ENDP
 
         end

@@ -2,8 +2,10 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Xunit;
+using TestLibrary;
 
 public class SetLastErrorTest
 {
@@ -62,6 +64,18 @@ public class SetLastErrorTest
         Assert.Equal(0, actual);
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int ReadLastSystemError() => Marshal.GetLastSystemError();
+
+    [Fact]
+    public static void ColdCallPreservesLastSystemError()
+    {
+        const int ExpectedError = 1234;
+        Marshal.SetLastSystemError(ExpectedError);
+        int actual = ReadLastSystemError();
+        Assert.Equal(ExpectedError, actual);
+    }
+    [ActiveIssue("needs triage", TestPlatforms.iOS | TestPlatforms.tvOS | TestPlatforms.MacCatalyst)]
     [Fact]
     [ActiveIssue("https://github.com/dotnet/runtime/issues/91388", typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
     public static int TestEntryPoint()

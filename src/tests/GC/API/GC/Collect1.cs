@@ -5,9 +5,11 @@
 
 using System;
 using Xunit;
+using TestLibrary;
 
 public class Test_Collect1
 {
+    [SkipOnCoreClr("This test is not compatible with GC stress.", RuntimeTestModes.AnyGCStress)]
     [Fact]
     public static int TestEntryPoint()
     {

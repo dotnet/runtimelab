@@ -10,6 +10,8 @@
 //
 
 #include "common.h"
+#include <minipal/thread.h>
+#include "CLREventBase.h"
 #include "vars.hpp"
 #include "eeconfig.h"
 #include "dllimport.h"
@@ -18,8 +20,8 @@
 #include "stubgen.h"
 #include "eventtrace.h"
 #include "array.h"
-#include "fstream.h"
 #include "hash.h"
+#include "minipal/time.h"
 
 #include "appdomain.hpp"
 #include "qcall.h"
@@ -27,6 +29,7 @@
 #include "eventtracebase.h"
 #include "multicorejit.h"
 #include "multicorejitimpl.h"
+#include <dn-stdio.h>
 
 void MulticoreJitFireEtw(const WCHAR * pAction, const WCHAR * pTarget, int p1, int p2, int p3)
 {
@@ -57,7 +60,7 @@ void MulticoreJitFireEtwA(const WCHAR * pAction, const char * pTarget, int p1, i
     }
     EX_CATCH
     { }
-    EX_END_CATCH(SwallowAllExceptions);
+    EX_END_CATCH
 #endif // FEATURE_EVENT_TRACE
 }
 
@@ -85,7 +88,7 @@ void MulticoreJitFireEtwMethodCodeReturned(MethodDesc * pMethod)
     }
     EX_CATCH
     { }
-    EX_END_CATCH(SwallowAllExceptions);
+    EX_END_CATCH
 }
 
 #ifdef MULTICOREJIT_LOGGING
@@ -99,7 +102,7 @@ void _MulticoreJitTrace(const char * format, ...)
 
     if (s_startTick == 0)
     {
-        s_startTick = GetTickCount();
+        s_startTick = (unsigned)minipal_lowres_ticks();
     }
 
     va_list args;
@@ -108,7 +111,7 @@ void _MulticoreJitTrace(const char * format, ...)
 #ifdef LOGGING
     LogSpew2      (LF2_MULTICOREJIT, LL_INFO100, "Mcj ");
     LogSpew2Valist(LF2_MULTICOREJIT, LL_INFO100, format, args);
-    LogSpew2      (LF2_MULTICOREJIT, LL_INFO100, ", (time=%d ms)\n", GetTickCount() - s_startTick);
+    LogSpew2      (LF2_MULTICOREJIT, LL_INFO100, ", (time=%d ms)\n", (unsigned)minipal_lowres_ticks() - s_startTick);
 #else
 
     // Following LogSpewValist(DWORD facility, DWORD level, const char *fmt, va_list args)
@@ -116,11 +119,11 @@ void _MulticoreJitTrace(const char * format, ...)
 
     int len;
 
-    len  =  sprintf_s(buffer,       ARRAY_SIZE(buffer),       "Mcj TID %04x: ", GetCurrentThreadId());
+    len  =  sprintf_s(buffer,       ARRAY_SIZE(buffer),       "Mcj TID %04zx: ", minipal_get_current_thread_id());
     len += _vsnprintf_s(buffer + len, ARRAY_SIZE(buffer) - len, format, args);
-    len +=  sprintf_s(buffer + len, ARRAY_SIZE(buffer) - len, ", (time=%d ms)\r\n", GetTickCount() - s_startTick);
+    len +=  sprintf_s(buffer + len, ARRAY_SIZE(buffer) - len, ", (time=%d ms)\r\n", (unsigned)minipal_lowres_ticks() - s_startTick);
 
-    OutputDebugStringA(buffer);
+    OutputDebugStringUtf8(buffer);
 #endif
 
     va_end(args);
@@ -153,22 +156,23 @@ HRESULT MulticoreJitRecorder::WriteOutput()
 
     EX_TRY
     {
-        CFileStream fileStream;
+        FILE* fp;
 
-        if (SUCCEEDED(hr = fileStream.OpenForWrite(m_fullFileName.GetUnicode())))
+        if (fopen_lp(&fp, m_fullFileName.GetUnicode(), W("wb")) == 0)
         {
-            hr = WriteOutput(& fileStream);
+            hr = WriteOutput(fp);
+            fclose(fp);
         }
     }
     EX_CATCH
     { }
-    EX_END_CATCH(SwallowAllExceptions);
+    EX_END_CATCH
 
     return hr;
 }
 
 
-HRESULT WriteData(IStream * pStream, const void * pData, unsigned len)
+HRESULT WriteData(FILE * fp, const void * pData, unsigned len)
 {
     CONTRACTL
     {
@@ -178,11 +182,11 @@ HRESULT WriteData(IStream * pStream, const void * pData, unsigned len)
     }
     CONTRACTL_END
 
-    ULONG cbWritten;
+    size_t cbWritten = fwrite(pData, 1, len, fp);
 
-    HRESULT hr = pStream->Write(pData, len, & cbWritten);
+    HRESULT hr = S_OK;
 
-    if (SUCCEEDED(hr) && (cbWritten != len))
+    if (cbWritten != len)
     {
         hr = E_FAIL;
     }
@@ -191,7 +195,7 @@ HRESULT WriteData(IStream * pStream, const void * pData, unsigned len)
 }
 
 // Write string, round to DWORD alignment
-HRESULT WriteString(const void * pString, unsigned len, IStream * pStream)
+HRESULT WriteString(const void * pString, unsigned len, FILE * fp)
 {
     CONTRACTL
     {
@@ -201,25 +205,25 @@ HRESULT WriteString(const void * pString, unsigned len, IStream * pStream)
     }
     CONTRACTL_END;
 
-    ULONG cbWritten = 0;
+    size_t cbWritten = fwrite(pString, 1, len, fp);
 
-    HRESULT hr;
-
-    hr = pStream->Write(pString, len, & cbWritten);
-
-    if (SUCCEEDED(hr))
+    if (cbWritten == (size_t)len)
     {
         len = RoundUp(len) - len;
 
-        if (len != 0)
+        if (len == 0)
         {
-            cbWritten = 0;
-
-            hr = pStream->Write(& cbWritten, len, & cbWritten);
+            return S_OK;
         }
+
+        uint32_t temp = 0;
+        cbWritten = fwrite(&temp, 1, len, fp);
+
+        if (cbWritten == (size_t)len)
+            return S_OK;
     }
 
-    return hr;
+    return E_FAIL;
 }
 
 
@@ -280,7 +284,7 @@ bool ModuleVersion::GetModuleVersion(Module * pModule)
     {
         hr = E_FAIL;
     }
-    EX_END_CATCH(SwallowAllExceptions);
+    EX_END_CATCH
 
     return SUCCEEDED(hr);
 }
@@ -328,7 +332,7 @@ bool RecorderModuleInfo::SetModule(Module * pMod)
 //
 /////////////////////////////////////////////////////
 
-HRESULT MulticoreJitRecorder::WriteModuleRecord(IStream * pStream, const RecorderModuleInfo & module)
+HRESULT MulticoreJitRecorder::WriteModuleRecord(FILE * fp, const RecorderModuleInfo & module)
 {
     CONTRACTL
     {
@@ -354,15 +358,15 @@ HRESULT MulticoreJitRecorder::WriteModuleRecord(IStream * pStream, const Recorde
     mod.wLoadLevel     = (unsigned short) module.loadLevel;
     mod.flags          = module.flags;
 
-    hr = WriteData(pStream, & mod, sizeof(mod));
+    hr = WriteData(fp, & mod, sizeof(mod));
 
     if (SUCCEEDED(hr))
     {
-        hr = WriteString(pModuleName, lenModuleName, pStream);
+        hr = WriteString(pModuleName, lenModuleName, fp);
 
         if (SUCCEEDED(hr))
         {
-            hr = WriteString(pAssemblyName, lenAssemblyName, pStream);
+            hr = WriteString(pAssemblyName, lenAssemblyName, fp);
         }
     }
 
@@ -370,7 +374,7 @@ HRESULT MulticoreJitRecorder::WriteModuleRecord(IStream * pStream, const Recorde
 }
 
 
-HRESULT MulticoreJitRecorder::WriteOutput(IStream * pStream)
+HRESULT MulticoreJitRecorder::WriteOutput(FILE * fp)
 {
     CONTRACTL
     {
@@ -398,7 +402,6 @@ HRESULT MulticoreJitRecorder::WriteOutput(IStream * pStream)
         }
 
         MethodDesc * pMethod = m_JitInfoArray[i].GetMethodDescAndClean();
-
         if (m_JitInfoArray[i].IsGenericMethodInfo())
         {
             SigBuilder sigBuilder;
@@ -411,7 +414,7 @@ HRESULT MulticoreJitRecorder::WriteOutput(IStream * pStream)
             EX_CATCH
             {
             }
-            EX_END_CATCH(SwallowAllExceptions);
+            EX_END_CATCH
 
             if (!fSuccess)
             {
@@ -442,6 +445,11 @@ HRESULT MulticoreJitRecorder::WriteOutput(IStream * pStream)
             _ASSERTE(m_JitInfoArray[i].IsNonGenericMethodInfo());
 
             unsigned token = pMethod->GetMemberDef();
+            if (IsNilToken(token))
+            {
+                skipped++;
+                continue;
+            }
             m_JitInfoArray[i].PackTokenForNonGenericMethod(token);
         }
     }
@@ -479,14 +487,14 @@ HRESULT MulticoreJitRecorder::WriteOutput(IStream * pStream)
 
         _ASSERTE((sizeof(header) % sizeof(unsigned)) == 0);
 
-        hr = WriteData(pStream, & header, sizeof(header));
+        hr = WriteData(fp, & header, sizeof(header));
     }
 
     DWORD dwData = 0;
 
     for (unsigned i = 0; SUCCEEDED(hr) && (i < m_ModuleCount); i ++)
     {
-        hr = WriteModuleRecord(pStream, m_ModuleList[i]);
+        hr = WriteModuleRecord(fp, m_ModuleList[i]);
     }
 
     for (LONG i = 0 ; i < m_JitInfoCount && SUCCEEDED(hr); i++)
@@ -497,7 +505,7 @@ HRESULT MulticoreJitRecorder::WriteOutput(IStream * pStream)
             _ASSERTE(m_JitInfoArray[i].IsFullyInitialized());
 
             DWORD data1 = m_JitInfoArray[i].GetRawModuleData();
-            hr = WriteData(pStream, &data1, sizeof(data1));
+            hr = WriteData(fp, &data1, sizeof(data1));
         }
         else if (m_JitInfoArray[i].IsGenericMethodInfo())
         {
@@ -515,19 +523,19 @@ HRESULT MulticoreJitRecorder::WriteOutput(IStream * pStream)
             DWORD sigSize = m_JitInfoArray[i].GetMethodSignatureSize();
             DWORD paddingSize = m_JitInfoArray[i].GetMethodRecordPaddingSize();
 
-            hr = WriteData(pStream, &data1, sizeof(data1));
+            hr = WriteData(fp, &data1, sizeof(data1));
             if (SUCCEEDED(hr))
             {
-                hr = WriteData(pStream, &data2, sizeof(data2));
+                hr = WriteData(fp, &data2, sizeof(data2));
             }
             if (SUCCEEDED(hr))
             {
-                hr = WriteData(pStream, pSignature, sigSize);
+                hr = WriteData(fp, pSignature, sigSize);
             }
             if (SUCCEEDED(hr) && paddingSize > 0)
             {
                 DWORD tmp = 0;
-                hr = WriteData(pStream, &tmp, paddingSize);
+                hr = WriteData(fp, &tmp, paddingSize);
             }
         }
         else
@@ -538,10 +546,16 @@ HRESULT MulticoreJitRecorder::WriteOutput(IStream * pStream)
             DWORD data1 = m_JitInfoArray[i].GetRawMethodData1();
             unsigned data2 = m_JitInfoArray[i].GetRawMethodData2NonGeneric();
 
-            hr = WriteData(pStream, &data1, sizeof(data1));
+            if (data2 == 0)
+            {
+                // Skipped method
+                continue;
+            }
+
+            hr = WriteData(fp, &data1, sizeof(data1));
             if (SUCCEEDED(hr))
             {
-                hr = WriteData(pStream, &data2, sizeof(data2));
+                hr = WriteData(fp, &data2, sizeof(data2));
             }
         }
     }
@@ -786,9 +800,9 @@ HRESULT MulticoreJitModuleEnumerator::EnumerateLoadedModules(AppDomain * pDomain
 
     AppDomain::AssemblyIterator appIt = pDomain->IterateAssembliesEx((AssemblyIterationFlags)(kIncludeLoaded | kIncludeExecution));
 
-    CollectibleAssemblyHolder<Assembly *> pAssembly;
+    CollectibleAssemblyHolder pAssembly;
 
-    while (appIt.Next(pAssembly.This()) && SUCCEEDED(hr))
+    while (appIt.Next(&pAssembly) && SUCCEEDED(hr))
     {
         {
             hr = HandleAssembly(pAssembly);
@@ -1050,10 +1064,10 @@ HRESULT MulticoreJitRecorder::StartProfile(const WCHAR * pRoot, const WCHAR * pF
                 {
                     MulticoreJitTrace(("Delay main thread %d ms", g_MulticoreJitDelay));
 
-                    ClrSleepEx(g_MulticoreJitDelay, FALSE);
+                    minipal_sleep(g_MulticoreJitDelay);
                 }
 
-                player.SuppressRelease();
+                player.Detach();
             }
 
             MulticoreJitTrace(("ProcessProfile('%s') returns %x", m_fullFileName.GetUTF8(), hr1));
@@ -1160,7 +1174,6 @@ void MulticoreJitManager::StartProfile(AppDomain * pDomain, AssemblyBinder *pBin
     {
         THROWS;
         MODE_PREEMPTIVE;
-        INJECT_FAULT(COMPlusThrowOM(););
         CAN_TAKE_LOCK;
     }
     CONTRACTL_END;
@@ -1298,7 +1311,7 @@ void MulticoreJitManager::StopProfile(bool appDomainShutdown)
         {
             MulticoreJitTrace(("StopProfile(%d) throws exception", appDomainShutdown));
         }
-        EX_END_CATCH(SwallowAllExceptions);
+        EX_END_CATCH
 
         delete pRecorder;
     }
@@ -1312,14 +1325,7 @@ LONG g_nMulticoreAutoStart = 0;
 // Threading: calls into StartProfile
 void MulticoreJitManager::AutoStartProfile(AppDomain * pDomain)
 {
-    CONTRACTL
-    {
-        THROWS;
-        GC_TRIGGERS;
-        MODE_PREEMPTIVE;
-        INJECT_FAULT(COMPlusThrowOM(););
-    }
-    CONTRACTL_END;
+    STANDARD_VM_CONTRACT;
 
     CLRConfigStringHolder wszProfile(CLRConfig::GetConfigValue(CLRConfig::INTERNAL_MultiCoreJitProfile));
 
@@ -1342,11 +1348,7 @@ void MulticoreJitManager::AutoStartProfile(AppDomain * pDomain)
 
 MulticoreJitManager::MulticoreJitManager()
 {
-    CONTRACTL
-    {
-        THROWS;
-    }
-    CONTRACTL_END;
+    STANDARD_VM_CONTRACT;
 
     m_pMulticoreJitRecorder = NULL;
     m_fSetProfileRootCalled = 0;
@@ -1540,7 +1542,7 @@ DWORD MulticoreJitManager::EncodeModuleHelper(void * pModuleContext, Module * pR
 //    wszProfile  - profile name
 //    ptrNativeAssemblyBinder - the binding context
 //
-extern "C" void QCALLTYPE MultiCoreJIT_InternalStartProfile(_In_z_ LPCWSTR wszProfile, INT_PTR ptrNativeAssemblyBinder)
+extern "C" void QCALLTYPE MultiCoreJIT_StartProfile(_In_z_ LPCWSTR wszProfile, INT_PTR ptrNativeAssemblyBinder, QCallExceptionStatus* qcallError)
 {
     QCALL_CONTRACT;
 
@@ -1559,7 +1561,7 @@ extern "C" void QCALLTYPE MultiCoreJIT_InternalStartProfile(_In_z_ LPCWSTR wszPr
 }
 
 
-extern "C" void QCALLTYPE MultiCoreJIT_InternalSetProfileRoot(_In_z_ LPCWSTR wszProfilePath)
+extern "C" void QCALLTYPE MultiCoreJIT_SetProfileRoot(_In_z_ LPCWSTR wszProfilePath, QCallExceptionStatus* qcallError)
 {
     QCALL_CONTRACT;
 

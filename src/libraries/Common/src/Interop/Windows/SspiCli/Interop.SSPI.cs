@@ -20,25 +20,40 @@ internal static partial class Interop
         [StructLayout(LayoutKind.Sequential, Pack = 1)]
         internal struct CredHandle
         {
-            private IntPtr dwLower;
-            private IntPtr dwUpper;
+            private unsafe IntPtr dwLower;
+            private unsafe IntPtr dwUpper;
 
             public bool IsZero
             {
                 [MethodImpl(MethodImplOptions.AggressiveInlining)]
                 get
                 {
-                    return dwLower == IntPtr.Zero && dwUpper == IntPtr.Zero;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        return dwLower == IntPtr.Zero && dwUpper == IntPtr.Zero;
+                    }
                 }
             }
 
             internal void SetToInvalid()
             {
-                dwLower = IntPtr.Zero;
-                dwUpper = IntPtr.Zero;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    dwLower = IntPtr.Zero;
+                    dwUpper = IntPtr.Zero;
+                }
             }
 
-            public override string ToString() => $"{dwLower:x}:{dwUpper:x}";
+            public override string ToString()
+            {
+                // SAFETY: To be audited
+                unsafe
+                {
+                    return $"{dwLower:x}:{dwUpper:x}";
+                }
+            }
         }
 
         internal enum ContextAttribute
@@ -171,14 +186,14 @@ internal static partial class Interop
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        internal unsafe struct SCHANNEL_CRED
+        internal struct SCHANNEL_CRED
         {
             public const int CurrentVersion = 0x4;
 
             public int dwVersion;
             public int cCreds;
 
-            public Crypt32.CERT_CONTEXT** paCred;
+            public unsafe Crypt32.CERT_CONTEXT** paCred;
 
             public IntPtr hRootStore;               // == always null, OTHERWISE NOT RELIABLE
             public int cMappers;
@@ -205,13 +220,15 @@ internal static partial class Interop
                 SCH_CRED_REVOCATION_CHECK_END_CERT = 0x100,
                 SCH_CRED_IGNORE_NO_REVOCATION_CHECK = 0x800,
                 SCH_CRED_IGNORE_REVOCATION_OFFLINE = 0x1000,
+                SCH_CRED_CACHE_ONLY_URL_RETRIEVAL = 0x8000,
+                SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE = 0x20000,
                 SCH_SEND_AUX_RECORD = 0x00200000,
                 SCH_USE_STRONG_CRYPTO = 0x00400000,
             }
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        internal unsafe struct SCH_CREDENTIALS
+        internal struct SCH_CREDENTIALS
         {
             public const int CurrentVersion = 0x5;
 
@@ -219,7 +236,7 @@ internal static partial class Interop
             public int dwCredformat;
             public int cCreds;
 
-            public Crypt32.CERT_CONTEXT** paCred;
+            public unsafe Crypt32.CERT_CONTEXT** paCred;
 
             public IntPtr hRootStore;               // == always null, OTHERWISE NOT RELIABLE
             public int cMappers;
@@ -228,7 +245,7 @@ internal static partial class Interop
             public int dwSessionLifespan;
             public SCH_CREDENTIALS.Flags dwFlags;
             public int cTlsParameters;
-            public TLS_PARAMETERS* pTlsParameters;
+            public unsafe TLS_PARAMETERS* pTlsParameters;
 
             [Flags]
             public enum Flags
@@ -246,9 +263,10 @@ internal static partial class Interop
                 SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT = 0x400,
                 SCH_CRED_IGNORE_NO_REVOCATION_CHECK = 0x800,
                 SCH_CRED_IGNORE_REVOCATION_OFFLINE = 0x1000,
-                SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE = 0x2000,
+                SCH_CRED_CACHE_ONLY_URL_RETRIEVAL = 0x8000,
+                SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE = 0x20000,
                 SCH_SEND_ROOT_CERT = 0x40000,
-                SCH_SEND_AUX_RECORD =   0x00200000,
+                SCH_SEND_AUX_RECORD = 0x00200000,
                 SCH_USE_STRONG_CRYPTO = 0x00400000,
                 SCH_USE_PRESHAREDKEY_ONLY = 0x800000,
                 SCH_ALLOW_NULL_ENCRYPTION = 0x02000000,
@@ -256,13 +274,13 @@ internal static partial class Interop
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        internal unsafe struct TLS_PARAMETERS
+        internal struct TLS_PARAMETERS
         {
             public int cAlpnIds;                        // Valid for server applications only. Must be zero otherwise. Number of ALPN IDs in rgstrAlpnIds; set to 0 if applies to all.
-            public IntPtr rgstrAlpnIds;                 // Valid for server applications only. Must be NULL otherwise. Array of ALPN IDs that the following settings apply to; set to NULL if applies to all.
+            public unsafe UNICODE_STRING* rgstrAlpnIds;                 // Valid for server applications only. Must be NULL otherwise. Array of ALPN IDs that the following settings apply to; set to NULL if applies to all.
             public uint grbitDisabledProtocols;         // List protocols you DO NOT want negotiated.
             public int cDisabledCrypto;                 // Number of CRYPTO_SETTINGS structures; set to 0 if there are none.
-            public CRYPTO_SETTINGS* pDisabledCrypto;    // Array of CRYPTO_SETTINGS structures; set to NULL if there are none;
+            public unsafe CRYPTO_SETTINGS* pDisabledCrypto;    // Array of CRYPTO_SETTINGS structures; set to NULL if there are none;
             public TLS_PARAMETERS.Flags dwFlags;        // Optional flags to pass; set to 0 if there are none.
 
             [Flags]
@@ -275,12 +293,12 @@ internal static partial class Interop
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        internal unsafe struct CRYPTO_SETTINGS
+        internal struct CRYPTO_SETTINGS
         {
             public TlsAlgorithmUsage eAlgorithmUsage;   // How this algorithm is being used.
-            public UNICODE_STRING* strCngAlgId;         // CNG algorithm identifier.
+            public UNICODE_STRING strCngAlgId;          // CNG algorithm identifier.
             public int cChainingModes;                  // Set to 0 if CNG algorithm does not have a chaining mode.
-            public UNICODE_STRING* rgstrChainingModes;  // Set to NULL if CNG algorithm does not have a chaining mode.
+            public unsafe UNICODE_STRING* rgstrChainingModes;  // Set to NULL if CNG algorithm does not have a chaining mode.
             public int dwMinBitLength;                  // Minimum bit length for the specified CNG algorithm. Set to 0 if not defined or CNG algorithm implies bit length.
             public int dwMaxBitLength;                  // Maximum bit length for the specified CNG algorithm. Set to 0 if not defined or CNG algorithm implies bit length.
 
@@ -301,26 +319,30 @@ internal static partial class Interop
             public SecurityBufferType BufferType;
             public IntPtr pvBuffer;
 
-            public static readonly unsafe int Size = sizeof(SecBuffer);
+            public static readonly int Size = sizeof(SecBuffer);
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        internal unsafe struct SecBufferDesc
+        internal struct SecBufferDesc
         {
             public readonly int ulVersion;
             public readonly int cBuffers;
-            public void* pBuffers;
+            public unsafe void* pBuffers;
 
             public SecBufferDesc(int count)
             {
                 ulVersion = 0;
                 cBuffers = count;
-                pBuffers = null;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    pBuffers = null;
+                }
             }
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        internal unsafe struct SecPkgCred_ClientCertPolicy
+        internal struct SecPkgCred_ClientCertPolicy
         {
             public uint dwFlags;
             public Guid guidPolicyId;
@@ -329,16 +351,22 @@ internal static partial class Interop
             public BOOL fCheckRevocationFreshnessTime;
             public uint dwRevocationFreshnessTime;
             public BOOL fOmitUsageCheck;
-            public char* pwszSslCtlStoreName;
-            public char* pwszSslCtlIdentifier;
+            public unsafe char* pwszSslCtlStoreName;
+            public unsafe char* pwszSslCtlIdentifier;
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        internal unsafe struct SecPkgContext_SessionInfo
+        internal struct SecPkgContext_SessionInfo
         {
             public uint dwFlags;
             public uint cbSessionId;
-            public fixed byte rgbSessionId[32];
+            public SessionIdBuffer rgbSessionId;
+
+            [InlineArray(32)]
+            internal struct SessionIdBuffer
+            {
+                private byte _element0;
+            }
 
             [Flags]
             public enum Flags
@@ -348,13 +376,15 @@ internal static partial class Interop
             };
         }
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
-        internal static partial int EncryptMessage(
+        internal static unsafe partial int EncryptMessage(
             ref CredHandle contextHandle,
             uint qualityOfProtection,
             ref SecBufferDesc inputOutput,
             uint sequenceNumber);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
         internal static unsafe partial int DecryptMessage(
             ref CredHandle contextHandle,
@@ -362,37 +392,44 @@ internal static partial class Interop
             uint sequenceNumber,
             uint* qualityOfProtection);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
-        internal static partial int MakeSignature(
+        internal static unsafe partial int MakeSignature(
             ref CredHandle contextHandle,
             uint qualityOfProtection,
             ref SecBufferDesc inputOutput,
             uint sequenceNumber);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
         internal static unsafe partial int VerifySignature(
             ref CredHandle contextHandle,
             in SecBufferDesc input,
             uint sequenceNumber,
-            uint *qualityOfProtection);
+            uint* qualityOfProtection);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
-        internal static partial int QuerySecurityContextToken(
+        internal static unsafe partial int QuerySecurityContextToken(
             ref CredHandle phContext,
             out SecurityContextTokenHandle handle);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
-        internal static partial int FreeContextBuffer(
+        internal static unsafe partial int FreeContextBuffer(
             IntPtr contextBuffer);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
-        internal static partial int FreeCredentialsHandle(
+        internal static unsafe partial int FreeCredentialsHandle(
             ref CredHandle handlePtr);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
-        internal static partial int DeleteSecurityContext(
+        internal static unsafe partial int DeleteSecurityContext(
             ref CredHandle handlePtr);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
         internal static unsafe partial int AcceptSecurityContext(
             ref CredHandle credentialHandle,
@@ -405,24 +442,28 @@ internal static partial class Interop
             ref ContextFlags attributes,
             out long timeStamp);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
         internal static unsafe partial int QueryContextAttributesW(
             ref CredHandle contextHandle,
             ContextAttribute attribute,
             void* buffer);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
-        internal static partial int SetContextAttributesW(
+        internal static unsafe partial int SetContextAttributesW(
             ref CredHandle contextHandle,
             ContextAttribute attribute,
             byte[] buffer,
             int bufferSize);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
-        internal static partial int EnumerateSecurityPackagesW(
+        internal static unsafe partial int EnumerateSecurityPackagesW(
             out int pkgnum,
             out SafeFreeContextBuffer_SECURITY handle);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         internal static unsafe partial int AcquireCredentialsHandleW(
             string? principal,
@@ -435,6 +476,7 @@ internal static partial class Interop
             ref CredHandle handlePtr,
             out long timeStamp);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         internal static unsafe partial int AcquireCredentialsHandleW(
             string? principal,
@@ -447,6 +489,7 @@ internal static partial class Interop
             ref CredHandle handlePtr,
             out long timeStamp);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         internal static unsafe partial int AcquireCredentialsHandleW(
             string? principal,
@@ -459,6 +502,7 @@ internal static partial class Interop
             ref CredHandle handlePtr,
             out long timeStamp);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         internal static unsafe partial int AcquireCredentialsHandleW(
             string? principal,
@@ -471,6 +515,7 @@ internal static partial class Interop
             ref CredHandle handlePtr,
             out long timeStamp);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
         internal static unsafe partial int InitializeSecurityContextW(
             ref CredHandle credentialHandle,
@@ -486,32 +531,37 @@ internal static partial class Interop
             ref ContextFlags attributes,
             out long timeStamp);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
         internal static unsafe partial int CompleteAuthToken(
             void* inContextPtr,
             ref SecBufferDesc inputBuffers);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
         internal static unsafe partial int ApplyControlToken(
             void* inContextPtr,
             ref SecBufferDesc inputBuffers);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
-        internal static partial SECURITY_STATUS SspiFreeAuthIdentity(
+        internal static unsafe partial SECURITY_STATUS SspiFreeAuthIdentity(
             IntPtr authData);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-        internal static partial SECURITY_STATUS SspiEncodeStringsAsAuthIdentity(
+        internal static unsafe partial SECURITY_STATUS SspiEncodeStringsAsAuthIdentity(
             string userName,
             string domainName,
             string password,
             out SafeSspiAuthDataHandle authData);
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.SspiCli, SetLastError = true)]
-        internal static partial SECURITY_STATUS SetCredentialsAttributesW(
+        internal static unsafe partial SECURITY_STATUS SetCredentialsAttributesW(
             in CredHandle handlePtr,
-            long ulAttribute,
+            uint ulAttribute,
             in SecPkgCred_ClientCertPolicy pBuffer,
-            long cbBuffer);
+            uint cbBuffer);
     }
 }

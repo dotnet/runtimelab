@@ -16,6 +16,8 @@ typedef struct _EventPipeBlock EventPipeBlock;
 typedef struct _EventPipeBlockVtable EventPipeBlockVtable;
 typedef struct _EventPipeConfiguration EventPipeConfiguration;
 typedef struct _EventPipeEvent EventPipeEvent;
+typedef struct _EventPipeEventDefinition EventPipeEventDefinition;
+typedef struct _EventPipeEventTable EventPipeEventTable;
 typedef struct _EventPipeEventBlockBase EventPipeEventBlockBase;
 typedef struct _EventPipeEventBlock EventPipeEventBlock;
 typedef struct _EventPipeEventHeader EventPipeEventHeader;
@@ -31,10 +33,15 @@ typedef struct _EventPipeProvider EventPipeProvider;
 typedef struct _EventPipeProviderCallbackData EventPipeProviderCallbackData;
 typedef struct _EventPipeProviderCallbackDataQueue EventPipeProviderCallbackDataQueue;
 typedef struct _EventPipeProviderConfiguration EventPipeProviderConfiguration;
+typedef struct _EventPipeProviderEventFilter EventPipeProviderEventFilter;
+typedef struct _EventPipeProviderTracepointConfiguration EventPipeProviderTracepointConfiguration;
+typedef struct _EventPipeProviderTracepointSet EventPipeProviderTracepointSet;
 typedef struct _EventPipeExecutionCheckpoint EventPipeExecutionCheckpoint;
 typedef struct _EventPipeSession EventPipeSession;
 typedef struct _EventPipeSessionProvider EventPipeSessionProvider;
+typedef struct _EventPipeSessionProviderEventFilter EventPipeSessionProviderEventFilter;
 typedef struct _EventPipeSessionProviderList EventPipeSessionProviderList;
+typedef struct _EventPipeSessionProviderTracepointConfiguration EventPipeSessionProviderTracepointConfiguration;
 typedef struct _EventPipeSequencePoint EventPipeSequencePoint;
 typedef struct _EventPipeSequencePointBlock EventPipeSequencePointBlock;
 typedef struct _EventPipeStackBlock EventPipeStackBlock;
@@ -44,6 +51,7 @@ typedef struct _EventPipeSystemTime EventPipeSystemTime;
 typedef struct _EventPipeThread EventPipeThread;
 typedef struct _EventPipeThreadHolder EventPipeThreadHolder;
 typedef struct _EventPipeThreadSessionState EventPipeThreadSessionState;
+typedef struct _EventPipeSessionProviderTracepoint EventPipeSessionProviderTracepoint;
 typedef struct _FastSerializableObject FastSerializableObject;
 typedef struct _FastSerializableObjectVtable FastSerializableObjectVtable;
 typedef struct _FastSerializer FastSerializer;
@@ -147,8 +155,25 @@ typedef enum {
 	EP_SESSION_TYPE_LISTENER,
 	EP_SESSION_TYPE_IPCSTREAM,
 	EP_SESSION_TYPE_SYNCHRONOUS,
-	EP_SESSION_TYPE_FILESTREAM
+	EP_SESSION_TYPE_FILESTREAM,
+	EP_SESSION_TYPE_USEREVENTS
 } EventPipeSessionType ;
+
+typedef enum {
+	// Producers drop events when the circular buffer is full (default, lossy).
+	EP_BUFFERING_MODE_DROP,
+	// Producers block until the reader frees buffer capacity (non-lossy).
+	EP_BUFFERING_MODE_BLOCK
+} EventPipeBufferingMode;
+
+typedef enum {
+	// The event was written to a buffer.
+	EP_WRITE_EVENT_RESULT_WRITTEN,
+	// The event was not written (buffers full and dropping, oversized, suspended, or not enabled).
+	EP_WRITE_EVENT_RESULT_NOT_WRITTEN,
+	// The buffers are full in Block mode; the caller should park until the reader frees capacity, then retry.
+	EP_WRITE_EVENT_RESULT_BLOCKED
+} EventPipeWriteEventResult;
 
 typedef enum {
 	EP_STATE_NOT_INITIALIZED,
@@ -184,7 +209,7 @@ typedef int64_t ep_system_timestamp_t;
 // Define the event pipe callback to match the ETW callback signature.
 typedef void (EP_CALLBACK_CALLTYPE *EventPipeCallback)(
 	const uint8_t *source_id,
-	unsigned long is_enabled,
+	uint32_t is_enabled,
 	uint8_t level,
 	uint64_t match_any_keywords,
 	uint64_t match_all_keywords,

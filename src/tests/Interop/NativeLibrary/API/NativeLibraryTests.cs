@@ -38,6 +38,19 @@ public class NativeLibraryTests : IDisposable
     }
 
     [Fact]
+    public void LoadLibraryEmptyOrNullCharName_NameOnly()
+    {
+        EXPECT(LoadLibrary_NameOnly(string.Empty), TestResult.ArgumentBad);
+        EXPECT(TryLoadLibrary_NameOnly(string.Empty), TestResult.ArgumentBad);
+        EXPECT(LoadLibrary_NameOnly("\0notfound"), TestResult.ArgumentBad);
+        EXPECT(TryLoadLibrary_NameOnly("\0notfound"), TestResult.ArgumentBad);
+        EXPECT(LoadLibrary_NameOnly("notfound\0"), TestResult.ArgumentBad);
+        EXPECT(TryLoadLibrary_NameOnly("notfound\0"), TestResult.ArgumentBad);
+        EXPECT(LoadLibrary_NameOnly("not\0found"), TestResult.ArgumentBad);
+        EXPECT(TryLoadLibrary_NameOnly("not\0found"), TestResult.ArgumentBad);
+    }
+
+    [Fact]
     public void LoadLibraryOnInvalidFile_NameOnly()
     {
         string libName = Path.Combine(testBinDir, "NativeLibrary.cpp");
@@ -49,7 +62,7 @@ public class NativeLibraryTests : IDisposable
     [Fact]
     public void LoadLibraryRelativePaths_NameOnly()
     {
-        
+
         {
             string libName = Path.Combine("..", NativeLibraryToLoad.InvalidName, NativeLibraryToLoad.GetLibraryFileName(NativeLibraryToLoad.InvalidName));
             EXPECT(LoadLibrary_NameOnly(libName), TestResult.DllNotFound);
@@ -77,6 +90,15 @@ public class NativeLibraryTests : IDisposable
         string libName = Path.Combine(testBinDir, "notfound");
         EXPECT(LoadLibrary_WithAssembly(libName, assembly, null), TestResult.DllNotFound);
         EXPECT(TryLoadLibrary_WithAssembly(libName, assembly, null), TestResult.ReturnFailure);
+    }
+
+    [Fact]
+    public void LoadLibraryEmptyOrNullCharName_WithAssembly()
+    {
+        EXPECT(LoadLibrary_WithAssembly(string.Empty, assembly, null), TestResult.ArgumentBad);
+        EXPECT(TryLoadLibrary_WithAssembly(string.Empty, assembly, null), TestResult.ArgumentBad);
+        EXPECT(LoadLibrary_WithAssembly("\0notfound", assembly, null), TestResult.ArgumentBad);
+        EXPECT(TryLoadLibrary_WithAssembly("\0notfound", assembly, null), TestResult.ArgumentBad);
     }
 
     [Fact]
@@ -130,7 +152,7 @@ public class NativeLibraryTests : IDisposable
         OperatingSystem.IsWindows()
         && File.Exists(Path.Combine(Environment.SystemDirectory, "url.dll"));
 
-    [ConditionalFact(nameof(HasKnownLibraryInSystemDirectory))]
+    [ConditionalFact(typeof(NativeLibraryTests), nameof(HasKnownLibraryInSystemDirectory))]
     public void LoadSystemLibrary_WithSearchPath()
     {
         string libName = "url.dll";
@@ -142,9 +164,9 @@ public class NativeLibraryTests : IDisposable
         EXPECT(LoadLibrary_WithAssembly(libName, assembly, DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32));
         EXPECT(TryLoadLibrary_WithAssembly(libName, assembly, DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32));
 
-        // Library should not be found in the assembly directory, but should fall back to the default OS search which includes CWD on Windows
-        EXPECT(LoadLibrary_WithAssembly(libName, assembly, DllImportSearchPath.AssemblyDirectory));
-        EXPECT(TryLoadLibrary_WithAssembly(libName, assembly, DllImportSearchPath.AssemblyDirectory));
+        // Library should not be found in the assembly directory and should not fall back to the default OS search which includes CWD on Windows
+        EXPECT(LoadLibrary_WithAssembly(libName, assembly, DllImportSearchPath.AssemblyDirectory), TestResult.DllNotFound);
+        EXPECT(TryLoadLibrary_WithAssembly(libName, assembly, DllImportSearchPath.AssemblyDirectory), TestResult.ReturnFailure);
 
         // Library should not be found in application directory
         EXPECT(LoadLibrary_WithAssembly(libName, assembly, DllImportSearchPath.ApplicationDirectory), TestResult.DllNotFound);
@@ -182,7 +204,7 @@ public class NativeLibraryTests : IDisposable
 
         string subdirectory = Path.Combine(testBinDir, "subdirectory");
 
-        if (!TestLibrary.Utilities.IsNativeAot && !TestLibrary.PlatformDetection.IsMonoFULLAOT)
+        if (!TestLibrary.Utilities.IsNativeAot)
         {
             // Library should be found in the assembly directory
             Assembly assemblyInSubdirectory = Assembly.LoadFile(Path.Combine(subdirectory, $"{assembly.GetName().Name}{suffix}.dll"));
@@ -208,8 +230,12 @@ public class NativeLibraryTests : IDisposable
                 Environment.CurrentDirectory = subdirectory;
 
                 // Library should not be found in the assembly directory, but should fall back to the default OS search which includes CWD on Windows
-                EXPECT(LoadLibrary_WithAssembly(libName, assembly, DllImportSearchPath.AssemblyDirectory));
-                EXPECT(TryLoadLibrary_WithAssembly(libName, assembly, DllImportSearchPath.AssemblyDirectory));
+                EXPECT(LoadLibrary_WithAssembly(libName, assembly, null));
+                EXPECT(TryLoadLibrary_WithAssembly(libName, assembly, null));
+
+                // Library should not be found in the assembly directory and should not fall back to the default OS search which includes CWD on Windows
+                EXPECT(LoadLibrary_WithAssembly(libName, assembly, DllImportSearchPath.AssemblyDirectory), TestResult.DllNotFound);
+                EXPECT(TryLoadLibrary_WithAssembly(libName, assembly, DllImportSearchPath.AssemblyDirectory), TestResult.ReturnFailure);
             }
             finally
             {

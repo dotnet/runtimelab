@@ -36,6 +36,9 @@ bool Compiler::fgHaveProfileData()
 //------------------------------------------------------------------------
 // fgHaveProfileWeights: Check if we have a profile that has weights.
 //
+// Returns:
+//    true if profile weights are available
+//
 // Notes:
 //    These weights may come from instrumentation or from synthesis.
 //
@@ -46,6 +49,9 @@ bool Compiler::fgHaveProfileWeights()
 
 //------------------------------------------------------------------------
 // fgRemoveProfileData: Remove all traces of profile info
+//
+// Arguments:
+//   reason -- string describing why profile data is being removed
 //
 // Notes:
 //   Needed if the jit initially thought it was going to optimize
@@ -88,6 +94,11 @@ bool Compiler::fgHaveSufficientProfileWeights()
         case ICorJitInfo::PgoSource::Text:
         case ICorJitInfo::PgoSource::Blend:
             return true;
+
+        case ICorJitInfo::PgoSource::Synthesis:
+            // Single-edge methods always have sufficient profile data.
+            // Assuming we don't synthesize value and class profile data (which we don't currently).
+            return fgPgoSingleEdge;
 
         case ICorJitInfo::PgoSource::Static:
         {
@@ -134,6 +145,12 @@ bool Compiler::fgHaveTrustedProfileWeights()
         case ICorJitInfo::PgoSource::Blend:
         case ICorJitInfo::PgoSource::Text:
             return true;
+
+        case ICorJitInfo::PgoSource::Synthesis:
+            // Single-edge methods with synthetic profile are trustful.
+            // Assuming we don't synthesize value and class profile data (which we don't currently).
+            return fgPgoSingleEdge;
+
         default:
             return false;
     }
@@ -333,14 +350,14 @@ typedef jitstd::vector<ICorJitInfo::PgoInstrumentationSchema> Schema;
 class Instrumentor
 {
 protected:
-    Compiler* m_comp;
+    Compiler* m_compiler;
     unsigned  m_schemaCount;
     unsigned  m_instrCount;
     bool      m_modifiedFlow;
 
 protected:
     Instrumentor(Compiler* comp)
-        : m_comp(comp)
+        : m_compiler(comp)
         , m_schemaCount(0)
         , m_instrCount(0)
         , m_modifiedFlow(false)
@@ -421,7 +438,11 @@ public:
     void BuildSchemaElements(BasicBlock* block, Schema& schema) override;
     void Instrument(BasicBlock* block, Schema& schema, uint8_t* profileMemory) override;
 
-    static GenTree* CreateCounterIncrement(Compiler* comp, uint8_t* counterAddr, var_types countType);
+    static GenTree* GetProfileAddress(Compiler* comp, uint8_t* profileBase, size_t offset);
+    static GenTree* CreateCounterIncrement(Compiler* comp,
+                                           uint8_t*  counterBase,
+                                           size_t    counterOffset,
+                                           var_types countType);
 };
 
 //------------------------------------------------------------------------
@@ -443,7 +464,7 @@ void BlockCountInstrumentor::Prepare(bool preImport)
 #ifdef DEBUG
     // Set schema index to invalid value
     //
-    for (BasicBlock* const block : m_comp->Blocks())
+    for (BasicBlock* const block : m_compiler->Blocks())
     {
         block->bbCountSchemaIndex = -1;
     }
@@ -464,7 +485,8 @@ void BlockCountInstrumentor::RelocateProbes()
 {
     // We only see such blocks when optimizing. They are flagged by the importer.
     //
-    if (!m_comp->opts.IsInstrumentedAndOptimized() || ((m_comp->optMethodFlags & OMF_HAS_TAILCALL_SUCCESSOR) == 0))
+    if (!m_compiler->opts.IsInstrumentedAndOptimized() ||
+        ((m_compiler->optMethodFlags & OMF_HAS_TAILCALL_SUCCESSOR) == 0))
     {
         // No problematic blocks to worry about.
         //
@@ -473,17 +495,9 @@ void BlockCountInstrumentor::RelocateProbes()
 
     JITDUMP("Optimized + instrumented + potential tail calls --- preparing to relocate edge probes\n");
 
-    // We should be in a root method compiler instance. We currently do not instrument inlinees.
-    //
-    // Relaxing this will require changes below because inlinee compilers
-    // share the root compiler flow graph (and hence bb epoch), and flow
-    // from inlinee tail calls to returns can be more complex.
-    //
-    assert(!m_comp->compIsForInlining());
-
     // Keep track of return blocks needing special treatment.
     //
-    ArrayStack<BasicBlock*> criticalPreds(m_comp->getAllocator(CMK_Pgo));
+    ArrayStack<BasicBlock*> criticalPreds(m_compiler->getAllocator(CMK_Pgo));
 
     // Walk blocks looking for BBJ_RETURNs that are successors of potential tail calls.
     //
@@ -491,7 +505,7 @@ void BlockCountInstrumentor::RelocateProbes()
     // via an intermediary block. That block will subsequently hold the relocated block
     // probe for the returnBlock for those preds.
     //
-    for (BasicBlock* const block : m_comp->Blocks())
+    for (BasicBlock* const block : m_compiler->Blocks())
     {
         // Ignore blocks that we won't process.
         //
@@ -540,10 +554,10 @@ void BlockCountInstrumentor::RelocateProbes()
         //
         if (criticalPreds.Height() > 0)
         {
-            BasicBlock* const intermediary = m_comp->fgNewBBbefore(BBJ_ALWAYS, block, /* extendRegion */ true);
+            BasicBlock* const intermediary = m_compiler->fgNewBBbefore(BBJ_ALWAYS, block, /* extendRegion */ true);
             intermediary->SetFlags(BBF_IMPORTED | BBF_MARKED);
             intermediary->inheritWeight(block);
-            FlowEdge* const newEdge = m_comp->fgAddRefPred(block, intermediary);
+            FlowEdge* const newEdge = m_compiler->fgAddRefPred(block, intermediary);
             intermediary->SetTargetEdge(newEdge);
             SetModifiedFlow();
 
@@ -553,7 +567,7 @@ void BlockCountInstrumentor::RelocateProbes()
 
                 // Redirect any jumps
                 //
-                m_comp->fgReplaceJumpTarget(pred, block, intermediary);
+                m_compiler->fgReplaceJumpTarget(pred, block, intermediary);
             }
         }
     }
@@ -568,20 +582,6 @@ void BlockCountInstrumentor::RelocateProbes()
 //
 void BlockCountInstrumentor::BuildSchemaElements(BasicBlock* block, Schema& schema)
 {
-    unsigned numCountersPerProbe = 1;
-
-    // When we have both interlocked and scalable profile modes enabled, we will
-    // count both ways, so allocate two count slots per probe.
-    //
-    if ((JitConfig.JitScalableProfiling() > 0) && (JitConfig.JitInterlockedProfiling() > 0))
-    {
-        numCountersPerProbe = 2;
-    }
-    else if (JitConfig.JitCounterPadding() > 0)
-    {
-        numCountersPerProbe = (unsigned)JitConfig.JitCounterPadding();
-    }
-
     // Remember the schema index for this block.
     //
     assert(block->bbCountSchemaIndex == -1);
@@ -594,9 +594,9 @@ void BlockCountInstrumentor::BuildSchemaElements(BasicBlock* block, Schema& sche
     assert((int)offset >= 0);
 
     ICorJitInfo::PgoInstrumentationSchema schemaElem;
-    schemaElem.Count               = numCountersPerProbe;
+    schemaElem.Count               = m_compiler->opts.compPgoCounterSlots;
     schemaElem.Other               = 0;
-    schemaElem.InstrumentationKind = m_comp->opts.compCollect64BitCounts
+    schemaElem.InstrumentationKind = m_compiler->opts.compCollect64BitCounts
                                          ? ICorJitInfo::PgoInstrumentationKind::BasicBlockLongCount
                                          : ICorJitInfo::PgoInstrumentationKind::BasicBlockIntCount;
     schemaElem.ILOffset            = offset;
@@ -631,16 +631,15 @@ void BlockCountInstrumentor::Instrument(BasicBlock* block, Schema& schema, uint8
     assert(block->bbCodeOffs == (IL_OFFSET)entry.ILOffset);
     assert((entry.InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::BasicBlockIntCount) ||
            (entry.InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::BasicBlockLongCount));
-    uint8_t* addrOfCurrentExecutionCount = entry.Offset + profileMemory;
-
 #ifdef DEBUG
-    if (JitConfig.JitPropagateSynthesizedCountsToProfileData() > 0)
+    if (m_compiler->fgShouldWriteSynthesizedCounts())
     {
+        uint8_t* addrOfCurrentExecutionCount = entry.Offset + profileMemory;
         // Write the current synthesized count as the profile data
         //
         weight_t blockWeight = block->bbWeight;
 
-        if (entry.InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::EdgeIntCount)
+        if (entry.InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::BasicBlockIntCount)
         {
             *((uint32_t*)addrOfCurrentExecutionCount) = (uint32_t)blockWeight;
         }
@@ -656,7 +655,7 @@ void BlockCountInstrumentor::Instrument(BasicBlock* block, Schema& schema, uint8
     var_types typ =
         entry.InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::BasicBlockIntCount ? TYP_INT : TYP_LONG;
 
-    GenTree* incCount = CreateCounterIncrement(m_comp, addrOfCurrentExecutionCount, typ);
+    GenTree* incCount = CreateCounterIncrement(m_compiler, profileMemory, entry.Offset, typ);
 
     if (block->HasFlag(BBF_TAILCALL_SUCCESSOR))
     {
@@ -674,19 +673,35 @@ void BlockCountInstrumentor::Instrument(BasicBlock* block, Schema& schema, uint8
             JITDUMP("Placing copy of block probe for " FMT_BB " in pred " FMT_BB "\n", block->bbNum, pred->bbNum);
             if (!first)
             {
-                incCount = m_comp->gtCloneExpr(incCount);
+                incCount = m_compiler->gtCloneExpr(incCount);
             }
-            m_comp->fgNewStmtAtBeg(pred, incCount);
+            m_compiler->fgNewStmtAtBeg(pred, incCount);
             pred->RemoveFlags(BBF_MARKED);
             first = false;
         }
     }
     else
     {
-        m_comp->fgNewStmtAtBeg(block, incCount);
+        m_compiler->fgNewStmtAtBeg(block, incCount);
     }
 
     m_instrCount++;
+}
+
+//------------------------------------------------------------------------
+// BlockCountInstrumentor::GetProfileAddress: compute the address of a slot in the profile slab.
+//
+GenTree* BlockCountInstrumentor::GetProfileAddress(Compiler* comp, uint8_t* profileBase, size_t offset)
+{
+    if (!comp->compR2RPgoInstrumentation())
+    {
+        return comp->gtNewIconHandleNode(reinterpret_cast<size_t>(profileBase) + offset, GTF_ICON_BBC_PTR);
+    }
+
+    // The import cell is fixed up before this code runs. Only the pointer, not the counters, is invariant.
+    GenTree* cell = comp->gtNewIconHandleNode(reinterpret_cast<size_t>(profileBase), GTF_ICON_BBC_PTR);
+    GenTree* base = comp->gtNewIndir(TYP_I_IMPL, cell, GTF_IND_NONFAULTING | GTF_IND_INVARIANT);
+    return offset == 0 ? base : comp->gtNewOperNode(GT_ADD, TYP_I_IMPL, base, comp->gtNewIconNode(offset));
 }
 
 //------------------------------------------------------------------------
@@ -694,16 +709,20 @@ void BlockCountInstrumentor::Instrument(BasicBlock* block, Schema& schema, uint8
 //
 // Arguments:
 //   comp        - compiler instance
-//   counterAddr - address of counter to increment
+//   counterBase - profile slab, or the R2R import cell containing its address
+//   counterOffset - counter offset relative to the slab
 //   countType   - type of counter
 //
 // Returns:
 //   A node that increments the specified count.
 //
-GenTree* BlockCountInstrumentor::CreateCounterIncrement(Compiler* comp, uint8_t* counterAddr, var_types countType)
+GenTree* BlockCountInstrumentor::CreateCounterIncrement(Compiler* comp,
+                                                        uint8_t*  counterBase,
+                                                        size_t    counterOffset,
+                                                        var_types countType)
 {
-    const bool interlocked = JitConfig.JitInterlockedProfiling() > 0;
-    const bool scalable    = JitConfig.JitScalableProfiling() > 0;
+    const bool interlocked = comp->opts.compPgoInterlocked;
+    const bool scalable    = comp->opts.compPgoScalable;
 
     if (interlocked || scalable)
     {
@@ -712,7 +731,7 @@ GenTree* BlockCountInstrumentor::CreateCounterIncrement(Compiler* comp, uint8_t*
         if (interlocked)
         {
             // Form counter address
-            GenTree* addressNode = comp->gtNewIconHandleNode(reinterpret_cast<size_t>(counterAddr), GTF_ICON_BBC_PTR);
+            GenTree* addressNode = GetProfileAddress(comp, counterBase, counterOffset);
 
             // Interlocked increment
             result = comp->gtNewAtomicNode(GT_XADD, countType, addressNode, comp->gtNewIconNode(1, countType));
@@ -723,11 +742,11 @@ GenTree* BlockCountInstrumentor::CreateCounterIncrement(Compiler* comp, uint8_t*
             if (interlocked)
             {
                 assert(result != nullptr);
-                counterAddr += (countType == TYP_INT) ? 4 : 8;
+                counterOffset += (countType == TYP_INT) ? 4 : 8;
             }
 
             // Form counter address
-            GenTree* addressNode = comp->gtNewIconHandleNode(reinterpret_cast<size_t>(counterAddr), GTF_ICON_BBC_PTR);
+            GenTree* addressNode = GetProfileAddress(comp, counterBase, counterOffset);
 
             // Scalable increment
             GenTree* scalableNode = comp->gtNewHelperCallNode((countType == TYP_INT) ? CORINFO_HELP_COUNTPROFILE32
@@ -752,14 +771,19 @@ GenTree* BlockCountInstrumentor::CreateCounterIncrement(Compiler* comp, uint8_t*
 
     // Read Basic-Block count value
     GenTree* valueNode =
-        comp->gtNewIndOfIconHandleNode(countType, reinterpret_cast<size_t>(counterAddr), GTF_ICON_BBC_PTR, false);
+        comp->gtNewIndir(countType, GetProfileAddress(comp, counterBase, counterOffset), GTF_IND_NONFAULTING);
 
     // Increment value by 1
     GenTree* incValueNode = comp->gtNewOperNode(GT_ADD, countType, valueNode, comp->gtNewIconNode(1, countType));
 
     // Write new Basic-Block count value
-    GenTree* counterAddrNode = comp->gtNewIconHandleNode(reinterpret_cast<size_t>(counterAddr), GTF_ICON_BBC_PTR);
+    GenTree* counterAddrNode = GetProfileAddress(comp, counterBase, counterOffset);
     GenTree* updateNode      = comp->gtNewStoreIndNode(countType, counterAddrNode, incValueNode);
+    if (comp->compR2RPgoInstrumentation())
+    {
+        updateNode->gtFlags |= GTF_IND_NONFAULTING;
+        updateNode->gtFlags &= ~GTF_EXCEPT;
+    }
 
     return updateNode;
 }
@@ -821,8 +845,8 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
 {
     // We will track visited or queued nodes with a bit vector.
     //
-    EnsureBasicBlockEpoch();
-    BlockSet marked = BlockSetOps::MakeEmpty(this);
+    BitVecTraits traits(compBasicBlockID, this);
+    BitVec       marked = BitVecOps::MakeEmpty(&traits);
 
     // And nodes to visit with a bit vector and stack.
     //
@@ -834,36 +858,26 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
     // Bit vector to track progress through those successors.
     //
     ArrayStack<BasicBlock*> scratch(getAllocator(CMK_Pgo));
-    BlockSet                processed = BlockSetOps::MakeEmpty(this);
+    BitVec                  processed = BitVecOps::MakeEmpty(&traits);
 
     // Push the method entry and all EH handler region entries on the stack.
     // (push method entry last so it's visited first).
     //
-    // Note inlinees are "contaminated" with root method EH structures.
-    // We know the inlinee itself doesn't have EH, so we only look at
-    // handlers for root methods.
-    //
-    // If we ever want to support inlining methods with EH, we'll
-    // have to revisit this.
-    //
-    if (!compIsForInlining())
+    for (EHblkDsc* const HBtab : EHClauses(this))
     {
-        for (EHblkDsc* const HBtab : EHClauses(this))
+        BasicBlock* hndBegBB = HBtab->ebdHndBeg;
+        stack.Push(hndBegBB);
+        BitVecOps::AddElemD(&traits, marked, hndBegBB->bbID);
+        if (HBtab->HasFilter())
         {
-            BasicBlock* hndBegBB = HBtab->ebdHndBeg;
-            stack.Push(hndBegBB);
-            BlockSetOps::AddElemD(this, marked, hndBegBB->bbNum);
-            if (HBtab->HasFilter())
-            {
-                BasicBlock* filterBB = HBtab->ebdFilter;
-                stack.Push(filterBB);
-                BlockSetOps::AddElemD(this, marked, filterBB->bbNum);
-            }
+            BasicBlock* filterBB = HBtab->ebdFilter;
+            stack.Push(filterBB);
+            BitVecOps::AddElemD(&traits, marked, filterBB->bbID);
         }
     }
 
     stack.Push(fgFirstBB);
-    BlockSetOps::AddElemD(this, marked, fgFirstBB->bbNum);
+    BitVecOps::AddElemD(&traits, marked, fgFirstBB->bbID);
 
     unsigned nBlocks = 0;
 
@@ -873,7 +887,7 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
 
         // Visit the block.
         //
-        assert(BlockSetOps::IsMember(this, marked, block->bbNum));
+        assert(BitVecOps::IsMember(&traits, marked, block->bbID));
         visitor->VisitBlock(block);
         nBlocks++;
 
@@ -896,10 +910,10 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                     // This block should be the only pred of the continuation.
                     //
                     BasicBlock* const target = block->Next();
-                    assert(!BlockSetOps::IsMember(this, marked, target->bbNum));
+                    assert(!BitVecOps::IsMember(&traits, marked, target->bbID));
                     visitor->VisitTreeEdge(block, target);
                     stack.Push(target);
-                    BlockSetOps::AddElemD(this, marked, target->bbNum);
+                    BitVecOps::AddElemD(&traits, marked, target->bbID);
                 }
             }
             break;
@@ -928,7 +942,7 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                 // profiles for methods that throw lots of exceptions.
                 //
                 BasicBlock* const target = fgFirstBB;
-                assert(BlockSetOps::IsMember(this, marked, target->bbNum));
+                assert(BitVecOps::IsMember(&traits, marked, target->bbID));
                 visitor->VisitNonTreeEdge(block, target, SpanningTreeVisitor::EdgeKind::Pseudo);
             }
             break;
@@ -967,7 +981,7 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                     }
                     else
                     {
-                        if (BlockSetOps::IsMember(this, marked, target->bbNum))
+                        if (BitVecOps::IsMember(&traits, marked, target->bbID))
                         {
                             visitor->VisitNonTreeEdge(block, target,
                                                       SpanningTreeVisitor::EdgeKind::PostdominatesSource);
@@ -976,7 +990,7 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                         {
                             visitor->VisitTreeEdge(block, target);
                             stack.Push(target);
-                            BlockSetOps::AddElemD(this, marked, target->bbNum);
+                            BitVecOps::AddElemD(&traits, marked, target->bbID);
                         }
                     }
                 }
@@ -985,7 +999,7 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                     // Pseudo-edge back to handler entry.
                     //
                     BasicBlock* const target = dsc->ebdHndBeg;
-                    assert(BlockSetOps::IsMember(this, marked, target->bbNum));
+                    assert(BitVecOps::IsMember(&traits, marked, target->bbID));
                     visitor->VisitNonTreeEdge(block, target, SpanningTreeVisitor::EdgeKind::Pseudo);
                 }
             }
@@ -1009,14 +1023,14 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                 // things will just work for switches either way, but it
                 // might work a bit better using the root compiler.
                 //
-                const unsigned numSucc = block->NumSucc(this);
+                const unsigned numSucc = block->NumSucc();
 
                 if (numSucc == 1)
                 {
                     // Not a fork. Just visit the sole successor.
                     //
-                    BasicBlock* const target = block->GetSucc(0, this);
-                    if (BlockSetOps::IsMember(this, marked, target->bbNum))
+                    BasicBlock* const target = block->GetSucc(0);
+                    if (BitVecOps::IsMember(&traits, marked, target->bbID))
                     {
                         // We can't instrument in the call finally pair tail block
                         // so treat this as a critical edge.
@@ -1030,7 +1044,7 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                     {
                         visitor->VisitTreeEdge(block, target);
                         stack.Push(target);
-                        BlockSetOps::AddElemD(this, marked, target->bbNum);
+                        BitVecOps::AddElemD(&traits, marked, target->bbID);
                     }
                 }
                 else
@@ -1046,11 +1060,11 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                     // edges from non-rare to rare be non-tree edges.
                     //
                     scratch.Reset();
-                    BlockSetOps::ClearD(this, processed);
+                    BitVecOps::ClearD(&traits, processed);
 
                     for (unsigned i = 0; i < numSucc; i++)
                     {
-                        BasicBlock* const succ = block->GetSucc(i, this);
+                        BasicBlock* const succ = block->GetSucc(i);
                         scratch.Push(succ);
                     }
 
@@ -1060,7 +1074,7 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                     {
                         BasicBlock* const target = scratch.Top(i);
 
-                        if (BlockSetOps::IsMember(this, processed, i))
+                        if (BitVecOps::IsMember(&traits, processed, i))
                         {
                             continue;
                         }
@@ -1070,9 +1084,9 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                             continue;
                         }
 
-                        BlockSetOps::AddElemD(this, processed, i);
+                        BitVecOps::AddElemD(&traits, processed, i);
 
-                        if (BlockSetOps::IsMember(this, marked, target->bbNum))
+                        if (BitVecOps::IsMember(&traits, marked, target->bbID))
                         {
                             visitor->VisitNonTreeEdge(block, target,
                                                       target->bbRefs > 1
@@ -1083,7 +1097,7 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                         {
                             visitor->VisitTreeEdge(block, target);
                             stack.Push(target);
-                            BlockSetOps::AddElemD(this, marked, target->bbNum);
+                            BitVecOps::AddElemD(&traits, marked, target->bbID);
                         }
                     }
 
@@ -1093,7 +1107,7 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                     {
                         BasicBlock* const target = scratch.Top(i);
 
-                        if (BlockSetOps::IsMember(this, processed, i))
+                        if (BitVecOps::IsMember(&traits, processed, i))
                         {
                             continue;
                         }
@@ -1103,9 +1117,9 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                             continue;
                         }
 
-                        BlockSetOps::AddElemD(this, processed, i);
+                        BitVecOps::AddElemD(&traits, processed, i);
 
-                        if (BlockSetOps::IsMember(this, marked, target->bbNum))
+                        if (BitVecOps::IsMember(&traits, marked, target->bbID))
                         {
                             visitor->VisitNonTreeEdge(block, target, SpanningTreeVisitor::EdgeKind::DominatesTarget);
                         }
@@ -1113,7 +1127,7 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                         {
                             visitor->VisitTreeEdge(block, target);
                             stack.Push(target);
-                            BlockSetOps::AddElemD(this, marked, target->bbNum);
+                            BitVecOps::AddElemD(&traits, marked, target->bbID);
                         }
                     }
 
@@ -1123,14 +1137,14 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                     {
                         BasicBlock* const target = scratch.Top(i);
 
-                        if (BlockSetOps::IsMember(this, processed, i))
+                        if (BitVecOps::IsMember(&traits, processed, i))
                         {
                             continue;
                         }
 
-                        BlockSetOps::AddElemD(this, processed, i);
+                        BitVecOps::AddElemD(&traits, processed, i);
 
-                        if (BlockSetOps::IsMember(this, marked, target->bbNum))
+                        if (BitVecOps::IsMember(&traits, marked, target->bbID))
                         {
                             visitor->VisitNonTreeEdge(block, target, SpanningTreeVisitor::EdgeKind::CriticalEdge);
                         }
@@ -1138,13 +1152,13 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
                         {
                             visitor->VisitTreeEdge(block, target);
                             stack.Push(target);
-                            BlockSetOps::AddElemD(this, marked, target->bbNum);
+                            BitVecOps::AddElemD(&traits, marked, target->bbID);
                         }
                     }
 
                     // Verify we processed each successor.
                     //
-                    assert(numSucc == BlockSetOps::Count(this, processed));
+                    assert(numSucc == BitVecOps::Count(&traits, processed));
                 }
             }
             break;
@@ -1155,7 +1169,7 @@ void Compiler::WalkSpanningTree(SpanningTreeVisitor* visitor)
     //
     for (BasicBlock* const block : Blocks())
     {
-        if (!BlockSetOps::IsMember(this, marked, block->bbNum))
+        if (!BitVecOps::IsMember(&traits, marked, block->bbID))
         {
             visitor->VisitBlock(block);
         }
@@ -1211,7 +1225,7 @@ private:
     //
     Probe* NewProbe(BasicBlock* block, BasicBlock* source, BasicBlock* target)
     {
-        Probe* p       = new (m_comp, CMK_Pgo) Probe();
+        Probe* p       = new (m_compiler, CMK_Pgo) Probe();
         p->source      = source;
         p->target      = target;
         p->kind        = EdgeKind::Unknown;
@@ -1384,7 +1398,7 @@ void EfficientEdgeCountInstrumentor::Prepare(bool preImport)
     if (preImport)
     {
         JITDUMP("\nEfficientEdgeCountInstrumentor: preparing for instrumentation\n");
-        m_comp->WalkSpanningTree(this);
+        m_compiler->WalkSpanningTree(this);
         JITDUMP("%u blocks, %u probes (%u on critical edges)\n", m_blockCount, m_probeCount, m_edgeProbeCount);
         return;
     }
@@ -1409,7 +1423,7 @@ void EfficientEdgeCountInstrumentor::Prepare(bool preImport)
 
 //------------------------------------------------------------------------
 // EfficientEdgeCountInstrumentor::SplitCriticalEdges: add blocks for
-//   probes along critical edges and adjust affeted probes and probe lists.
+//   probes along critical edges and adjust affected probes and probe lists.
 //
 //
 // Notes:
@@ -1426,7 +1440,7 @@ void EfficientEdgeCountInstrumentor::SplitCriticalEdges()
     unsigned edgesSplit   = 0;
     unsigned edgesIgnored = 0;
 
-    for (BasicBlock* const block : m_comp->Blocks())
+    for (BasicBlock* const block : m_compiler->Blocks())
     {
         if (!ShouldProcess(block))
         {
@@ -1472,7 +1486,7 @@ void EfficientEdgeCountInstrumentor::SplitCriticalEdges()
                     // See if the edge still exists.
                     //
                     bool found = false;
-                    for (BasicBlock* const succ : block->Succs(m_comp))
+                    for (BasicBlock* const succ : block->Succs())
                     {
                         if (target == succ)
                         {
@@ -1483,7 +1497,7 @@ void EfficientEdgeCountInstrumentor::SplitCriticalEdges()
 
                     if (found)
                     {
-                        instrumentedBlock = m_comp->fgSplitEdge(block, target);
+                        instrumentedBlock = m_compiler->fgSplitEdge(block, target);
                         instrumentedBlock->SetFlags(BBF_IMPORTED);
                         edgesSplit++;
 
@@ -1539,7 +1553,8 @@ void EfficientEdgeCountInstrumentor::RelocateProbes()
 {
     // We only see such blocks when optimizing. They are flagged by the importer.
     //
-    if (!m_comp->opts.IsInstrumentedAndOptimized() || ((m_comp->optMethodFlags & OMF_HAS_TAILCALL_SUCCESSOR) == 0))
+    if (!m_compiler->opts.IsInstrumentedAndOptimized() ||
+        ((m_compiler->optMethodFlags & OMF_HAS_TAILCALL_SUCCESSOR) == 0))
     {
         // No problematic blocks to worry about.
         //
@@ -1548,17 +1563,9 @@ void EfficientEdgeCountInstrumentor::RelocateProbes()
 
     JITDUMP("Optimized + instrumented + potential tail calls --- preparing to relocate edge probes\n");
 
-    // We should be in a root method compiler instance. We currently do not instrument inlinees.
-    //
-    // Relaxing this will require changes below because inlinee compilers
-    // share the root compiler flow graph (and hence bb epoch), and flow
-    // from inlinee tail calls to returns can be more complex.
-    //
-    assert(!m_comp->compIsForInlining());
-
     // We may need to track the critical predecessors of some blocks.
     //
-    ArrayStack<BasicBlock*> criticalPreds(m_comp->getAllocator(CMK_Pgo));
+    ArrayStack<BasicBlock*> criticalPreds(m_compiler->getAllocator(CMK_Pgo));
 
     // Walk probe list looking for probes that would appear in BBJ_RETURNs
     // that are successors of potential tail calls, and relocate them.
@@ -1567,7 +1574,7 @@ void EfficientEdgeCountInstrumentor::RelocateProbes()
     // via an intermediary block. That block will subsequently hold the relocated edge
     // probe for the return for those preds.
     //
-    for (BasicBlock* const block : m_comp->Blocks())
+    for (BasicBlock* const block : m_compiler->Blocks())
     {
         if (!ShouldProcess(block))
         {
@@ -1630,9 +1637,9 @@ void EfficientEdgeCountInstrumentor::RelocateProbes()
         //
         if (criticalPreds.Height() > 0)
         {
-            BasicBlock* intermediary = m_comp->fgNewBBbefore(BBJ_ALWAYS, block, /* extendRegion */ true);
+            BasicBlock* intermediary = m_compiler->fgNewBBbefore(BBJ_ALWAYS, block, /* extendRegion */ true);
             intermediary->SetFlags(BBF_IMPORTED);
-            FlowEdge* const newEdge = m_comp->fgAddRefPred(block, intermediary);
+            FlowEdge* const newEdge = m_compiler->fgAddRefPred(block, intermediary);
             intermediary->SetTargetEdge(newEdge);
             NewRelocatedProbe(intermediary, probe->source, probe->target, &leader);
             SetModifiedFlow();
@@ -1648,11 +1655,11 @@ void EfficientEdgeCountInstrumentor::RelocateProbes()
             while (criticalPreds.Height() > 0)
             {
                 BasicBlock* const pred = criticalPreds.Pop();
-                m_comp->fgReplaceJumpTarget(pred, block, intermediary);
+                m_compiler->fgReplaceJumpTarget(pred, block, intermediary);
 
                 if (pred->hasProfileWeight())
                 {
-                    FlowEdge* const predIntermediaryEdge = m_comp->fgGetPredForBlock(intermediary, pred);
+                    FlowEdge* const predIntermediaryEdge = m_compiler->fgGetPredForBlock(intermediary, pred);
                     weight += predIntermediaryEdge->getLikelyWeight();
                 }
                 else
@@ -1686,20 +1693,6 @@ void EfficientEdgeCountInstrumentor::RelocateProbes()
 //
 void EfficientEdgeCountInstrumentor::BuildSchemaElements(BasicBlock* block, Schema& schema)
 {
-    unsigned numCountersPerProbe = 1;
-
-    // When we have both interlocked and scalable profile modes enabled, we will
-    // count both ways, so allocate two count slots per probe.
-    //
-    if ((JitConfig.JitScalableProfiling() > 0) && (JitConfig.JitInterlockedProfiling() > 0))
-    {
-        numCountersPerProbe = 2;
-    }
-    else if (JitConfig.JitCounterPadding() > 0)
-    {
-        numCountersPerProbe = (unsigned)JitConfig.JitCounterPadding();
-    }
-
     // Walk the bbSparseProbeList, emitting one schema element per...
     //
     for (Probe* probe = (Probe*)block->bbSparseProbeList; probe != nullptr; probe = probe->next)
@@ -1726,9 +1719,9 @@ void EfficientEdgeCountInstrumentor::BuildSchemaElements(BasicBlock* block, Sche
         int32_t targetKey = EfficientEdgeCountBlockToKey(target);
 
         ICorJitInfo::PgoInstrumentationSchema schemaElem;
-        schemaElem.Count               = numCountersPerProbe;
+        schemaElem.Count               = m_compiler->opts.compPgoCounterSlots;
         schemaElem.Other               = targetKey;
-        schemaElem.InstrumentationKind = m_comp->opts.compCollect64BitCounts
+        schemaElem.InstrumentationKind = m_compiler->opts.compCollect64BitCounts
                                              ? ICorJitInfo::PgoInstrumentationKind::EdgeLongCount
                                              : ICorJitInfo::PgoInstrumentationKind::EdgeIntCount;
         schemaElem.ILOffset            = sourceKey;
@@ -1753,13 +1746,13 @@ void EfficientEdgeCountInstrumentor::Instrument(BasicBlock* block, Schema& schem
 {
     // What type of probe(s) will we emit?
     //
-    const bool interlocked    = JitConfig.JitInterlockedProfiling() > 0;
-    const bool scalable       = JitConfig.JitScalableProfiling() > 0;
+    const bool interlocked    = m_compiler->opts.compPgoInterlocked;
+    const bool scalable       = m_compiler->opts.compPgoScalable;
     const bool unsynchronized = !interlocked && !scalable;
     const bool dual           = interlocked && scalable;
 
     JITDUMP("Using %s probes\n",
-            unsynchronized ? "unsychronized"
+            unsynchronized ? "unsynchronized"
                            : (dual ? "both interlocked and scalable" : (interlocked ? "interlocked" : "scalable")));
 
     // Walk the bbSparseProbeList, adding instrumentation.
@@ -1794,15 +1787,14 @@ void EfficientEdgeCountInstrumentor::Instrument(BasicBlock* block, Schema& schem
         assert((entry.InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::EdgeIntCount) ||
                (entry.InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::EdgeLongCount));
 
-        uint8_t* addrOfCurrentExecutionCount = profileMemory + entry.Offset;
-
 #ifdef DEBUG
-        if (JitConfig.JitPropagateSynthesizedCountsToProfileData() > 0)
+        if (m_compiler->fgShouldWriteSynthesizedCounts())
         {
+            uint8_t* addrOfCurrentExecutionCount = profileMemory + entry.Offset;
             // Write the current synthesized count as the profile data
             //
             // Todo: handle pseudo edges!
-            FlowEdge* const edge = m_comp->fgGetPredForBlock(source, target);
+            FlowEdge* const edge = m_compiler->fgGetPredForBlock(target, source);
 
             if (edge != nullptr)
             {
@@ -1854,13 +1846,37 @@ void EfficientEdgeCountInstrumentor::Instrument(BasicBlock* block, Schema& schem
         var_types typ =
             entry.InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::EdgeIntCount ? TYP_INT : TYP_LONG;
 
-        GenTree* incCount = BlockCountInstrumentor::CreateCounterIncrement(m_comp, addrOfCurrentExecutionCount, typ);
-        m_comp->fgNewStmtAtBeg(instrumentedBlock, incCount);
+        GenTree* incCount =
+            BlockCountInstrumentor::CreateCounterIncrement(m_compiler, profileMemory, entry.Offset, typ);
+        m_compiler->fgNewStmtAtBeg(instrumentedBlock, incCount);
 
         if (probe->kind != EdgeKind::Duplicate)
         {
             m_instrCount++;
         }
+    }
+}
+
+//------------------------------------------------------------------------
+// UpdateNodeAndAncestorSideEffects: Update side effect flags after modifying a node.
+//
+// Arguments:
+//    compiler  - The compiler instance
+//    node      - The modified node
+//    ancestors - The visitor stack containing the node and its ancestors
+//
+// Notes:
+//    The profile instrumentation phase runs before parent links are available, so side effects
+//    introduced on the modified node must be propagated explicitly through the visitor stack.
+//
+static void UpdateNodeAndAncestorSideEffects(Compiler* compiler, GenTree* node, Compiler::GenTreeStack& ancestors)
+{
+    compiler->gtUpdateNodeSideEffects(node);
+
+    GenTreeFlags const effectFlags = node->gtFlags & GTF_ALL_EFFECT;
+    for (int i = 1; i < ancestors.Height(); i++)
+    {
+        ancestors.Top(i)->gtFlags |= effectFlags;
     }
 }
 
@@ -1874,7 +1890,8 @@ class HandleHistogramProbeVisitor final : public GenTreeVisitor<HandleHistogramP
 public:
     enum
     {
-        DoPreOrder = true
+        DoPreOrder   = true,
+        ComputeStack = true
     };
 
     TFunctor& m_functor;
@@ -1892,7 +1909,7 @@ public:
         if (node->IsCall() && (m_compiler->compClassifyGDVProbeType(node->AsCall()) != Compiler::GDVProbeType::None))
         {
             assert(node->AsCall()->gtHandleHistogramProfileCandidateInfo != nullptr);
-            m_functor(m_compiler, node->AsCall());
+            m_functor(m_compiler, node->AsCall(), this->m_ancestors);
         }
 
         return Compiler::WALK_CONTINUE;
@@ -1908,7 +1925,8 @@ class ValueHistogramProbeVisitor final : public GenTreeVisitor<ValueHistogramPro
 public:
     enum
     {
-        DoPreOrder = true
+        DoPreOrder   = true,
+        ComputeStack = true
     };
 
     TFunctor& m_functor;
@@ -1929,7 +1947,7 @@ public:
             const NamedIntrinsic ni = m_compiler->lookupNamedIntrinsic(node->AsCall()->gtCallMethHnd);
             if ((ni == NI_System_SpanHelpers_Memmove) || (ni == NI_System_SpanHelpers_SequenceEqual))
             {
-                m_functor(m_compiler, node);
+                m_functor(m_compiler, node, this->m_ancestors);
             }
         }
         return Compiler::WALK_CONTINUE;
@@ -1952,7 +1970,7 @@ public:
     {
     }
 
-    void operator()(Compiler* compiler, GenTreeCall* call)
+    void operator()(Compiler* compiler, GenTreeCall* call, Compiler::GenTreeStack&)
     {
         Compiler::GDVProbeType probeType = compiler->compClassifyGDVProbeType(call);
 
@@ -1974,7 +1992,9 @@ public:
         ICorJitInfo::PgoInstrumentationSchema schemaElem = {};
         schemaElem.Count                                 = 1;
         schemaElem.Other = isTypeHistogram ? ICorJitInfo::HandleHistogram32::CLASS_FLAG : 0;
-        if (call->IsVirtualStub())
+        if (call->IsVirtualStub() || call->IsR2RInterfaceLdvirtftn() ||
+            (call->IsGenericVirtual(compiler) &&
+             ((call->gtControlExpr->AsCall()->gtCallMoreFlags & GTF_CALL_M_LDVIRTFTN_INTERFACE) != 0)))
         {
             schemaElem.Other |= ICorJitInfo::HandleHistogram32::INTERFACE_FLAG;
         }
@@ -2015,7 +2035,7 @@ public:
     {
     }
 
-    void operator()(Compiler* compiler, GenTree* call)
+    void operator()(Compiler* compiler, GenTree* call, Compiler::GenTreeStack&)
     {
         ICorJitInfo::PgoInstrumentationSchema schemaElem = {};
         schemaElem.Count                                 = 1;
@@ -2052,7 +2072,7 @@ public:
     {
     }
 
-    void operator()(Compiler* compiler, GenTreeCall* call)
+    void operator()(Compiler* compiler, GenTreeCall* call, Compiler::GenTreeStack& ancestors)
     {
         JITDUMP("Found call [%06u] with probe index %d and ilOffset 0x%X\n", compiler->dspTreeID(call),
                 call->gtHandleHistogramProfileCandidateInfo->probeIndex,
@@ -2070,8 +2090,8 @@ public:
         //
 
         // Read histograms
-        void* typeHistogram   = nullptr;
-        void* methodHistogram = nullptr;
+        const ICorJitInfo::PgoInstrumentationSchema* typeHistogram   = nullptr;
+        const ICorJitInfo::PgoInstrumentationSchema* methodHistogram = nullptr;
 
         bool is32;
         ReadHistogramAndAdvance(call->gtHandleHistogramProfileCandidateInfo->ilOffset, &typeHistogram, &methodHistogram,
@@ -2112,8 +2132,12 @@ public:
 
         if (typeHistogram != nullptr)
         {
-            GenTree* const tmpNode          = compiler->gtNewLclvNode(tmpNum, TYP_REF);
-            GenTree* const classProfileNode = compiler->gtNewIconNode((ssize_t)typeHistogram, TYP_I_IMPL);
+            GenTree* const tmpNode = compiler->gtNewLclvNode(tmpNum, TYP_REF);
+            GenTree* const classProfileNode =
+                compiler->compR2RPgoInstrumentation()
+                    ? BlockCountInstrumentor::GetProfileAddress(compiler, m_profileMemory, typeHistogram->Offset)
+                    : compiler->gtNewIconNode(reinterpret_cast<ssize_t>(m_profileMemory + typeHistogram->Offset),
+                                              TYP_I_IMPL);
             helperCallNode =
                 compiler->gtNewHelperCallNode(is32 ? CORINFO_HELP_CLASSPROFILE32 : CORINFO_HELP_CLASSPROFILE64,
                                               TYP_VOID, tmpNode, classProfileNode);
@@ -2121,32 +2145,71 @@ public:
 
         if (methodHistogram != nullptr)
         {
-            GenTree* const tmpNode           = compiler->gtNewLclvNode(tmpNum, TYP_REF);
-            GenTree* const methodProfileNode = compiler->gtNewIconNode((ssize_t)methodHistogram, TYP_I_IMPL);
+            GenTree* const methodProfileNode =
+                compiler->compR2RPgoInstrumentation()
+                    ? BlockCountInstrumentor::GetProfileAddress(compiler, m_profileMemory, methodHistogram->Offset)
+                    : compiler->gtNewIconNode(reinterpret_cast<ssize_t>(m_profileMemory + methodHistogram->Offset),
+                                              TYP_I_IMPL);
 
-            GenTree* methodProfileCallNode;
-            if (call->IsDelegateInvoke())
+            if (call->IsGenericVirtual(compiler))
             {
-                methodProfileCallNode = compiler->gtNewHelperCallNode(is32 ? CORINFO_HELP_DELEGATEPROFILE32
-                                                                           : CORINFO_HELP_DELEGATEPROFILE64,
-                                                                      TYP_VOID, tmpNode, methodProfileNode);
+                GenTreeCall* const lookupCall = call->gtControlExpr->AsCall();
+                assert(lookupCall->IsHelperCall(CORINFO_HELP_VIRTUAL_FUNC_PTR));
+                assert(!lookupCall->gtArgs.AreArgsComplete());
+
+                CallArg* const methodHandleArg = lookupCall->gtArgs.FindWellKnownArg(WellKnownArg::RuntimeMethodHandle);
+                assert(methodHandleArg != nullptr);
+                assert(methodHandleArg->GetEarlyNode()->TypeIs(TYP_I_IMPL));
+
+                // Spill the exact instantiated MethodDesc so the profile probe and dispatch lookup
+                // consume the same value without evaluating the method handle expression twice.
+                unsigned const methodTmpNum = compiler->lvaGrabTemp(true DEBUGARG("method instantiation profile tmp"));
+                compiler->lvaTable[methodTmpNum].lvType = TYP_I_IMPL;
+
+                GenTree* const storeNode =
+                    compiler->gtNewStoreLclVarNode(methodTmpNum, methodHandleArg->GetEarlyNode());
+                GenTree* const methodHandleNode = compiler->gtNewLclvNode(methodTmpNum, TYP_I_IMPL);
+                GenTree* const profileCallNode =
+                    compiler->gtNewHelperCallNode(is32 ? CORINFO_HELP_METHODPROFILE32 : CORINFO_HELP_METHODPROFILE64,
+                                                  TYP_VOID, methodHandleNode, methodProfileNode);
+                GenTree* const methodTmpNode = compiler->gtNewLclvNode(methodTmpNum, TYP_I_IMPL);
+                GenTree* const profileCommaNode =
+                    compiler->gtNewOperNode(GT_COMMA, TYP_I_IMPL, profileCallNode, methodTmpNode);
+                GenTree* const storeCommaNode =
+                    compiler->gtNewOperNode(GT_COMMA, TYP_I_IMPL, storeNode, profileCommaNode);
+
+                methodHandleArg->SetEarlyNode(storeCommaNode);
+                compiler->gtUpdateNodeSideEffects(lookupCall);
             }
             else
             {
-                assert(call->IsVirtualVtable());
-                GenTree* const baseMethodNode = compiler->gtNewIconEmbMethHndNode(call->gtCallMethHnd);
-                methodProfileCallNode =
-                    compiler->gtNewHelperCallNode(is32 ? CORINFO_HELP_VTABLEPROFILE32 : CORINFO_HELP_VTABLEPROFILE64,
-                                                  TYP_VOID, tmpNode, baseMethodNode, methodProfileNode);
-            }
+                GenTree* const tmpNode = compiler->gtNewLclvNode(tmpNum, TYP_REF);
 
-            if (helperCallNode == nullptr)
-            {
-                helperCallNode = methodProfileCallNode;
-            }
-            else
-            {
-                helperCallNode = compiler->gtNewOperNode(GT_COMMA, TYP_REF, helperCallNode, methodProfileCallNode);
+                GenTree* methodProfileCallNode;
+                if (call->IsDelegateInvoke())
+                {
+                    methodProfileCallNode = compiler->gtNewHelperCallNode(is32 ? CORINFO_HELP_DELEGATEPROFILE32
+                                                                               : CORINFO_HELP_DELEGATEPROFILE64,
+                                                                          TYP_VOID, tmpNode, methodProfileNode);
+                }
+                else
+                {
+                    assert(call->IsVirtualVtable());
+                    GenTree* const baseMethodNode = compiler->gtNewIconEmbMethHndNode(call->gtCallMethHnd);
+                    methodProfileCallNode =
+                        compiler->gtNewHelperCallNode(is32 ? CORINFO_HELP_VTABLEPROFILE32
+                                                           : CORINFO_HELP_VTABLEPROFILE64,
+                                                      TYP_VOID, tmpNode, baseMethodNode, methodProfileNode);
+                }
+
+                if (helperCallNode == nullptr)
+                {
+                    helperCallNode = methodProfileCallNode;
+                }
+                else
+                {
+                    helperCallNode = compiler->gtNewOperNode(GT_COMMA, TYP_REF, helperCallNode, methodProfileCallNode);
+                }
             }
         }
 
@@ -2160,6 +2223,7 @@ public:
         // Update the call
         //
         objUse->SetEarlyNode(storeCommaNode);
+        UpdateNodeAndAncestorSideEffects(compiler, call, ancestors);
 
         JITDUMP("Modified call is now\n");
         DISPTREE(call);
@@ -2168,7 +2232,10 @@ public:
     }
 
 private:
-    void ReadHistogramAndAdvance(IL_OFFSET ilOffset, void** typeHistogram, void** methodHistogram, bool* histogramIs32)
+    void ReadHistogramAndAdvance(IL_OFFSET                                     ilOffset,
+                                 const ICorJitInfo::PgoInstrumentationSchema** typeHistogram,
+                                 const ICorJitInfo::PgoInstrumentationSchema** methodHistogram,
+                                 bool*                                         histogramIs32)
     {
         if (*m_currentSchemaIndex >= (int)m_schema.size())
         {
@@ -2194,7 +2261,7 @@ private:
         assert((tableEntry.InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::HandleHistogramTypes) ||
                (tableEntry.InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::HandleHistogramMethods));
 
-        void** outHistogram;
+        const ICorJitInfo::PgoInstrumentationSchema** outHistogram;
         if (tableEntry.InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::HandleHistogramTypes)
         {
             assert(*typeHistogram == nullptr);
@@ -2206,23 +2273,17 @@ private:
             outHistogram = methodHistogram;
         }
 
-        *outHistogram  = &m_profileMemory[countEntry.Offset];
+        *outHistogram  = &countEntry;
         *histogramIs32 = is32;
 
 #ifdef DEBUG
         if (is32)
         {
-            ICorJitInfo::HandleHistogram32* h32 =
-                reinterpret_cast<ICorJitInfo::HandleHistogram32*>(&m_profileMemory[countEntry.Offset]);
-            assert(reinterpret_cast<uint8_t*>(&h32->Count) == &m_profileMemory[countEntry.Offset]);
-            assert(reinterpret_cast<uint8_t*>(h32->HandleTable) == &m_profileMemory[tableEntry.Offset]);
+            assert(tableEntry.Offset == countEntry.Offset + offsetof(ICorJitInfo::HandleHistogram32, HandleTable));
         }
         else
         {
-            ICorJitInfo::HandleHistogram64* h64 =
-                reinterpret_cast<ICorJitInfo::HandleHistogram64*>(&m_profileMemory[countEntry.Offset]);
-            assert(reinterpret_cast<uint8_t*>(&h64->Count) == &m_profileMemory[countEntry.Offset]);
-            assert(reinterpret_cast<uint8_t*>(h64->HandleTable) == &m_profileMemory[tableEntry.Offset]);
+            assert(tableEntry.Offset == countEntry.Offset + offsetof(ICorJitInfo::HandleHistogram64, HandleTable));
         }
 #endif
 
@@ -2249,7 +2310,7 @@ public:
     {
     }
 
-    void operator()(Compiler* compiler, GenTree* node)
+    void operator()(Compiler* compiler, GenTree* node, Compiler::GenTreeStack& ancestors)
     {
         if (*m_currentSchemaIndex >= (int)m_schema.size())
         {
@@ -2276,9 +2337,6 @@ public:
         assert(*m_currentSchemaIndex + 2 <= (int)m_schema.size());
         const ICorJitInfo::PgoInstrumentationSchema& tableEntry = m_schema[*m_currentSchemaIndex + 1];
         assert((tableEntry.InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::ValueHistogram));
-        uint8_t* hist = &m_profileMemory[countEntry.Offset];
-        assert(hist != nullptr);
-
         *m_currentSchemaIndex += 2;
 
         GenTree** lenArgRef = &node->AsCall()->gtArgs.GetUserArgByIndex(2)->EarlyNodeRef();
@@ -2299,12 +2357,17 @@ public:
         GenTree*       storeLenToTemp = compiler->gtNewTempStore(lenTmpNum, *lenArgRef);
         GenTree*       lengthLocal    = compiler->gtNewLclvNode(lenTmpNum, genActualType(*lenArgRef));
         GenTreeOp* lengthNode = compiler->gtNewOperNode(GT_COMMA, lengthLocal->TypeGet(), storeLenToTemp, lengthLocal);
-        GenTree*   histNode   = compiler->gtNewIconNode(reinterpret_cast<ssize_t>(hist), TYP_I_IMPL);
-        unsigned   helper     = is32 ? CORINFO_HELP_VALUEPROFILE32 : CORINFO_HELP_VALUEPROFILE64;
+        GenTree*   histNode =
+            compiler->compR2RPgoInstrumentation()
+                  ? BlockCountInstrumentor::GetProfileAddress(compiler, m_profileMemory, countEntry.Offset)
+                  : compiler->gtNewIconNode(reinterpret_cast<ssize_t>(m_profileMemory + countEntry.Offset), TYP_I_IMPL);
+        unsigned     helper         = is32 ? CORINFO_HELP_VALUEPROFILE32 : CORINFO_HELP_VALUEPROFILE64;
         GenTreeCall* helperCallNode = compiler->gtNewHelperCallNode(helper, TYP_VOID, lengthNode, histNode);
 
         *lenArgRef = compiler->gtNewOperNode(GT_COMMA, lengthLocal->TypeGet(), helperCallNode,
                                              compiler->gtCloneExpr(lengthLocal));
+        UpdateNodeAndAncestorSideEffects(compiler, node, ancestors);
+
         m_instrCount++;
     }
 };
@@ -2365,9 +2428,9 @@ void HandleHistogramProbeInstrumentor::Prepare(bool isPreImport)
 #ifdef DEBUG
     // Set schema index to invalid value
     //
-    for (BasicBlock* const block : m_comp->Blocks())
+    for (BasicBlock* const block : m_compiler->Blocks())
     {
-        block->bbHistogramSchemaIndex = -1;
+        block->bbHandleHistogramSchemaIndex = -1;
     }
 #endif
 }
@@ -2381,22 +2444,31 @@ void HandleHistogramProbeInstrumentor::Prepare(bool isPreImport)
 //
 void HandleHistogramProbeInstrumentor::BuildSchemaElements(BasicBlock* block, Schema& schema)
 {
-    if (!block->HasFlag(BBF_HAS_HISTOGRAM_PROFILE))
+    if (!block->HasFlag(BBF_MAY_HAVE_HISTOGRAM_PROFILE))
     {
         return;
     }
 
     // Remember the schema index for this block.
     //
-    block->bbHistogramSchemaIndex = (int)schema.size();
+    const int startSchemaIndex = (int)schema.size();
 
     // Scan the statements and identify the class probes
     //
     BuildHandleHistogramProbeSchemaGen                              schemaGen(schema, m_schemaCount);
-    HandleHistogramProbeVisitor<BuildHandleHistogramProbeSchemaGen> visitor(m_comp, schemaGen);
+    HandleHistogramProbeVisitor<BuildHandleHistogramProbeSchemaGen> visitor(m_compiler, schemaGen);
     for (Statement* const stmt : block->Statements())
     {
         visitor.WalkTree(stmt->GetRootNodePointer(), nullptr);
+    }
+
+    if ((int)schema.size() > startSchemaIndex)
+    {
+        block->bbHandleHistogramSchemaIndex = startSchemaIndex;
+    }
+    else
+    {
+        block->RemoveFlags(BBF_MAY_HAVE_HISTOGRAM_PROFILE);
     }
 }
 
@@ -2410,7 +2482,7 @@ void HandleHistogramProbeInstrumentor::BuildSchemaElements(BasicBlock* block, Sc
 //
 void HandleHistogramProbeInstrumentor::Instrument(BasicBlock* block, Schema& schema, uint8_t* profileMemory)
 {
-    if (!block->HasFlag(BBF_HAS_HISTOGRAM_PROFILE))
+    if (!block->HasFlag(BBF_MAY_HAVE_HISTOGRAM_PROFILE))
     {
         return;
     }
@@ -2422,17 +2494,23 @@ void HandleHistogramProbeInstrumentor::Instrument(BasicBlock* block, Schema& sch
 
     // Scan the statements and add class probes
     //
-    int histogramSchemaIndex = block->bbHistogramSchemaIndex;
+    int histogramSchemaIndex = block->bbHandleHistogramSchemaIndex;
     assert((histogramSchemaIndex >= 0) && (histogramSchemaIndex < (int)schema.size()));
 
     HandleHistogramProbeInserter insertProbes(schema, profileMemory, &histogramSchemaIndex, m_instrCount);
-    HandleHistogramProbeVisitor<HandleHistogramProbeInserter> visitor(m_comp, insertProbes);
+    HandleHistogramProbeVisitor<HandleHistogramProbeInserter> visitor(m_compiler, insertProbes);
     for (Statement* const stmt : block->Statements())
     {
         visitor.WalkTree(stmt->GetRootNodePointer(), nullptr);
     }
 }
 
+//------------------------------------------------------------------------
+// ValueInstrumentor::Prepare: Prepare for value instrumentation.
+//
+// Arguments:
+//    isPreImport - true if this is the pre-import phase
+//
 void ValueInstrumentor::Prepare(bool isPreImport)
 {
     if (isPreImport)
@@ -2443,47 +2521,93 @@ void ValueInstrumentor::Prepare(bool isPreImport)
 #ifdef DEBUG
     // Set schema index to invalid value
     //
-    for (BasicBlock* const block : m_comp->Blocks())
+    for (BasicBlock* const block : m_compiler->Blocks())
     {
-        block->bbCountSchemaIndex = -1;
+        block->bbValueHistogramSchemaIndex = -1;
     }
 #endif
 }
 
+//------------------------------------------------------------------------
+// ValueInstrumentor::BuildSchemaElements: Build schema elements for value
+//    profiling in the given block.
+//
+// Arguments:
+//    block  - the block to build schema elements for
+//    schema - [IN/OUT] the schema to add elements to
+//
 void ValueInstrumentor::BuildSchemaElements(BasicBlock* block, Schema& schema)
 {
-    if (!block->HasFlag(BBF_HAS_VALUE_PROFILE))
+    if (!block->HasFlag(BBF_MAY_HAVE_VALUE_PROFILE))
     {
         return;
     }
 
-    block->bbHistogramSchemaIndex = (int)schema.size();
+    const int startSchemaIndex = (int)schema.size();
 
     BuildValueHistogramProbeSchemaGen                             schemaGen(schema, m_schemaCount);
-    ValueHistogramProbeVisitor<BuildValueHistogramProbeSchemaGen> visitor(m_comp, schemaGen);
+    ValueHistogramProbeVisitor<BuildValueHistogramProbeSchemaGen> visitor(m_compiler, schemaGen);
     for (Statement* const stmt : block->Statements())
     {
         visitor.WalkTree(stmt->GetRootNodePointer(), nullptr);
     }
+
+    if ((int)schema.size() > startSchemaIndex)
+    {
+        block->bbValueHistogramSchemaIndex = startSchemaIndex;
+    }
+    else
+    {
+        block->RemoveFlags(BBF_MAY_HAVE_VALUE_PROFILE);
+    }
 }
 
+//------------------------------------------------------------------------
+// ValueInstrumentor::Instrument: Instrument the given block with value
+//    profiling probes.
+//
+// Arguments:
+//    block         - the block to instrument
+//    schema        - the schema describing the instrumentation
+//    profileMemory - the profile data buffer
+//
 void ValueInstrumentor::Instrument(BasicBlock* block, Schema& schema, uint8_t* profileMemory)
 {
-    if (!block->HasFlag(BBF_HAS_VALUE_PROFILE))
+    if (!block->HasFlag(BBF_MAY_HAVE_VALUE_PROFILE))
     {
         return;
     }
 
-    int histogramSchemaIndex = block->bbHistogramSchemaIndex;
+    int histogramSchemaIndex = block->bbValueHistogramSchemaIndex;
     assert((histogramSchemaIndex >= 0) && (histogramSchemaIndex < (int)schema.size()));
 
     ValueHistogramProbeInserter insertProbes(schema, profileMemory, &histogramSchemaIndex, m_instrCount);
-    ValueHistogramProbeVisitor<ValueHistogramProbeInserter> visitor(m_comp, insertProbes);
+    ValueHistogramProbeVisitor<ValueHistogramProbeInserter> visitor(m_compiler, insertProbes);
     for (Statement* const stmt : block->Statements())
     {
         visitor.WalkTree(stmt->GetRootNodePointer(), nullptr);
     }
 }
+
+//------------------------------------------------------------------------
+// compR2RPgoInstrumentation: whether counter addresses are resolved through R2R imports.
+//
+bool Compiler::compR2RPgoInstrumentation() const
+{
+#ifdef FEATURE_R2R_PGO
+    return IsAot() && opts.IsInstrumented();
+#else
+    return false;
+#endif // FEATURE_R2R_PGO
+}
+
+#ifdef DEBUG
+bool Compiler::fgShouldWriteSynthesizedCounts() const
+{
+    // R2R profile addresses are symbolic imports, not writable storage at compile time.
+    return (JitConfig.JitPropagateSynthesizedCountsToProfileData() > 0) && !compR2RPgoInstrumentation();
+}
+#endif // DEBUG
 
 //------------------------------------------------------------------------
 // fgPrepareToInstrumentMethod: prepare for instrumentation
@@ -2497,57 +2621,102 @@ void ValueInstrumentor::Instrument(BasicBlock* block, Schema& schema, uint8_t* p
 //
 PhaseStatus Compiler::fgPrepareToInstrumentMethod()
 {
-    noway_assert(!compIsForInlining());
+    if (compIsForInlining() && JitConfig.JitInstrumentInlinees() == 0)
+    {
+        JITDUMP("Inlinee instrumentation disabled by config\n");
+        return PhaseStatus::MODIFIED_NOTHING;
+    }
+
+    const bool r2rPgo = compR2RPgoInstrumentation();
+    const bool prejit = IsAot();
+
+    // Browser R2R uses direct single-threaded updates, and its profiles merge one count per edge.
+    opts.compPgoInterlocked  = !r2rPgo && (JitConfig.JitInterlockedProfiling() > 0);
+    opts.compPgoScalable     = !r2rPgo && (JitConfig.JitScalableProfiling() > 0);
+    opts.compPgoCounterSlots = r2rPgo ? 1 : static_cast<unsigned>(max(1, JitConfig.JitCounterPadding()));
+    if (opts.compPgoInterlocked && opts.compPgoScalable)
+    {
+        // Count both ways, so allocate two count slots per probe.
+        opts.compPgoCounterSlots = 2;
+    }
+    opts.compPgoMinimal =
+        prejit ? (JitConfig.JitMinimalPrejitProfiling() > 0) : (JitConfig.JitMinimalJitProfiling() > 0);
 
     // Choose instrumentation technology.
     //
     // We enable edge profiling by default, except when:
     //
     // * disabled by option
-    // * we are prejitting
+    // * we are AOT compiling without R2R instrumentation support
     //
-    const bool edgesEnabled    = (JitConfig.JitEdgeProfiling() > 0);
-    const bool prejit          = opts.jitFlags->IsSet(JitFlags::JIT_FLAG_PREJIT);
-    const bool useEdgeProfiles = edgesEnabled && !prejit;
-    const bool minimalProfiling =
-        prejit ? (JitConfig.JitMinimalPrejitProfiling() > 0) : (JitConfig.JitMinimalJitProfiling() > 0);
+    const bool edgesEnabled     = (JitConfig.JitEdgeProfiling() > 0);
+    const bool useEdgeProfiles  = edgesEnabled && (!prejit || r2rPgo);
+    const bool minimalProfiling = opts.compPgoMinimal;
 
-    // In majority of cases, methods marked with [Intrinsic] are imported directly
-    // in Tier1 so the profile will never be consumed. Thus, let's avoid unnecessary probes...
+    // Intrinsic recognition must not prevent ordinary managed implementations from
+    // benefiting from profiles. Exclude compiler primitives and explicit SIMD APIs,
+    // rather than requiring every managed fallback to be recognized here.
     if (minimalProfiling && (info.compFlags & CORINFO_FLG_INTRINSIC) != 0)
     {
-        //... except a few intrinsics that might still need it:
-        bool           shouldBeInstrumented = false;
+        bool           shouldBeInstrumented = true;
         NamedIntrinsic ni                   = lookupNamedIntrinsic(info.compMethodHnd);
         switch (ni)
         {
-            // These are marked as [Intrinsic] only to be handled (unrolled) for constant inputs.
-            // In other cases they have large managed implementations we want to profile.
-            case NI_System_String_Equals:
-            case NI_System_SpanHelpers_Memmove:
-            case NI_System_MemoryExtensions_Equals:
-            case NI_System_MemoryExtensions_SequenceEqual:
-            case NI_System_MemoryExtensions_StartsWith:
-            case NI_System_SpanHelpers_Fill:
-            case NI_System_SpanHelpers_SequenceEqual:
-            case NI_System_SpanHelpers_ClearWithoutReferences:
-
-            // Same here, these are only folded when JIT knows the exact types
-            case NI_System_Type_IsAssignableFrom:
-            case NI_System_Type_IsAssignableTo:
-            case NI_System_Type_op_Equality:
-            case NI_System_Type_op_Inequality:
-                shouldBeInstrumented = true;
+            case NI_System_Runtime_Intrinsics_Intrinsic:
+            case NI_System_Runtime_Intrinsics_PlatformIntrinsic:
+            case NI_IsSupported:
+            case NI_IsHardwareAccelerated:
+            case NI_IsSupported_Type:
+            case NI_Vector_GetCount:
+            case NI_System_GC_KeepAlive:
+            case NI_System_Threading_Thread_FastPollGC:
+            case NI_System_Threading_Interlocked_MemoryBarrier:
+            case NI_System_Threading_Volatile_ReadBarrier:
+            case NI_System_Threading_Volatile_WriteBarrier:
+            case NI_System_StubHelpers_NextCallReturnAddress:
+            case NI_System_Activator_AllocatorOf:
+            case NI_System_Activator_DefaultConstructorOf:
+            case NI_Internal_Runtime_MethodTable_Of:
+            case NI_System_Runtime_CompilerServices_RuntimeHelpers_IsKnownConstant:
+            case NI_System_Runtime_CompilerServices_RuntimeHelpers_IsRuntimeAsync:
+            case NI_System_Runtime_CompilerServices_RuntimeHelpers_IsReferenceOrContainsReferences:
+            case NI_System_Runtime_CompilerServices_RuntimeHelpers_GetMethodTable:
+            case NI_System_Runtime_CompilerServices_RuntimeHelpers_WriteBarrier:
+            case NI_System_Runtime_CompilerServices_RuntimeHelpers_SetNextCallGenericContext:
+            case NI_System_Runtime_CompilerServices_RuntimeHelpers_SetNextCallAsyncContinuation:
+            case NI_System_Runtime_CompilerServices_AsyncHelpers_AsyncSuspend:
+            case NI_System_Runtime_CompilerServices_AsyncHelpers_AsyncCallContinuation:
+            case NI_System_Runtime_CompilerServices_AsyncHelpers_TailAwait:
+            case NI_System_Runtime_CompilerServices_StaticsHelpers_VolatileReadAsByref:
+                shouldBeInstrumented = false;
                 break;
 
+            case NI_System_Numerics_Intrinsic:
+            {
+                // Fixed-size numerics are ordinary managed APIs. Only Vector and Vector<T>
+                // belong to the explicit SIMD policy.
+                const char* namespaceName = nullptr;
+                const char* className     = getClassNameFromMetadata(info.compClassHnd, &namespaceName);
+                shouldBeInstrumented      = (strcmp(className, "Vector") != 0) && (strcmp(className, "Vector`1") != 0);
+                break;
+            }
+
             default:
-                // Some Math intrinsics have large managed implementations we want to profile.
-                shouldBeInstrumented = ni >= NI_SYSTEM_MATH_START && ni <= NI_SYSTEM_MATH_END;
+                assert(ni != NI_Throw_PlatformNotSupportedException);
+#ifdef FEATURE_HW_INTRINSICS
+                if ((ni > NI_HW_INTRINSIC_START) && (ni < NI_HW_INTRINSIC_END))
+                {
+                    shouldBeInstrumented = false;
+                    break;
+                }
+#endif
+                shouldBeInstrumented = !((ni > NI_SRCS_UNSAFE_START) && (ni < NI_SRCS_UNSAFE_END));
                 break;
         }
 
         if (!shouldBeInstrumented)
         {
+            JITDUMP("Not instrumenting intrinsic excluded by minimal profiling\n");
             fgCountInstrumentor     = new (this, CMK_Pgo) NonInstrumentor(this);
             fgHistogramInstrumentor = new (this, CMK_Pgo) NonInstrumentor(this);
             fgValueInstrumentor     = new (this, CMK_Pgo) NonInstrumentor(this);
@@ -2557,7 +2726,7 @@ PhaseStatus Compiler::fgPrepareToInstrumentMethod()
 
     if (minimalProfiling && (fgBBcount < 2))
     {
-        // Don't instrumenting small single-block methods.
+        // Don't instrument small single-block methods.
         JITDUMP("Not using any block profiling (fgBBcount < 2)\n");
         fgCountInstrumentor = new (this, CMK_Pgo) NonInstrumentor(this);
     }
@@ -2572,13 +2741,13 @@ PhaseStatus Compiler::fgPrepareToInstrumentMethod()
         fgCountInstrumentor = new (this, CMK_Pgo) BlockCountInstrumentor(this);
     }
 
-    // Enable class profiling by default, when jitting.
-    // Todo: we may also want this on by default for prejitting.
-    //
     const bool useClassProfiles    = (JitConfig.JitClassProfiling() > 0);
     const bool useDelegateProfiles = (JitConfig.JitDelegateProfiling() > 0);
     const bool useVTableProfiles   = (JitConfig.JitVTableProfiling() > 0);
-    if (!prejit && (useClassProfiles || useDelegateProfiles || useVTableProfiles))
+    const bool useGvmProfiles      = (JitConfig.JitGenericVirtualProfiling() > 0);
+    fgR2RCastProfiling             = r2rPgo && useClassProfiles && (JitConfig.JitProfileCasts() == 1);
+    if (((!prejit || r2rPgo) && (useClassProfiles || useDelegateProfiles)) ||
+        (!prejit && (useVTableProfiles || useGvmProfiles)))
     {
         fgHistogramInstrumentor = new (this, CMK_Pgo) HandleHistogramProbeInstrumentor(this);
     }
@@ -2588,13 +2757,13 @@ PhaseStatus Compiler::fgPrepareToInstrumentMethod()
         fgHistogramInstrumentor = new (this, CMK_Pgo) NonInstrumentor(this);
     }
 
-    if (!prejit && JitConfig.JitProfileValues())
+    if ((!prejit || r2rPgo) && JitConfig.JitProfileValues())
     {
         fgValueInstrumentor = new (this, CMK_Pgo) ValueInstrumentor(this);
     }
     else
     {
-        JITDUMP("Not doing generic profiling, because %s\n", prejit ? "prejit" : "DOTNET_JitProfileValues=0")
+        JITDUMP("Not doing value profiling\n")
         fgValueInstrumentor = new (this, CMK_Pgo) NonInstrumentor(this);
     }
 
@@ -2615,6 +2784,59 @@ PhaseStatus Compiler::fgPrepareToInstrumentMethod()
 //   appropriate phase status
 //
 // Note:
+//   Wrapper around fgInstrumentMethodCore, which handles
+//   special cases when instrumenting inlinees.
+//
+PhaseStatus Compiler::fgInstrumentMethod()
+{
+    // If this is an inlinee that returns a value, and we don't have a return
+    // value temp, the return value tree may not be linked into the return block.
+    //
+    // Temporarily link it in so the passes below can operate on it as needed.
+    //
+    BasicBlock* retBB                 = nullptr;
+    Statement*  tempInlineeReturnStmt = nullptr;
+
+    if (compIsForInlining())
+    {
+        if (JitConfig.JitInstrumentInlinees() == 0)
+        {
+            JITDUMP("Inlinee instrumentation disabled by config\n");
+            return PhaseStatus::MODIFIED_NOTHING;
+        }
+
+        GenTreeRetExpr* const retExpr = impInlineInfo->inlineCandidateInfo->retExpr;
+
+        // If there's a retExpr but no gtSubstBB, we assume the retExpr is a temp
+        // and so not interesting to instrumentation.
+        //
+        if ((retExpr != nullptr) && (retExpr->gtSubstBB != nullptr))
+        {
+            assert(retExpr->gtSubstExpr != nullptr);
+            retBB                 = retExpr->gtSubstBB;
+            tempInlineeReturnStmt = fgNewStmtAtEnd(retBB, retExpr->gtSubstExpr);
+            JITDUMP("Temporarily adding ret expr [%06u] to " FMT_BB "\n", dspTreeID(retExpr->gtSubstExpr),
+                    retBB->bbNum);
+        }
+    }
+
+    PhaseStatus status = fgInstrumentMethodCore();
+
+    if (tempInlineeReturnStmt != nullptr)
+    {
+        fgRemoveStmt(retBB, tempInlineeReturnStmt);
+    }
+
+    return status;
+}
+
+//------------------------------------------------------------------------
+// fgInstrumentMethodCore: add instrumentation probes to the method
+//
+// Returns:
+//   appropriate phase status
+//
+// Note:
 //
 //   By default this instruments each non-internal block with
 //   a counter probe.
@@ -2624,10 +2846,9 @@ PhaseStatus Compiler::fgPrepareToInstrumentMethod()
 //   Probe structure is described by a schema array, which is created
 //   here based on flowgraph and IR structure.
 //
-PhaseStatus Compiler::fgInstrumentMethod()
-{
-    noway_assert(!compIsForInlining());
 
+PhaseStatus Compiler::fgInstrumentMethodCore()
+{
     // Make post-import preparations.
     //
     const bool isPreImport = false;
@@ -2666,23 +2887,12 @@ PhaseStatus Compiler::fgInstrumentMethod()
     // Optionally, when jitting, if there were no class probes, no value probes and only one count probe,
     // suppress instrumentation.
     //
-    // We leave instrumentation in place when prejitting as the sample hits in the method
-    // may be used to determine if the method should be prejitted or not.
+    // We leave instrumentation in place for AOT as the sample hits in the method
+    // may be used to determine if the method should be AOT or not.
     //
     // For jitting, no information is conveyed by the count in a single=block method.
     //
-    bool minimalProbeMode = false;
-
-    if (opts.jitFlags->IsSet(JitFlags::JIT_FLAG_PREJIT))
-    {
-        minimalProbeMode = (JitConfig.JitMinimalPrejitProfiling() > 0);
-    }
-    else
-    {
-        minimalProbeMode = (JitConfig.JitMinimalJitProfiling() > 0);
-    }
-
-    if (minimalProbeMode && (fgCountInstrumentor->SchemaCount() == 1) &&
+    if (opts.compPgoMinimal && (fgCountInstrumentor->SchemaCount() == 1) &&
         (fgHistogramInstrumentor->SchemaCount() == 0) && (fgValueInstrumentor->SchemaCount() == 0))
     {
         JITDUMP("Not instrumenting method: minimal probing enabled, and method has only one counter and no class and "
@@ -2707,7 +2917,7 @@ PhaseStatus Compiler::fgInstrumentMethod()
     //
     // If this is an OSR method, we should use the same buffer that the Tier0 method used.
     //
-    // This is supported by allocPgoInsrumentationDataBySchema, which will verify the schema
+    // This is supported by allocPgoInstrumentationBySchema, which will verify the schema
     // we provide here matches the one from Tier0, and will fill in the data offsets in
     // our schema properly.
     //
@@ -2808,8 +3018,7 @@ PhaseStatus Compiler::fgIncorporateProfileData()
 
     // Or run synthesis and save the data out as the actual profile data
     //
-    if (opts.jitFlags->IsSet(JitFlags::JIT_FLAG_BBINSTR) &&
-        (JitConfig.JitPropagateSynthesizedCountsToProfileData() > 0))
+    if (opts.IsInstrumented() && fgShouldWriteSynthesizedCounts())
     {
         JITDUMP("Synthesizing profile data and writing it out as the actual profile data\n");
         ProfileSynthesis::Run(this, ProfileSynthesisOption::AssignLikelihoods);
@@ -2824,13 +3033,13 @@ PhaseStatus Compiler::fgIncorporateProfileData()
     {
         // No...
         //
-        if (opts.jitFlags->IsSet(JitFlags::JIT_FLAG_BBOPT))
+        if (opts.jitFlags->IsSet(JitFlags::JIT_FLAG_PGO_OPT))
         {
-            JITDUMP("BBOPT set, but no profile data available (hr=%08x)\n", fgPgoQueryResult);
+            JITDUMP("PGO_OPT set, but no profile data available (hr=%08x)\n", fgPgoQueryResult);
         }
         else
         {
-            JITDUMP("BBOPT not set\n");
+            JITDUMP("PGO_OPT not set\n");
         }
 
         // Is dynamic PGO active? If so, run synthesis.
@@ -2906,8 +3115,8 @@ PhaseStatus Compiler::fgIncorporateProfileData()
 
             default:
                 JITDUMP("Unknown PGO record type 0x%x in schema entry %u (offset 0x%x count 0x%x other 0x%x)\n",
-                        fgPgoSchema[iSchema].InstrumentationKind, iSchema, fgPgoSchema[iSchema].ILOffset,
-                        fgPgoSchema[iSchema].Count, fgPgoSchema[iSchema].Other);
+                        static_cast<unsigned>(fgPgoSchema[iSchema].InstrumentationKind), iSchema,
+                        fgPgoSchema[iSchema].ILOffset, fgPgoSchema[iSchema].Count, fgPgoSchema[iSchema].Other);
                 otherRecords++;
                 break;
         }
@@ -2940,10 +3149,19 @@ PhaseStatus Compiler::fgIncorporateProfileData()
             fgIncorporateBlockCounts();
         }
 
-        // We now always run repair, to get consistent initial counts
+        // Repair retains existing likelihoods. If the counts were discarded,
+        // start over and let the normal heuristics set them.
         //
-        JITDUMP("\n%sRepairing profile...\n", opts.IsOSR() ? "blending" : "repairing");
-        ProfileSynthesis::Run(this, ProfileSynthesisOption::RepairLikelihoods);
+        if (fgPgoHaveWeights)
+        {
+            JITDUMP("\nRepairing profile...\n");
+            ProfileSynthesis::Run(this, ProfileSynthesisOption::RepairLikelihoods);
+        }
+        else
+        {
+            JITDUMP("\nSynthesizing profile...\n");
+            ProfileSynthesis::Run(this, ProfileSynthesisOption::ResetAndSynthesize);
+        }
     }
 
 #ifdef DEBUG
@@ -2961,21 +3179,6 @@ PhaseStatus Compiler::fgIncorporateProfileData()
     fgApplyProfileScale();
 
     return PhaseStatus::MODIFIED_EVERYTHING;
-}
-
-//------------------------------------------------------------------------
-// fgSetProfileWeight: set profile weight for a block
-//
-// Arguments:
-//   block -- block in question
-//   profileWeight -- raw profile weight (not accounting for inlining)
-//
-// Notes:
-//   Does inlinee scaling.
-//
-void Compiler::fgSetProfileWeight(BasicBlock* block, weight_t profileWeight)
-{
-    block->setBBProfileWeight(profileWeight);
 }
 
 //------------------------------------------------------------------------
@@ -3006,7 +3209,7 @@ bool Compiler::fgIncorporateBlockCounts()
 
         if (fgGetProfileWeightForBasicBlock(block->bbCodeOffs, &profileWeight))
         {
-            fgSetProfileWeight(block, profileWeight);
+            block->setBBProfileWeight(profileWeight);
         }
     }
 
@@ -3072,7 +3275,7 @@ bool Compiler::fgIncorporateBlockCounts()
 class EfficientEdgeCountReconstructor : public SpanningTreeVisitor
 {
 private:
-    Compiler*     m_comp;
+    Compiler*     m_compiler;
     CompAllocator m_allocator;
     unsigned      m_blocks;
     unsigned      m_edges;
@@ -3200,7 +3403,7 @@ private:
 public:
     EfficientEdgeCountReconstructor(Compiler* comp)
         : SpanningTreeVisitor()
-        , m_comp(comp)
+        , m_compiler(comp)
         , m_allocator(comp->getAllocator(CMK_Pgo))
         , m_blocks(0)
         , m_edges(0)
@@ -3345,7 +3548,7 @@ void EfficientEdgeCountReconstructor::Prepare()
 
     // Create per-block info, and set up the key to block map.
     //
-    for (BasicBlock* const block : m_comp->Blocks())
+    for (BasicBlock* const block : m_compiler->Blocks())
     {
         m_keyToBlockMap.Set(EfficientEdgeCountBlockToKey(block), block);
         BlockInfo* const info = new (m_allocator) BlockInfo();
@@ -3367,9 +3570,9 @@ void EfficientEdgeCountReconstructor::Prepare()
     // Create edges for schema entries with edge counts, and set them up in
     // the edge key to edge map.
     //
-    for (UINT32 iSchema = 0; iSchema < m_comp->fgPgoSchemaCount; iSchema++)
+    for (UINT32 iSchema = 0; iSchema < m_compiler->fgPgoSchemaCount; iSchema++)
     {
-        const ICorJitInfo::PgoInstrumentationSchema& schemaEntry = m_comp->fgPgoSchema[iSchema];
+        const ICorJitInfo::PgoInstrumentationSchema& schemaEntry = m_compiler->fgPgoSchema[iSchema];
         switch (schemaEntry.InstrumentationKind)
         {
             case ICorJitInfo::PgoInstrumentationKind::EdgeIntCount:
@@ -3406,8 +3609,8 @@ void EfficientEdgeCountReconstructor::Prepare()
                 //
                 uint64_t profileCount =
                     schemaEntry.InstrumentationKind == ICorJitInfo::PgoInstrumentationKind::EdgeIntCount
-                        ? *(uint32_t*)(m_comp->fgPgoData + schemaEntry.Offset)
-                        : *(uint64_t*)(m_comp->fgPgoData + schemaEntry.Offset);
+                        ? *(uint32_t*)(m_compiler->fgPgoData + schemaEntry.Offset)
+                        : *(uint64_t*)(m_compiler->fgPgoData + schemaEntry.Offset);
 
 #ifdef DEBUG
                 // Optional stress mode to use a random count. Because edge profile counters have
@@ -3422,7 +3625,7 @@ void EfficientEdgeCountReconstructor::Prepare()
                     // Config setting will serve as the random seed, if no other seed has been supplied already.
                     //
                     CLRRandom* const random =
-                        m_comp->impInlineRoot()->m_inlineStrategy->GetRandom(JitConfig.JitRandomEdgeCounts());
+                        m_compiler->impInlineRoot()->m_inlineStrategy->GetRandom(JitConfig.JitRandomEdgeCounts());
 
                     const bool isReturn = sourceBlock->KindIs(BBJ_RETURN);
 
@@ -3509,19 +3712,19 @@ void EfficientEdgeCountReconstructor::Solve()
     // Note it's possible the original method transferred control to the
     // OSR method many times, so the actual weight might need to be larger.
     //
-    if (m_comp->opts.IsOSR())
+    if (m_compiler->opts.IsOSR())
     {
-        EdgeKey key(m_comp->fgOSREntryBB, m_comp->fgFirstBB);
+        EdgeKey key(m_compiler->fgOSREntryBB, m_compiler->fgFirstBB);
         Edge*   edge = nullptr;
         if (!m_edgeKeyToEdgeMap.Lookup(key, &edge))
         {
             JITDUMP("Method is OSR, adding pseudo edge from osr entry to first block\n");
-            edge = new (m_allocator) Edge(m_comp->fgOSREntryBB, m_comp->fgFirstBB);
+            edge = new (m_allocator) Edge(m_compiler->fgOSREntryBB, m_compiler->fgFirstBB);
             m_edges++;
             edge->m_weightKnown = true;
             edge->m_weight      = 1.0;
             m_edgeKeyToEdgeMap.Set(key, edge);
-            VisitNonTreeEdge(m_comp->fgOSREntryBB, m_comp->fgFirstBB, EdgeKind::Pseudo);
+            VisitNonTreeEdge(m_compiler->fgOSREntryBB, m_compiler->fgFirstBB, EdgeKind::Pseudo);
         }
         else
         {
@@ -3546,7 +3749,7 @@ void EfficientEdgeCountReconstructor::Solve()
         // The ideal solver order is likely reverse postorder over the depth-first spanning tree.
         // We approximate it here by running from last node to first.
         //
-        for (BasicBlock* block = m_comp->fgLastBB; (block != nullptr); block = block->Prev())
+        for (BasicBlock* block = m_compiler->fgLastBB; (block != nullptr); block = block->Prev())
         {
             BlockInfo* const info = BlockToInfo(block);
 
@@ -3729,7 +3932,7 @@ void EfficientEdgeCountReconstructor::Solve()
     // If, after solving, the entry weight ends up as zero, note
     // this so we can run a profile repair immediately.
     //
-    BlockInfo* const firstInfo = BlockToInfo(m_comp->fgFirstBB);
+    BlockInfo* const firstInfo = BlockToInfo(m_compiler->fgFirstBB);
     if (firstInfo->m_weight == BB_ZERO_WEIGHT)
     {
         assert(!m_allWeightsZero);
@@ -3755,38 +3958,38 @@ void EfficientEdgeCountReconstructor::Propagate()
     {
         // Make sure nothing else in the jit looks at the count profile data.
         //
-        m_comp->fgPgoHaveWeights = false;
+        m_compiler->fgPgoHaveWeights = false;
 
         if (m_badcode)
         {
-            m_comp->fgPgoFailReason = "PGO data available, but IL was malformed";
+            m_compiler->fgPgoFailReason = "PGO data available, but IL was malformed";
         }
         else if (m_mismatch)
         {
-            m_comp->fgPgoFailReason = "PGO data available, but IL did not match";
+            m_compiler->fgPgoFailReason = "PGO data available, but IL did not match";
         }
         else if (m_failedToConverge)
         {
-            m_comp->fgPgoFailReason = "PGO data available, but solver did not converge";
+            m_compiler->fgPgoFailReason = "PGO data available, but solver did not converge";
         }
         else
         {
-            m_comp->fgPgoFailReason = "PGO data available, profile data was all zero";
+            m_compiler->fgPgoFailReason = "PGO data available, profile data was all zero";
         }
 
-        JITDUMP("... discarding profile count data: %s\n", m_comp->fgPgoFailReason);
+        JITDUMP("... discarding profile count data: %s\n", m_compiler->fgPgoFailReason);
         return;
     }
 
     // Set weight on all blocks and edges.
     //
-    for (BasicBlock* const block : m_comp->Blocks())
+    for (BasicBlock* const block : m_compiler->Blocks())
     {
         BlockInfo* const info = BlockToInfo(block);
         assert(info->m_weightKnown);
-        m_comp->fgSetProfileWeight(block, info->m_weight);
+        block->setBBProfileWeight(info->m_weight);
 
-        const unsigned nSucc = block->NumSucc(m_comp);
+        const unsigned nSucc = block->NumSucc();
         if (nSucc == 0)
         {
             // No edges to worry about.
@@ -3794,7 +3997,7 @@ void EfficientEdgeCountReconstructor::Propagate()
             continue;
         }
 
-        bool const isOSREntry = m_comp->opts.IsOSR() && (block == m_comp->fgOSREntryBB);
+        bool const isOSREntry = m_compiler->opts.IsOSR() && (block == m_compiler->fgOSREntryBB);
 
         if (isOSREntry)
         {
@@ -3852,24 +4055,53 @@ void EfficientEdgeCountReconstructor::PropagateOSREntryEdges(BasicBlock* block, 
     // block in the method is a self-loop and we put a patchpoint there), we won't have
     // a pseudo-edge.
     //
-    if ((block != m_comp->fgFirstBB) && (pseudoEdge == nullptr))
+    if ((block != m_compiler->fgFirstBB) && (pseudoEdge == nullptr))
     {
         JITDUMP("Missing special OSR pseudo-edge from " FMT_BB "-> " FMT_BB "\n", block->bbNum,
-                m_comp->fgFirstBB->bbNum);
+                m_compiler->fgFirstBB->bbNum);
         assert(pseudoEdge != nullptr);
     }
 
-    assert(nEdges == nSucc);
-
-    if ((info->m_weight == BB_ZERO_WEIGHT) || (successorWeight == BB_ZERO_WEIGHT))
+    // We may not have the same number of model edges and flow edges.
+    //
+    // As in PropagateEdges, this can happen because some BBJ_LEAVE blocks may have
+    // been missed during our spanning tree walk since we don't know where all the
+    // finally blocks can return to just yet (specifically, in WalkSpanningTree, we
+    // may not add the target of a BBJ_LEAVE to the worklist). Worst case those
+    // missed blocks dominate other blocks so we can't limit the screening here to
+    // specific BBJ kinds.
+    //
+    // Handle those cases specifically, and also the zero-weight cases, by just
+    // assuming equally likely successors.
+    //
+    // (TODO: use synthesis here)
+    //
+    if ((nEdges != nSucc) || (info->m_weight == BB_ZERO_WEIGHT) || (successorWeight == BB_ZERO_WEIGHT))
     {
-        JITDUMP("\nPropagate: OSR entry block or successor weight is zero\n");
-        EntryWeightZero();
+        JITDUMP("\nPropagate: OSR entry block %s, setting outgoing likelihoods heuristically\n",
+                (nEdges != nSucc) ? "has inaccurate flow model" : "has zero weight");
+
+        weight_t const equalLikelihood = 1.0 / nSucc;
+
+        for (FlowEdge* const succEdge : block->SuccEdges())
+        {
+            BasicBlock* const succBlock = succEdge->getDestinationBlock();
+            JITDUMP("Setting likelihood of " FMT_BB " -> " FMT_BB " to " FMT_WT " (heur)\n", block->bbNum,
+                    succBlock->bbNum, equalLikelihood);
+            succEdge->setLikelihood(equalLikelihood);
+        }
+
+        if ((info->m_weight == BB_ZERO_WEIGHT) || (successorWeight == BB_ZERO_WEIGHT))
+        {
+            EntryWeightZero();
+        }
+
         return;
     }
 
     // Transfer model edge weight onto the FlowEdges as likelihoods.
     //
+    assert(nEdges == nSucc);
     JITDUMP("Normalizing OSR successor likelihoods with factor 1/" FMT_WT "\n", successorWeight);
 
     for (Edge* edge = info->m_outgoingEdges; edge != nullptr; edge = edge->m_nextOutgoingEdge)
@@ -3884,7 +4116,7 @@ void EfficientEdgeCountReconstructor::PropagateOSREntryEdges(BasicBlock* block, 
         }
 
         assert(!edge->m_isPseudoEdge);
-        FlowEdge* const flowEdge = m_comp->fgGetPredForBlock(edge->m_targetBlock, block);
+        FlowEdge* const flowEdge = m_compiler->fgGetPredForBlock(edge->m_targetBlock, block);
 
         assert(flowEdge != nullptr);
 
@@ -3965,7 +4197,7 @@ void EfficientEdgeCountReconstructor::PropagateEdges(BasicBlock* block, BlockInf
 
     // We may not have have the same number of model edges and flow edges.
     //
-    // This can happen because bome BBJ_LEAVE blocks may have been missed during
+    // This can happen because some BBJ_LEAVE blocks may have been missed during
     // our spanning tree walk since we don't know where all the finallies can return
     // to just yet (specially, in WalkSpanningTree, we may not add the target of
     // a BBJ_LEAVE to the worklist).
@@ -3987,7 +4219,7 @@ void EfficientEdgeCountReconstructor::PropagateEdges(BasicBlock* block, BlockInf
 
         weight_t equalLikelihood = 1.0 / nSucc;
 
-        for (FlowEdge* const succEdge : block->SuccEdges(m_comp))
+        for (FlowEdge* const succEdge : block->SuccEdges())
         {
             BasicBlock* const succBlock = succEdge->getDestinationBlock();
             JITDUMP("Setting likelihood of " FMT_BB " -> " FMT_BB " to " FMT_WT " (heur)\n", block->bbNum,
@@ -4006,7 +4238,7 @@ void EfficientEdgeCountReconstructor::PropagateEdges(BasicBlock* block, BlockInf
     for (Edge* edge = info->m_outgoingEdges; edge != nullptr; edge = edge->m_nextOutgoingEdge)
     {
         assert(block == edge->m_sourceBlock);
-        FlowEdge* const flowEdge = m_comp->fgGetPredForBlock(edge->m_targetBlock, block);
+        FlowEdge* const flowEdge = m_compiler->fgGetPredForBlock(edge->m_targetBlock, block);
         assert(flowEdge != nullptr);
         weight_t likelihood = 0;
 
@@ -4140,8 +4372,8 @@ void EfficientEdgeCountReconstructor::MarkInterestingSwitches(BasicBlock* block,
     // If it turns out often we fail at this stage, we might consider building a histogram of switch case
     // values at runtime, similar to what we do for classes at virtual call sites.
     //
-    const unsigned   caseCount    = block->GetSwitchTargets()->bbsCount;
-    FlowEdge** const jumpTab      = block->GetSwitchTargets()->bbsDstTab;
+    const unsigned   caseCount    = block->GetSwitchTargets()->GetCaseCount();
+    FlowEdge** const jumpTab      = block->GetSwitchTargets()->GetCases();
     unsigned         dominantCase = caseCount;
 
     for (unsigned i = 0; i < caseCount; i++)
@@ -4168,7 +4400,7 @@ void EfficientEdgeCountReconstructor::MarkInterestingSwitches(BasicBlock* block,
         return;
     }
 
-    if (block->GetSwitchTargets()->bbsHasDefault && (dominantCase == caseCount - 1))
+    if (block->GetSwitchTargets()->HasDefaultCase() && (dominantCase == caseCount - 1))
     {
         // Dominant case is the default case.
         // This effectively gets peeled already, so defer.
@@ -4182,9 +4414,7 @@ void EfficientEdgeCountReconstructor::MarkInterestingSwitches(BasicBlock* block,
             "; marking for peeling\n",
             dominantCase, dominantEdge->m_targetBlock->bbNum, fraction);
 
-    block->GetSwitchTargets()->bbsHasDominantCase  = true;
-    block->GetSwitchTargets()->bbsDominantCase     = dominantCase;
-    block->GetSwitchTargets()->bbsDominantFraction = fraction;
+    block->GetSwitchTargets()->SetDominantCase(dominantCase);
 }
 
 //------------------------------------------------------------------------
@@ -4225,10 +4455,7 @@ bool Compiler::fgIncorporateEdgeCounts()
 //
 PhaseStatus Compiler::fgComputeBlockWeights()
 {
-    const bool usingProfileWeights = fgIsUsingProfileWeights();
-    bool       madeChanges         = false;
-    fgModified                     = false;
-    fgCalledCount                  = BB_UNITY_WEIGHT;
+    fgModified = false;
 
 #if DEBUG
     if (verbose)
@@ -4238,40 +4465,28 @@ PhaseStatus Compiler::fgComputeBlockWeights()
     }
 #endif // DEBUG
 
-    weight_t returnWeight = BB_UNITY_WEIGHT;
-
-    madeChanges |= fgComputeMissingBlockWeights(&returnWeight);
-
-    if (usingProfileWeights)
+    if (fgIsUsingProfileWeights())
     {
-        madeChanges |= fgComputeCalledCount(returnWeight);
-    }
-    else
-    {
-        JITDUMP(" -- no profile data, so using default called count\n");
+        return PhaseStatus::MODIFIED_NOTHING;
     }
 
-    return madeChanges ? PhaseStatus::MODIFIED_EVERYTHING : PhaseStatus::MODIFIED_NOTHING;
+    return fgComputeMissingBlockWeights() ? PhaseStatus::MODIFIED_EVERYTHING : PhaseStatus::MODIFIED_NOTHING;
 }
 
 //-------------------------------------------------------------
 // fgComputeMissingBlockWeights: determine weights for blocks
 //   that were not profiled and do not yet have weights.
 //
-// Arguments
-//    returnWeight [out] - sum of weights for all return and throw blocks
-//
 // Returns:
 //    true if any changes made
 //
-bool Compiler::fgComputeMissingBlockWeights(weight_t* returnWeight)
+bool Compiler::fgComputeMissingBlockWeights()
 {
     BasicBlock* bSrc;
     BasicBlock* bDst;
     unsigned    iterations = 0;
     bool        changed;
     bool        modified = false;
-    weight_t    weight;
 
     // If we have any blocks that did not have profile derived weight
     // we will try to fix their weight up here
@@ -4280,7 +4495,6 @@ bool Compiler::fgComputeMissingBlockWeights(weight_t* returnWeight)
     do // while (changed)
     {
         changed = false;
-        weight  = 0;
         iterations++;
 
         for (bDst = fgFirstBB; bDst != nullptr; bDst = bDst->Next())
@@ -4367,14 +4581,6 @@ bool Compiler::fgComputeMissingBlockWeights(weight_t* returnWeight)
                     changed        = true;
                     modified       = true;
                     bDst->bbWeight = newWeight;
-                    if (newWeight == BB_ZERO_WEIGHT)
-                    {
-                        bDst->SetFlags(BBF_RUN_RARELY);
-                    }
-                    else
-                    {
-                        bDst->RemoveFlags(BBF_RUN_RARELY);
-                    }
                 }
             }
             else if (!bDst->hasProfileWeight() && bbIsHandlerBeg(bDst) && !bDst->isRunRarely())
@@ -4390,14 +4596,6 @@ bool Compiler::fgComputeMissingBlockWeights(weight_t* returnWeight)
                     modified = true;
                     bDst->bbSetRunRarely();
                 }
-            }
-
-            // Sum up the weights of all of the return blocks and throw blocks
-            // This is used when we have a back-edge into block 1
-            //
-            if (bDst->hasProfileWeight() && bDst->KindIs(BBJ_RETURN, BBJ_THROW))
-            {
-                weight += bDst->bbWeight;
             }
         }
     }
@@ -4415,79 +4613,7 @@ bool Compiler::fgComputeMissingBlockWeights(weight_t* returnWeight)
     }
 #endif
 
-    *returnWeight = weight;
-
     return modified;
-}
-
-//-------------------------------------------------------------
-// fgComputeCalledCount: when profile information is in use,
-//   compute fgCalledCount
-//
-// Argument:
-//   returnWeight - sum of weights for all return and throw blocks
-//
-// Returns:
-//   true if any changes were made
-//
-bool Compiler::fgComputeCalledCount(weight_t returnWeight)
-{
-    // When we are not using profile data we have already setup fgCalledCount
-    // only set it here if we are using profile data
-    assert(fgIsUsingProfileWeights());
-    bool madeChanges = false;
-
-    BasicBlock* firstILBlock = fgFirstBB; // The first block for IL code (i.e. for the IL code at offset 0)
-
-    // OSR methods can have complex entry flow, and so
-    // for OSR we ensure fgFirstBB has plausible profile data.
-    //
-    if (!opts.IsOSR())
-    {
-        // Skip past any/all BBF_INTERNAL blocks that may have been added before the first real IL block.
-        //
-        while (firstILBlock->HasFlag(BBF_INTERNAL))
-        {
-            firstILBlock = firstILBlock->Next();
-        }
-    }
-
-    // The 'firstILBlock' is now expected to have a profile-derived weight
-    assert(firstILBlock->hasProfileWeight());
-
-    // If the first block only has one ref then we use its weight for fgCalledCount.
-    // Otherwise we have backedges into the first block, so instead we use the sum
-    // of the return block weights for fgCalledCount.
-    //
-    // If the profile data has a 0 for the returnWeight
-    // (i.e. the function never returns because it always throws)
-    // then just use the first block weight rather than 0.
-    //
-    if ((firstILBlock->countOfInEdges() == 1) || (returnWeight == BB_ZERO_WEIGHT))
-    {
-        fgCalledCount = firstILBlock->bbWeight;
-    }
-    else
-    {
-        fgCalledCount = returnWeight;
-    }
-
-    // If we allocated a scratch block as the first BB then we need
-    // to set its profile-derived weight to be fgCalledCount
-    if (fgFirstBBisScratch())
-    {
-        fgFirstBB->setBBProfileWeight(fgCalledCount);
-        madeChanges = true;
-    }
-
-#if DEBUG
-    if (verbose)
-    {
-        printf("We are using the Profile Weights and fgCalledCount is " FMT_WT "\n", fgCalledCount);
-    }
-#endif
-
-    return madeChanges;
 }
 
 //------------------------------------------------------------------------
@@ -4498,6 +4624,9 @@ bool Compiler::fgComputeCalledCount(weight_t returnWeight)
 //   weight1 -- first weight
 //   weight2 -- second weight
 //   epsilon -- maximum absolute difference for weights to be considered equal
+//
+// Returns:
+//   true if the weights are within epsilon of each other
 //
 // Notes:
 //   In most cases you should probably call fgProfileWeightsConsistent instead
@@ -4515,6 +4644,9 @@ bool Compiler::fgProfileWeightsEqual(weight_t weight1, weight_t weight2, weight_
 // Arguments:
 //   weight1 -- first weight
 //   weight2 -- second weight
+//
+// Returns:
+//   true if the weights are within a small relative percentage of each other
 //
 bool Compiler::fgProfileWeightsConsistent(weight_t weight1, weight_t weight2)
 {
@@ -4536,6 +4668,9 @@ bool Compiler::fgProfileWeightsConsistent(weight_t weight1, weight_t weight2)
 //   weight1 -- first weight
 //   weight2 -- second weight
 //   epsilon -- small weight threshold
+//
+// Returns:
+//   true if the weights are consistent or both are smaller than epsilon
 //
 bool Compiler::fgProfileWeightsConsistentOrSmall(weight_t weight1, weight_t weight2, weight_t epsilon)
 {
@@ -4583,6 +4718,12 @@ void Compiler::fgDebugCheckProfile(PhaseChecks checks)
     else if (hasFlag(checks, PhaseChecks::CHECK_PROFILE))
     {
         ProfileChecks profileChecks = ProfileChecks::CHECK_LIKELY | ProfileChecks::RAISE_ASSERT;
+
+        if (hasFlag(checks, PhaseChecks::CHECK_PROFILE_FLAGS))
+        {
+            profileChecks |= ProfileChecks::CHECK_FLAGS;
+        }
+
         fgDebugCheckProfileWeights(profileChecks);
     }
     else if (hasFlag(checks, PhaseChecks::CHECK_LIKELIHOODS))
@@ -4599,6 +4740,8 @@ void Compiler::fgDebugCheckProfile(PhaseChecks checks)
 //
 // Arguments:
 //   checks - checker options
+//   dump   - if true, report inconsistencies via JITDUMP without asserting (used by the
+//            re-run below to log details before the initial pass asserts)
 //
 // Returns:
 //   True if all enabled checks pass
@@ -4614,7 +4757,7 @@ void Compiler::fgDebugCheckProfile(PhaseChecks checks)
 //   There's no point checking until we've built pred lists, as
 //   we can't easily reason about consistency without them.
 //
-bool Compiler::fgDebugCheckProfileWeights(ProfileChecks checks)
+bool Compiler::fgDebugCheckProfileWeights(ProfileChecks checks, bool dump)
 {
     // We can check classic (min/max, late computed) weights
     //   and/or
@@ -4623,6 +4766,7 @@ bool Compiler::fgDebugCheckProfileWeights(ProfileChecks checks)
     const bool verifyLikelyWeights = hasFlag(checks, ProfileChecks::CHECK_LIKELY);
     const bool verifyHasLikelihood = hasFlag(checks, ProfileChecks::CHECK_HASLIKELIHOOD);
     const bool verifyLikelihoodSum = hasFlag(checks, ProfileChecks::CHECK_LIKELIHOODSUM);
+    const bool checkProfileFlag    = hasFlag(checks, ProfileChecks::CHECK_FLAGS) && fgIsUsingProfileWeights();
     const bool assertOnFailure     = hasFlag(checks, ProfileChecks::RAISE_ASSERT) && fgPgoConsistent;
     const bool checkAllBlocks      = hasFlag(checks, ProfileChecks::CHECK_ALL_BLOCKS);
 
@@ -4641,10 +4785,11 @@ bool Compiler::fgDebugCheckProfileWeights(ProfileChecks checks)
         return false;
     }
 
-    JITDUMP("Checking Profile Weights (flags:0x%x)\n", checks);
+    JITDUMP("Checking Profile Weights (flags:0x%x)\n", static_cast<unsigned>(checks));
     unsigned problemBlocks    = 0;
     unsigned unprofiledBlocks = 0;
     unsigned profiledBlocks   = 0;
+    unsigned unflaggedBlocks  = 0;
     bool     entryProfiled    = false;
     bool     exitProfiled     = false;
     bool     hasTry           = false;
@@ -4655,10 +4800,20 @@ bool Compiler::fgDebugCheckProfileWeights(ProfileChecks checks)
     //
     for (BasicBlock* const block : Blocks())
     {
-        if (!block->hasProfileWeight() && !checkAllBlocks)
+        if (!block->hasProfileWeight())
         {
-            unprofiledBlocks++;
-            continue;
+            if (checkProfileFlag && (block->bbPreds != nullptr))
+            {
+                // Block has flow into it that isn't marked as profile-derived.
+                //
+                unflaggedBlocks++;
+            }
+
+            if (!checkAllBlocks)
+            {
+                unprofiledBlocks++;
+                continue;
+            }
         }
 
         // There is some profile data to check.
@@ -4798,7 +4953,7 @@ bool Compiler::fgDebugCheckProfileWeights(ProfileChecks checks)
             //
             if (fgFirstBB->bbRefs > 1)
             {
-                JITDUMP("  Method entry " FMT_BB " is loop head, can't check entry/exit balance\n");
+                JITDUMP("  Method entry " FMT_BB " is loop head, can't check entry/exit balance\n", fgFirstBB->bbNum);
             }
             else if (!fgProfileWeightsConsistent(entryWeight, exitWeight))
             {
@@ -4837,10 +4992,23 @@ bool Compiler::fgDebugCheckProfileWeights(ProfileChecks checks)
 
         // Note we only assert when we think the profile data should be consistent.
         //
-        if (assertOnFailure)
+        if (assertOnFailure && !dump)
         {
+            // Re-run with dumping forced on so the offending blocks are logged before we assert.
+            //
+            const bool wasVerbose = verbose;
+            verbose               = true;
+            fgDebugCheckProfileWeights(checks, /* dump */ true);
+            verbose = wasVerbose;
+
             assert(!"Inconsistent profile data");
         }
+    }
+
+    if ((unflaggedBlocks > 0) && !dump)
+    {
+        JITDUMP("%d blocks are missing BBF_PROF_WEIGHT flag.\n", unflaggedBlocks);
+        assert(!"Missing BBF_PROF_WEIGHT flag");
     }
 
     return (problemBlocks == 0);
@@ -4874,20 +5042,12 @@ bool Compiler::fgDebugCheckIncomingProfileData(BasicBlock* block, ProfileChecks 
     weight_t       incomingLikelyWeight = 0;
     unsigned       missingLikelyWeight  = 0;
     bool           foundPreds           = false;
-    bool           foundEHPreds         = false;
 
     for (FlowEdge* const predEdge : block->PredEdges())
     {
         if (predEdge->hasLikelihood())
         {
-            if (BasicBlock::sameHndRegion(block, predEdge->getSourceBlock()))
-            {
-                incomingLikelyWeight += predEdge->getLikelyWeight();
-            }
-            else
-            {
-                foundEHPreds = true;
-            }
+            incomingLikelyWeight += predEdge->getLikelyWeight();
         }
         else
         {
@@ -4899,29 +5059,11 @@ bool Compiler::fgDebugCheckIncomingProfileData(BasicBlock* block, ProfileChecks 
         foundPreds = true;
     }
 
-    // We almost certainly won't get the likelihoods on a BBJ_EHFINALLYRET right,
-    // so special-case BBJ_CALLFINALLYRET incoming flow.
-    //
-    if (block->isBBCallFinallyPairTail())
-    {
-        incomingLikelyWeight = block->Prev()->bbWeight;
-        foundEHPreds         = false;
-    }
-
-    // We almost certainly won't get the likelihoods on a BBJ_EHFINALLYRET right,
-    // so special-case BBJ_CALLFINALLYRET incoming flow.
-    //
-    if (block->isBBCallFinallyPairTail())
-    {
-        incomingLikelyWeight = block->Prev()->bbWeight;
-        foundEHPreds         = false;
-    }
-
     bool likelyWeightsValid = true;
 
     // If we have EH preds we may not have consistent incoming flow.
     //
-    if (foundPreds && !foundEHPreds)
+    if (foundPreds)
     {
         if (verifyLikelyWeights)
         {
@@ -4975,19 +5117,18 @@ bool Compiler::fgDebugCheckOutgoingProfileData(BasicBlock* block, ProfileChecks 
 
     // We want switch targets unified, but not EH edges.
     //
-    const unsigned numSuccs = block->NumSucc(this);
+    const unsigned numSuccs = block->NumSucc();
 
-    if ((numSuccs > 0) && !block->KindIs(BBJ_EHFINALLYRET, BBJ_EHFAULTRET, BBJ_EHFILTERRET))
+    if ((numSuccs > 0) && !block->KindIs(BBJ_EHFAULTRET, BBJ_EHFILTERRET))
     {
         weight_t const blockWeight        = block->bbWeight;
         weight_t       outgoingLikelihood = 0;
 
         // Walk successor edges and add up flow counts.
         //
-        unsigned missingEdges      = 0;
         unsigned missingLikelihood = 0;
 
-        for (FlowEdge* succEdge : block->SuccEdges(this))
+        for (FlowEdge* succEdge : block->SuccEdges())
         {
             assert(succEdge != nullptr);
             BasicBlock* succBlock = succEdge->getDestinationBlock();
@@ -5001,12 +5142,6 @@ bool Compiler::fgDebugCheckOutgoingProfileData(BasicBlock* block, ProfileChecks 
                 JITDUMP("Missing likelihood on %p " FMT_BB "->" FMT_BB "\n", succEdge, block->bbNum, succBlock->bbNum);
                 missingLikelihood++;
             }
-        }
-
-        if (missingEdges > 0)
-        {
-            JITDUMP("  " FMT_BB " - missing %d successor edges\n", block->bbNum, missingEdges);
-            likelyWeightsValid = false;
         }
 
         if (verifyHasLikelihood)
@@ -5039,7 +5174,7 @@ bool Compiler::fgDebugCheckOutgoingProfileData(BasicBlock* block, ProfileChecks 
 #ifdef DEBUG
                     if (verbose)
                     {
-                        for (const FlowEdge* succEdge : block->SuccEdges(this))
+                        for (const FlowEdge* succEdge : block->SuccEdges())
                         {
                             const BasicBlock* succBlock = succEdge->getDestinationBlock();
                             if (succEdge->hasLikelihood())
@@ -5063,3 +5198,143 @@ bool Compiler::fgDebugCheckOutgoingProfileData(BasicBlock* block, ProfileChecks 
 }
 
 #endif // DEBUG
+
+//------------------------------------------------------------------------
+// fgRepairProfile: If we have PGO data and the profile is inconsistent,
+//   run synthesis to re-establish consistency.
+//
+// Returns:
+//   PhaseStatus indicating if profile synthesis ran or not.
+//
+PhaseStatus Compiler::fgRepairProfile()
+{
+    if (fgIsUsingProfileWeights())
+    {
+        if (fgPgoConsistent)
+        {
+            JITDUMP("Profile is already consistent.\n");
+        }
+        else
+        {
+            ProfileSynthesis::Run(this, ProfileSynthesisOption::RetainLikelihoods);
+            return PhaseStatus::MODIFIED_EVERYTHING;
+        }
+    }
+    else
+    {
+        JITDUMP("No PGO data. Skipping profile repair.\n");
+    }
+
+    return PhaseStatus::MODIFIED_NOTHING;
+}
+
+//------------------------------------------------------------------------
+// fgRepairProfileCondToUncond: attempt to repair profile after modifying
+//   a conditional branch to an unconditional branch.
+//
+// Arguments:
+//   block        - block that was just altered
+//   retainedEdge - flow edge that remains
+//   removedEdge  - flow edge that was removed
+//   metric       - [in/out, optional] metric to update if profile becomes inconsistent
+//
+void Compiler::fgRepairProfileCondToUncond(BasicBlock* block,
+                                           FlowEdge*   retainedEdge,
+                                           FlowEdge*   removedEdge,
+                                           int*        metric /* = nullptr */)
+{
+    assert(block->KindIs(BBJ_ALWAYS));
+    assert(block->GetTargetEdge() == retainedEdge);
+
+    // If block does not have profile data, there's nothing to do.
+    //
+    if (!block->hasProfileWeight())
+    {
+        return;
+    }
+
+    // If the removed edge was not carrying away any profile, there's nothing to do.
+    //
+    weight_t const weight = removedEdge->getLikelyWeight();
+
+    if (weight == BB_ZERO_WEIGHT)
+    {
+        return;
+    }
+
+    // If the branch was degenerate, there is nothing to do
+    //
+    if (retainedEdge == removedEdge)
+    {
+        return;
+    }
+
+    // This flow graph change will affect profile transitively, so in general
+    // the profile will become inconsistent.
+    //
+    bool repairWasComplete  = false;
+    bool missingProfileData = false;
+
+    // Target block weight will increase.
+    //
+    BasicBlock* const target = block->GetTarget();
+
+    if (target->hasProfileWeight())
+    {
+        target->increaseBBProfileWeight(weight);
+    }
+    else
+    {
+        missingProfileData = true;
+    }
+
+    // Alternate weight will decrease
+    //
+    BasicBlock* const alternate = removedEdge->getDestinationBlock();
+
+    if (alternate->hasProfileWeight())
+    {
+        alternate->decreaseBBProfileWeight(weight);
+    }
+    else
+    {
+        missingProfileData = true;
+    }
+
+    // Check for the special cases where both successors are leaves,
+    // or the block's postdominator is target's target (simple if/then/else/join).
+    //
+    // TODO: try a bit harder to find a postdominator, if it's "nearby"
+    //
+    if (!missingProfileData)
+    {
+        if ((target->NumSucc() == 0) && (alternate->NumSucc() == 0))
+        {
+            repairWasComplete = true;
+        }
+        else if (target->KindIs(BBJ_ALWAYS))
+        {
+            repairWasComplete = target->TargetIs(alternate->GetUniqueSucc());
+        }
+    }
+
+    if (missingProfileData)
+    {
+        JITDUMP("Profile data could not be locally repaired. Data was missing.\n");
+    }
+
+    if (!repairWasComplete)
+    {
+        JITDUMP("Profile data could not be locally repaired. Data %s inconsistent.\n",
+                fgPgoConsistent ? "is now" : "was already");
+
+        if (fgPgoConsistent)
+        {
+            if (metric != nullptr)
+            {
+                (*metric)++;
+            }
+            fgPgoConsistent = false;
+        }
+    }
+}

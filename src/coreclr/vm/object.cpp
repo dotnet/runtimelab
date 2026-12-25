@@ -1,10 +1,9 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
-//
+
 // OBJECT.CPP
 //
-// Definitions of a Com+ Object
-//
+// Definitions of a CLR Object
 
 #include "common.h"
 
@@ -16,7 +15,6 @@
 #include "eeconfig.h"
 #include "gcheaputilities.h"
 #include "field.h"
-#include "argdestination.h"
 
 
 SVAL_IMPL(INT32, ArrayBase, s_arrayBoundsZero);
@@ -139,7 +137,7 @@ INT32 Object::GetHashCodeEx()
                     }
                     else
                     {
-                        __SwitchToThread(0, ++dwSwitchCount);
+                        minipal_switch_to_thread(++dwSwitchCount);
                     }
                     continue;
                 }
@@ -162,7 +160,13 @@ BOOL Object::ValidateObjectWithPossibleAV()
     CANNOT_HAVE_CONTRACT;
     SUPPORTS_DAC;
 
-    return GetGCSafeMethodTable()->ValidateWithPossibleAV();
+    PTR_MethodTable table = GetGCSafeMethodTable();
+    if (table == NULL)
+    {
+        return FALSE;
+    }
+
+    return table->ValidateWithPossibleAV();
 }
 
 
@@ -241,7 +245,6 @@ TypeHandle Object::GetGCSafeTypeHandleIfPossible() const
     {
         THROWS;
         GC_TRIGGERS;
-        INJECT_FAULT(COMPlusThrowOM());
         PRECONDITION(CheckPointer(pInterfaceMT));
         PRECONDITION(pInterfaceMT->IsInterface());
     }
@@ -295,23 +298,10 @@ STRINGREF AllocateString(SString sstr)
     return strObj;
 }
 
-CHARARRAYREF AllocateCharArray(DWORD dwArrayLength)
-{
-    CONTRACTL
-    {
-        THROWS;
-        GC_TRIGGERS;
-        MODE_COOPERATIVE;
-    }
-    CONTRACTL_END;
-    return (CHARARRAYREF)AllocatePrimitiveArray(ELEMENT_TYPE_CHAR, dwArrayLength);
-}
-
 void Object::ValidateHeap(BOOL bDeep)
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
 
 #if defined (VERIFY_HEAP)
     //no need to verify next object's header in this case
@@ -324,7 +314,6 @@ void Object::SetOffsetObjectRef(DWORD dwOffset, size_t dwValue)
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
     STATIC_CONTRACT_MODE_COOPERATIVE;
 
     OBJECTREF*  location;
@@ -340,7 +329,6 @@ void SetObjectReferenceUnchecked(OBJECTREF *dst,OBJECTREF ref)
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
     STATIC_CONTRACT_MODE_COOPERATIVE;
     STATIC_CONTRACT_CANNOT_TAKE_LOCK;
 
@@ -354,23 +342,23 @@ void SetObjectReferenceUnchecked(OBJECTREF *dst,OBJECTREF ref)
     ErectWriteBarrier(dst, ref);
 }
 
-void STDCALL CopyValueClassUnchecked(void* dest, void* src, MethodTable *pMT)
+void CopyValueClassUnchecked(void* dest, void* src, MethodTable *pMT)
 {
 
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
     STATIC_CONTRACT_MODE_COOPERATIVE;
 
     _ASSERTE(!pMT->IsArray());  // bunch of assumptions about arrays wrong.
 
     if (pMT->ContainsGCPointers())
     {
-        memmoveGCRefs(dest, src, pMT->GetNumInstanceFieldBytes());
+        memmoveGCRefs(dest, src, pMT->GetNumInstanceFieldBytesIfContainsGCPointers());
     }
     else
     {
-        switch (pMT->GetNumInstanceFieldBytes())
+        DWORD numInstanceFieldBytes = pMT->GetNumInstanceFieldBytes();
+        switch (numInstanceFieldBytes)
         {
         case 1:
             *(UINT8*)dest = *(UINT8*)src;
@@ -391,81 +379,10 @@ void STDCALL CopyValueClassUnchecked(void* dest, void* src, MethodTable *pMT)
             break;
 #endif // !ALIGN_ACCESS
         default:
-            memcpyNoGCRefs(dest, src, pMT->GetNumInstanceFieldBytes());
+            memcpyNoGCRefs(dest, src, numInstanceFieldBytes);
             break;
         }
     }
-}
-
-// Copy value class into the argument specified by the argDest.
-// The destOffset is nonzero when copying values into Nullable<T>, it is the offset
-// of the T value inside of the Nullable<T>
-void STDCALL CopyValueClassArgUnchecked(ArgDestination *argDest, void* src, MethodTable *pMT, int destOffset)
-{
-    STATIC_CONTRACT_NOTHROW;
-    STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
-    STATIC_CONTRACT_MODE_COOPERATIVE;
-
-#if defined(UNIX_AMD64_ABI)
-
-    if (argDest->IsStructPassedInRegs())
-    {
-        argDest->CopyStructToRegisters(src, pMT->GetNumInstanceFieldBytes(), destOffset);
-        return;
-    }
-
-#elif defined(TARGET_ARM64)
-
-    if (argDest->IsHFA())
-    {
-        argDest->CopyHFAStructToRegister(src, pMT->GetNumInstanceFieldBytes());
-        return;
-    }
-
-#elif defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
-
-    if (argDest->IsStructPassedInRegs())
-    {
-        argDest->CopyStructToRegisters(src, pMT->GetNumInstanceFieldBytes(), destOffset);
-        return;
-    }
-
-#endif // UNIX_AMD64_ABI
-    // destOffset is only valid for Nullable<T> passed in registers
-    _ASSERTE(destOffset == 0);
-
-    CopyValueClassUnchecked(argDest->GetDestinationAddress(), src, pMT);
-}
-
-// Initialize the value class argument to zeros
-void InitValueClassArg(ArgDestination *argDest, MethodTable *pMT)
-{
-    STATIC_CONTRACT_NOTHROW;
-    STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
-    STATIC_CONTRACT_MODE_COOPERATIVE;
-
-#if defined(UNIX_AMD64_ABI)
-
-    if (argDest->IsStructPassedInRegs())
-    {
-        argDest->ZeroStructInRegisters(pMT->GetNumInstanceFieldBytes());
-        return;
-    }
-
-#endif
-
-#if defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
-    if (argDest->IsStructPassedInRegs())
-    {
-        *(UINT64*)(argDest->GetStructGenRegDestinationAddress()) = 0;
-        *(UINT64*)(argDest->GetDestinationAddress()) = 0;
-        return;
-    }
-#endif
-
-    InitValueClass(argDest->GetDestinationAddress(), pMT);
 }
 
 #if defined (VERIFY_HEAP)
@@ -491,7 +408,6 @@ VOID Object::Validate(BOOL bDeep, BOOL bVerifyNextHeader, BOOL bVerifySyncBlock)
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
     STATIC_CONTRACT_MODE_COOPERATIVE;
     STATIC_CONTRACT_CANNOT_TAKE_LOCK;
 
@@ -523,7 +439,7 @@ VOID Object::Validate(BOOL bDeep, BOOL bVerifyNextHeader, BOOL bVerifySyncBlock)
 
 
     {   // ValidateInner can throw or fault on failure which violates contract.
-        CONTRACT_VIOLATION(ThrowsViolation | FaultViolation);
+        CONTRACT_VIOLATION(ThrowsViolation);
 
         // using inner helper because of TRY and stack objects with destructors.
         ValidateInner(bDeep, bVerifyNextHeader, bVerifySyncBlock);
@@ -534,7 +450,6 @@ VOID Object::ValidateInner(BOOL bDeep, BOOL bVerifyNextHeader, BOOL bVerifySyncB
 {
     STATIC_CONTRACT_THROWS; // See CONTRACT_VIOLATION above
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FAULT; // See CONTRACT_VIOLATION above
     STATIC_CONTRACT_MODE_COOPERATIVE;
     STATIC_CONTRACT_CANNOT_TAKE_LOCK;
 
@@ -627,10 +542,11 @@ VOID Object::ValidateInner(BOOL bDeep, BOOL bVerifyNextHeader, BOOL bVerifySyncB
     }
     EX_CATCH
     {
-        STRESS_LOG3(LF_ASSERT, LL_ALWAYS, "Detected use of corrupted OBJECTREF: %p [MT=%p] (lastTest=%d)", this, lastTest > 0 ? (*(size_t*)this) : 0, lastTest);
+        STRESS_LOG3(LF_ASSERT, LL_ALWAYS, "Detected use of corrupted OBJECTREF: %p [MT=%p] (lastTest=%d)", this,
+                    (void*)(size_t)(lastTest > 0 ? (*(size_t*)this) : 0), lastTest);
         CHECK_AND_TEAR_DOWN(!"Detected use of a corrupted OBJECTREF. Possible GC hole.");
     }
-    EX_END_CATCH(SwallowAllExceptions);
+    EX_END_CATCH
 }
 
 
@@ -661,47 +577,6 @@ STRINGREF StringObject::NewString(INT32 length) {
 
         return pString;
     }
-}
-
-
-/*==================================NewString===================================
-**Action: Many years ago, VB didn't have the concept of a byte array, so enterprising
-**        users created one by allocating a BSTR with an odd length and using it to
-**        store bytes.  A generation later, we're still stuck supporting this behavior.
-**        The way that we do this is to take advantage of the difference between the
-**        array length and the string length.  The string length will always be the
-**        number of characters between the start of the string and the terminating 0.
-**        If we need an odd number of bytes, we'll take one wchar after the terminating 0.
-**        (e.g. at position StringLength+1).  The high-order byte of this wchar is
-**        reserved for flags and the low-order byte is our odd byte. This function is
-**        used to allocate a string of that shape, but we don't actually mark the
-**        trailing byte as being in use yet.
-**Returns: A newly allocated string.  Null if length is less than 0.
-**Arguments: length -- the length of the string to allocate
-**           bHasTrailByte -- whether the string also has a trailing byte.
-**Exceptions: OutOfMemoryException if AllocateString fails.
-==============================================================================*/
-STRINGREF StringObject::NewString(INT32 length, BOOL bHasTrailByte) {
-    CONTRACTL {
-        GC_TRIGGERS;
-        MODE_COOPERATIVE;
-        PRECONDITION(length>=0 && length != INT32_MAX);
-    } CONTRACTL_END;
-
-    STRINGREF pString;
-    if (length<0 || length == INT32_MAX) {
-        return NULL;
-    } else if (length == 0) {
-        return GetEmptyString();
-    } else {
-        pString = AllocateString(length);
-        _ASSERTE(pString->GetBuffer()[length]==0);
-        if (bHasTrailByte) {
-            _ASSERTE(pString->GetBuffer()[length+1]==0);
-        }
-    }
-
-    return pString;
 }
 
 //========================================================================
@@ -801,17 +676,23 @@ STRINGREF StringObject::NewString(LPCUTF8 psz)
         PRECONDITION(CheckPointer(psz));
     } CONTRACTL_END;
 
-    int length = (int)strlen(psz);
+    size_t length = strlen(psz);
     if (length == 0) {
         return GetEmptyString();
     }
     CQuickBytes qb;
-    WCHAR* pwsz = (WCHAR*) qb.AllocThrows((length) * sizeof(WCHAR));
-    length = MultiByteToWideChar(CP_UTF8, 0, psz, length, pwsz, length);
+    S_SIZE_T cWszBytes = S_SIZE_T(length) * S_SIZE_T(sizeof(WCHAR));
+    if (cWszBytes.IsOverflow())
+        COMPlusThrowOM();
+    WCHAR* pwsz = (WCHAR*) qb.AllocThrows(cWszBytes.Value());
+    length = minipal_convert_utf8_to_utf16(psz, length, (CHAR16_T*)pwsz, length, 0);
     if (length == 0) {
         COMPlusThrow(kArgumentException, W("Arg_InvalidUTF8String"));
     }
-    return NewString(pwsz, length);
+    if (length > INT_MAX) {
+        COMPlusThrowOM();
+    }
+    return NewString(pwsz, (int)length);
 }
 
 STRINGREF StringObject::NewString(LPCUTF8 psz, int cBytes)
@@ -831,16 +712,19 @@ STRINGREF StringObject::NewString(LPCUTF8 psz, int cBytes)
     if (cBytes == 0) {
         return GetEmptyString();
     }
-    int cWszBytes = 0;
-    if (!ClrSafeInt<int>::multiply(cBytes, sizeof(WCHAR), cWszBytes))
+    S_SIZE_T cWszBytes = S_SIZE_T(cBytes) * S_SIZE_T(sizeof(WCHAR));
+    if (cWszBytes.IsOverflow())
         COMPlusThrowOM();
     CQuickBytes qb;
-    WCHAR* pwsz = (WCHAR*) qb.AllocThrows(cWszBytes);
-    int length = MultiByteToWideChar(CP_UTF8, 0, psz, cBytes, pwsz, cBytes);
+    WCHAR* pwsz = (WCHAR*) qb.AllocThrows(cWszBytes.Value());
+    size_t length = minipal_convert_utf8_to_utf16(psz, cBytes, (CHAR16_T*)pwsz, cBytes, 0);
     if (length == 0) {
         COMPlusThrow(kArgumentException, W("Arg_InvalidUTF8String"));
     }
-    return NewString(pwsz, length);
+    if (length > INT_MAX) {
+        COMPlusThrowOM();
+    }
+    return NewString(pwsz, (int)length);
 }
 
 //
@@ -850,26 +734,6 @@ STRINGREF StringObject::NewString(LPCUTF8 psz, int cBytes)
 //
 STRINGREF* StringObject::EmptyStringRefPtr = NULL;
 bool StringObject::EmptyStringIsFrozen = false;
-
-//The special string helpers are used as flag bits for weird strings that have bytes
-//after the terminating 0.  The only case where we use this right now is the VB BSTR as
-//byte array which is described in MakeStringAsByteArrayFromBytes.
-#define SPECIAL_STRING_VB_BYTE_ARRAY 0x100
-
-FORCEINLINE BOOL MARKS_VB_BYTE_ARRAY(WCHAR x)
-{
-    return static_cast<BOOL>(x & SPECIAL_STRING_VB_BYTE_ARRAY);
-}
-
-FORCEINLINE WCHAR MAKE_VB_TRAIL_BYTE(BYTE x)
-{
-    return static_cast<WCHAR>(x) | SPECIAL_STRING_VB_BYTE_ARRAY;
-}
-
-FORCEINLINE BYTE GET_VB_TRAIL_BYTE(WCHAR x)
-{
-    return static_cast<BYTE>(x & 0xFF);
-}
 
 
 /*==============================InitEmptyStringRefPtr============================
@@ -885,144 +749,11 @@ STRINGREF* StringObject::InitEmptyStringRefPtr() {
 
     GCX_COOP();
 
-    EEStringData data(0, W(""), TRUE);
+    EEStringData data(0, W(""));
     void* pinnedStr = nullptr;
     EmptyStringRefPtr = SystemDomain::System()->DefaultDomain()->GetLoaderAllocator()->GetStringObjRefPtrFromUnicodeString(&data, &pinnedStr);
     EmptyStringIsFrozen = pinnedStr != nullptr;
     return EmptyStringRefPtr;
-}
-
-// strAChars must be null-terminated, with an appropriate aLength
-// strBChars must be null-terminated, with an appropriate bLength OR bLength == -1
-// If bLength == -1, we stop on the first null character in strBChars
-BOOL StringObject::CaseInsensitiveCompHelper(_In_reads_(aLength) WCHAR *strAChars, _In_z_ INT8 *strBChars, INT32 aLength, INT32 bLength, INT32 *result) {
-    CONTRACTL {
-        NOTHROW;
-        GC_NOTRIGGER;
-        MODE_ANY;
-        PRECONDITION(CheckPointer(strAChars));
-        PRECONDITION(CheckPointer(strBChars));
-        PRECONDITION(CheckPointer(result));
-    } CONTRACTL_END;
-
-    WCHAR *strAStart = strAChars;
-    INT8  *strBStart = strBChars;
-    unsigned charA;
-    unsigned charB;
-
-    while (true)
-    {
-        charA = *strAChars;
-        charB = (unsigned) *strBChars;
-
-        //Case-insensitive comparison on chars greater than 0x7F
-        //requires a locale-aware casing operation and we're not going there.
-        if ((charA|charB)>0x7F) {
-            *result = 0;
-            return FALSE;
-        }
-
-        // uppercase both chars.
-        if (charA>='a' && charA<='z') {
-            charA ^= 0x20;
-        }
-        if (charB>='a' && charB<='z') {
-            charB ^= 0x20;
-        }
-
-        //Return the (case-insensitive) difference between them.
-        if (charA!=charB) {
-            *result = (int)(charA-charB);
-            return TRUE;
-        }
-
-
-        if (charA==0)   // both strings have null character
-        {
-            if (bLength == -1)
-            {
-                *result = aLength - static_cast<INT32>(strAChars - strAStart);
-                return TRUE;
-            }
-            if (strAChars==strAStart + aLength || strBChars==strBStart + bLength)
-            {
-                *result = aLength - bLength;
-                return TRUE;
-            }
-            // else both embedded zeros
-        }
-
-        // Next char
-        strAChars++; strBChars++;
-    }
-}
-
-/*============================InternalTrailByteCheck============================
-**Action: Many years ago, VB didn't have the concept of a byte array, so enterprising
-**        users created one by allocating a BSTR with an odd length and using it to
-**        store bytes.  A generation later, we're still stuck supporting this behavior.
-**        The way that we do this is stick the trail byte in the sync block
-**        whenever we encounter such a situation. Since we expect this to be a very corner case
-**        accessing the sync block seems like a good enough solution
-**
-**Returns: True if <CODE>str</CODE> contains a VB trail byte, false otherwise.
-**Arguments: str -- The string to be examined.
-**Exceptions: None
-==============================================================================*/
-BOOL StringObject::HasTrailByte() {
-    WRAPPER_NO_CONTRACT;
-
-    SyncBlock * pSyncBlock = PassiveGetSyncBlock();
-    if(pSyncBlock != NULL)
-    {
-        return pSyncBlock->HasCOMBstrTrailByte();
-    }
-
-    return FALSE;
-}
-
-/*=================================GetTrailByte=================================
-**Action:  If <CODE>str</CODE> contains a vb trail byte, returns a copy of it.
-**Returns: True if <CODE>str</CODE> contains a trail byte.  *bTrailByte is set to
-**         the byte in question if <CODE>str</CODE> does have a trail byte, otherwise
-**         it's set to 0.
-**Arguments: str -- The string being examined.
-**           bTrailByte -- An out param to hold the value of the trail byte.
-**Exceptions: None.
-==============================================================================*/
-BOOL StringObject::GetTrailByte(BYTE *bTrailByte) {
-    CONTRACTL
-    {
-        NOTHROW;
-        GC_NOTRIGGER;
-        MODE_ANY;
-    }
-    CONTRACTL_END;
-    _ASSERTE(bTrailByte);
-    *bTrailByte=0;
-
-    BOOL retValue = HasTrailByte();
-
-    if(retValue)
-    {
-        *bTrailByte = GET_VB_TRAIL_BYTE(GetHeader()->PassiveGetSyncBlock()->GetCOMBstrTrailByte());
-    }
-
-    return retValue;
-}
-
-/*=================================SetTrailByte=================================
-**Action: Sets the trail byte in the sync block
-**Returns: True.
-**Arguments: str -- The string into which to set the trail byte.
-**           bTrailByte -- The trail byte to be added to the string.
-**Exceptions: None.
-==============================================================================*/
-BOOL StringObject::SetTrailByte(BYTE bTrailByte) {
-    WRAPPER_NO_CONTRACT;
-
-    GetHeader()->GetSyncBlock()->SetCOMBstrTrailByte(MAKE_VB_TRAIL_BYTE(bTrailByte));
-    return TRUE;
 }
 
 #ifdef USE_CHECKED_OBJECTREFS
@@ -1036,7 +767,6 @@ OBJECTREF::OBJECTREF()
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
 
     m_asObj = (Object*)POISONC;
     Thread::ObjectRefNew(this);
@@ -1050,7 +780,6 @@ OBJECTREF::OBJECTREF(const OBJECTREF & objref)
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
     STATIC_CONTRACT_MODE_COOPERATIVE;
-    STATIC_CONTRACT_FORBID_FAULT;
 
     VALIDATEOBJECT(objref.m_asObj);
 
@@ -1084,7 +813,6 @@ OBJECTREF::OBJECTREF(const OBJECTREF *pObjref, tagVolatileLoadWithoutBarrier tag
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
     STATIC_CONTRACT_MODE_COOPERATIVE;
-    STATIC_CONTRACT_FORBID_FAULT;
 
     Object* objrefAsObj = VolatileLoadWithoutBarrier(&pObjref->m_asObj);
     VALIDATEOBJECT(objrefAsObj);
@@ -1118,7 +846,6 @@ OBJECTREF::OBJECTREF(TADDR nul)
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
 
     //_ASSERTE(nul == 0);
     m_asObj = (Object*)nul;
@@ -1144,7 +871,6 @@ OBJECTREF::OBJECTREF(Object *pObject)
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
     STATIC_CONTRACT_MODE_COOPERATIVE;
-    STATIC_CONTRACT_FORBID_FAULT;
 
     DEBUG_ONLY_FUNCTION;
 
@@ -1177,7 +903,6 @@ int OBJECTREF::operator!() const
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
 
     // We don't do any validation here, as we want to allow zero comparison in preemptive mode
     return !m_asObj;
@@ -1190,7 +915,6 @@ int OBJECTREF::operator==(const OBJECTREF &objref) const
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
 
     if (objref.m_asObj != NULL) // Allow comparison to zero in preemptive mode
     {
@@ -1228,7 +952,6 @@ int OBJECTREF::operator!=(const OBJECTREF &objref) const
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
 
     if (objref.m_asObj != NULL)  // Allow comparison to zero in preemptive mode
     {
@@ -1268,7 +991,6 @@ Object* OBJECTREF::operator->()
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
 
     VALIDATEOBJECT(m_asObj);
         // If this assert fires, you probably did not protect
@@ -1293,7 +1015,6 @@ const Object* OBJECTREF::operator->() const
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
 
     VALIDATEOBJECT(m_asObj);
         // If this assert fires, you probably did not protect
@@ -1322,7 +1043,6 @@ OBJECTREF& OBJECTREF::operator=(const OBJECTREF &objref)
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
 
     VALIDATEOBJECT(objref.m_asObj);
 
@@ -1356,7 +1076,6 @@ OBJECTREF& OBJECTREF::operator=(TADDR nul)
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
 
     _ASSERTE(nul == 0);
     Thread::ObjectRefAssign(this);
@@ -1367,35 +1086,6 @@ OBJECTREF& OBJECTREF::operator=(TADDR nul)
     return *this;
 }
 #endif  // DEBUG
-
-#ifdef _DEBUG
-
-void* __cdecl GCSafeMemCpy(void * dest, const void * src, size_t len)
-{
-    STATIC_CONTRACT_NOTHROW;
-    STATIC_CONTRACT_GC_NOTRIGGER;
-    STATIC_CONTRACT_FORBID_FAULT;
-
-    if (!(((*(BYTE**)&dest) <  g_lowest_address ) ||
-          ((*(BYTE**)&dest) >= g_highest_address)))
-    {
-        Thread* pThread = GetThreadNULLOk();
-
-        // GCHeapUtilities::IsHeapPointer has race when called in preemptive mode. It walks the list of segments
-        // that can be modified by GC. Do the check below only if it is safe to do so.
-        if (pThread != NULL && pThread->PreemptiveGCDisabled())
-        {
-            // Note there is memcpyNoGCRefs which will allow you to do a memcpy into the GC
-            // heap if you really know you don't need to call the write barrier
-
-            _ASSERTE(!GCHeapUtilities::GetGCHeap()->IsHeapPointer((BYTE *) dest) ||
-                     !"using memcpy to copy into the GC heap, use CopyValueClass");
-        }
-    }
-    return memcpyNoGCRefs(dest, src, len);
-}
-
-#endif // _DEBUG
 
 // This function clears a piece of memory in a GC safe way.  It makes the guarantee
 // that it will clear memory in at least pointer sized chunks whenever possible.
@@ -1547,7 +1237,7 @@ uint32_t StackTraceArray::CopyDataFrom(StackTraceArray const & src)
 
 #ifdef _DEBUG
 //===============================================================================
-// Code that insures that our unmanaged version of Nullable is consistant with
+// Code that ensures that our unmanaged version of Nullable is consistant with
 // the managed version Nullable<T> for all T.
 
 void Nullable::CheckFieldOffsets(TypeHandle nullableType)
@@ -1564,7 +1254,7 @@ void Nullable::CheckFieldOffsets(TypeHandle nullableType)
 
     MethodTable* nullableMT = nullableType.GetMethodTable();
 
-        // insure that the managed version of the table is the same as the
+        // ensure that the managed version of the table is the same as the
         // unmanaged.  Note that we can't do this in corelib.h because this
         // class is generic and field layout depends on the instantiation.
 
@@ -1600,26 +1290,14 @@ BOOL Nullable::IsNullableForTypeHelper(MethodTable* nullableMT, MethodTable* par
 }
 
 //===============================================================================
-// Returns true if nullableMT is Nullable<T> for T == paramMT
-
-BOOL Nullable::IsNullableForTypeHelperNoGC(MethodTable* nullableMT, MethodTable* paramMT)
-{
-    LIMITED_METHOD_CONTRACT;
-    if (!nullableMT->IsNullable())
-        return FALSE;
-
-    // we require an exact match of the parameter types
-    return TypeHandle(paramMT) == nullableMT->GetInstantiation()[0];
-}
-
-//===============================================================================
 int32_t Nullable::GetValueAddrOffset(MethodTable* nullableMT)
 {
     LIMITED_METHOD_CONTRACT;
 
     _ASSERTE(IsNullableType(nullableMT));
     _ASSERTE(strcmp(nullableMT->GetApproxFieldDescListRaw()[1].GetDebugName(), "value") == 0);
-    return nullableMT->GetApproxFieldDescListRaw()[1].GetOffset();
+    _ASSERTE(nullableMT->GetApproxFieldDescListRaw()[1].GetOffset() == nullableMT->GetNullableValueAddrOffset());
+    return nullableMT->GetNullableValueAddrOffset();
 }
 
 CLR_BOOL* Nullable::HasValueAddr(MethodTable* nullableMT) {
@@ -1637,7 +1315,8 @@ void* Nullable::ValueAddr(MethodTable* nullableMT) {
     LIMITED_METHOD_CONTRACT;
 
     _ASSERTE(strcmp(nullableMT->GetApproxFieldDescListRaw()[1].GetDebugName(), "value") == 0);
-    return (((BYTE*) this) + nullableMT->GetApproxFieldDescListRaw()[1].GetOffset());
+    _ASSERTE(nullableMT->GetApproxFieldDescListRaw()[1].GetOffset() == nullableMT->GetNullableValueAddrOffset());
+    return (((BYTE*) this) + nullableMT->GetNullableValueAddrOffset());
 }
 
 //===============================================================================
@@ -1653,7 +1332,6 @@ OBJECTREF Nullable::Box(void* srcPtr, MethodTable* nullableMT)
     }
     CONTRACTL_END;
 
-    FAULT_NOT_FATAL();      // FIX_NOW: why do we need this?
 
     Nullable* src = (Nullable*) srcPtr;
 
@@ -1738,53 +1416,6 @@ BOOL Nullable::UnBox(void* destPtr, OBJECTREF boxedVal, MethodTable* destMT)
 
 //===============================================================================
 // Special Logic to unbox a boxed T as a nullable<T>
-// Does not handle type equivalence (may conservatively return FALSE)
-BOOL Nullable::UnBoxNoGC(void* destPtr, OBJECTREF boxedVal, MethodTable* destMT)
-{
-    CONTRACTL
-    {
-        NOTHROW;
-        GC_NOTRIGGER;
-        MODE_COOPERATIVE;
-    }
-    CONTRACTL_END;
-    Nullable* dest = (Nullable*) destPtr;
-
-    // We should only get here if we are unboxing a T as a Nullable<T>
-    _ASSERTE(IsNullableType(destMT));
-
-    // We better have a concrete instantiation, or our field offset asserts are not useful
-    _ASSERTE(!destMT->ContainsGenericVariables());
-
-    if (boxedVal == NULL)
-    {
-        // Logically we are doing *dest->HasValueAddr(destMT) = false;
-        // We zero out the whole structure because it may contain GC references
-        // and these need to be initialized to zero.   (could optimize in the non-GC case)
-        InitValueClass(destPtr, destMT);
-    }
-    else
-    {
-        if (!IsNullableForTypeNoGC(destMT, boxedVal->GetMethodTable()))
-        {
-            // For safety's sake, also allow true nullables to be unboxed normally.
-            // This should not happen normally, but we want to be robust
-            if (destMT == boxedVal->GetMethodTable())
-            {
-                CopyValueClass(dest, boxedVal->GetData(), destMT);
-                return TRUE;
-            }
-            return FALSE;
-        }
-
-        *dest->HasValueAddr(destMT) = true;
-        CopyValueClass(dest->ValueAddr(destMT), boxedVal->UnBox(), boxedVal->GetMethodTable());
-    }
-    return TRUE;
-}
-
-//===============================================================================
-// Special Logic to unbox a boxed T as a nullable<T>
 // Does not do any type checks.
 void Nullable::UnBoxNoCheck(void* destPtr, OBJECTREF boxedVal, MethodTable* destMT)
 {
@@ -1817,6 +1448,7 @@ void Nullable::UnBoxNoCheck(void* destPtr, OBJECTREF boxedVal, MethodTable* dest
             // For safety's sake, also allow true nullables to be unboxed normally.
             // This should not happen normally, but we want to be robust
             CopyValueClass(dest, boxedVal->GetData(), destMT);
+            return;
         }
 
         *dest->HasValueAddr(destMT) = true;
@@ -1854,10 +1486,6 @@ void ThreadBaseObject::SetInternal(Thread *it)
     // only allow a transition from NULL to non-NULL
     _ASSERTE((m_InternalThread == NULL) && (it != NULL));
     m_InternalThread = it;
-
-    // Now the native Thread will only be destroyed after the managed Thread is collected.
-    // Tell the GC that the managed Thread actually represents much more memory.
-    GCInterface::AddMemoryPressure(sizeof(Thread));
 }
 
 void ThreadBaseObject::ClearInternal()
@@ -1866,7 +1494,6 @@ void ThreadBaseObject::ClearInternal()
 
     _ASSERTE(m_InternalThread != NULL);
     m_InternalThread = NULL;
-    GCInterface::RemoveMemoryPressure(sizeof(Thread));
 }
 
 #endif // #ifndef DACCESS_COMPILE
@@ -1917,7 +1544,7 @@ void ExceptionObject::SetStackTrace(OBJECTREF stackTrace)
 //   that both of these arrays are consistent. That means that the stack trace doesn't contain
 //   frames that need keep alive objects and that are not protected by entries in the keep alive
 //   array.
-void ExceptionObject::GetStackTrace(StackTraceArray & stackTrace, PTRARRAYREF * outKeepAliveArray /*= NULL*/) const
+void ExceptionObject::GetStackTrace(StackTraceArray & stackTrace, PTRARRAYREF * outKeepAliveArray, Thread *pCurrentThread) const
 {
     CONTRACTL
     {
@@ -1932,9 +1559,16 @@ void ExceptionObject::GetStackTrace(StackTraceArray & stackTrace, PTRARRAYREF * 
     ExceptionObject::GetStackTraceParts(_stackTrace, stackTrace, outKeepAliveArray);
 
 #ifndef DACCESS_COMPILE
-    Thread *pThread = GetThread();
+    if ((stackTrace.Get() != NULL) && (stackTrace.GetObjectThread() != pCurrentThread))
+    {
+        GetStackTraceClone(stackTrace, outKeepAliveArray);
+    }
+#endif // DACCESS_COMPILE
+}
 
-    if ((stackTrace.Get() != NULL) && (stackTrace.GetObjectThread() != pThread))
+#ifndef DACCESS_COMPILE
+void ExceptionObject::GetStackTraceClone(StackTraceArray & stackTrace, PTRARRAYREF * outKeepAliveArray)
+{
     {
         struct
         {
@@ -2014,8 +1648,8 @@ void ExceptionObject::GetStackTrace(StackTraceArray & stackTrace, PTRARRAYREF * 
         }
         GCPROTECT_END();
     }
-#endif // DACCESS_COMPILE
 }
+#endif // DACCESS_COMPILE
 
 // Get the stack trace and the dynamic method array from the stack trace object.
 // If the stack trace was created by another thread, it returns clones of both arrays.
@@ -2035,7 +1669,7 @@ void ExceptionObject::GetStackTraceParts(OBJECTREF stackTraceObj, StackTraceArra
     PTRARRAYREF keepAliveArray = NULL;
 
     // Extract the stack trace and keepAlive arrays from the stack trace object.
-    if ((stackTraceObj != NULL) && ((dac_cast<PTR_ArrayBase>(OBJECTREFToObject(stackTraceObj)))->GetArrayElementType() != ELEMENT_TYPE_I1))
+    if ((stackTraceObj != NULL) && ((dac_cast<PTR_ArrayBase>(OBJECTREFToObject(stackTraceObj)))->GetMethodTable()->ContainsGCPointers()))
     {
         // The stack trace object is the dynamic methods array with its first slot set to the stack trace I1Array.
         PTR_PTRArray combinedArray = dac_cast<PTR_PTRArray>(OBJECTREFToObject(stackTraceObj));

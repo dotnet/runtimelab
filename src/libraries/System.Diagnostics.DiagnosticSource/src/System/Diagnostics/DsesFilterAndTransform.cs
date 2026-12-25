@@ -27,6 +27,7 @@ internal sealed class DsesFilterAndTransform : IDisposable
 {
     private const string c_ActivitySourcePrefix = "[AS]";
     private const string c_ParentRatioSamplerPrefix = "ParentRatioSampler(";
+    private const string c_ParentRateLimitingSamplerPrefix = "ParentRateLimitingSampler(";
 
     /// <summary>
     /// Parses filterAndPayloadSpecs which is a list of lines each of which has the from
@@ -71,13 +72,13 @@ internal sealed class DsesFilterAndTransform : IDisposable
             while (startIdx < endIdx && char.IsWhiteSpace(filterAndPayloadSpecs[startIdx]))
                 startIdx++;
 
-            if (IsActivitySourceEntry(filterAndPayloadSpecs, startIdx, endIdx))
-            {
-                activitySourceSpecList = CreateActivitySourceTransform(eventSource, filterAndPayloadSpecs, startIdx, endIdx, activitySourceSpecList);
-            }
-            else
+            if (!IsActivitySourceEntry(filterAndPayloadSpecs, startIdx, endIdx))
             {
                 specList = CreateTransform(eventSource, filterAndPayloadSpecs, startIdx, endIdx, specList);
+            }
+            else if (ActivitySource.IsSupported)
+            {
+                activitySourceSpecList = CreateActivitySourceTransform(eventSource, filterAndPayloadSpecs, startIdx, endIdx, activitySourceSpecList);
             }
 
             endIdx = newlineIdx;
@@ -85,7 +86,7 @@ internal sealed class DsesFilterAndTransform : IDisposable
                 break;
         }
 
-        DsesActivitySourceListener? activitySourceListener = activitySourceSpecList != null
+        IDisposable? activitySourceListener = ActivitySource.IsSupported && activitySourceSpecList is not null
             ? DsesActivitySourceListener.Create(eventSource, activitySourceSpecList)
             : null;
 
@@ -249,11 +250,7 @@ internal sealed class DsesFilterAndTransform : IDisposable
                     {
                         int endingLocation = suffixPart.IndexOf(')');
                         if (endingLocation < 0
-#if NETFRAMEWORK || NETSTANDARD
-                            || !double.TryParse(suffixPart.Slice(c_ParentRatioSamplerPrefix.Length, endingLocation - c_ParentRatioSamplerPrefix.Length).ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double ratio))
-#else
                             || !double.TryParse(suffixPart.Slice(c_ParentRatioSamplerPrefix.Length, endingLocation - c_ParentRatioSamplerPrefix.Length), NumberStyles.Float, CultureInfo.InvariantCulture, out double ratio))
-#endif
                         {
                             if (eventSource.IsEnabled(EventLevel.Warning, DiagnosticSourceEventSource.Keywords.Messages))
                                 eventSource.Message("DiagnosticSource: Ignoring filterAndPayloadSpec '[AS]" + entry.ToString() + "' because sampling ratio was invalid");
@@ -261,6 +258,25 @@ internal sealed class DsesFilterAndTransform : IDisposable
                         }
 
                         sampleFunc = DsesSamplerBuilder.CreateParentRatioSampler(ratio);
+                    }
+                    else if (suffixPart.StartsWith(c_ParentRateLimitingSamplerPrefix.AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        int endingLocation = suffixPart.IndexOf(')');
+                        if (endingLocation < 0
+                            || !int.TryParse(
+                                    suffixPart.Slice(c_ParentRateLimitingSamplerPrefix.Length, endingLocation - c_ParentRateLimitingSamplerPrefix.Length),
+                                    NumberStyles.None, CultureInfo.InvariantCulture, out int maximumRatePerSecond)
+                            || maximumRatePerSecond <= 0)
+                        {
+                            if (eventSource.IsEnabled(EventLevel.Warning, DiagnosticSourceEventSource.Keywords.Messages))
+                            {
+                                eventSource.Message("DiagnosticSource: Ignoring filterAndPayloadSpec '[AS]" + entry.ToString() + "' because rate limiting sampling was invalid");
+                            }
+
+                            return next;
+                        }
+
+                        sampleFunc = DsesSamplerBuilder.CreateParentRateLimitingSampler(maximumRatePerSecond);
                     }
                     else
                     {
@@ -535,11 +551,11 @@ internal sealed class DsesFilterAndTransform : IDisposable
     private sealed class ParsedFilterAndPayloadSpecs : IDisposable
     {
         private DsesFilterAndTransform? _specList;
-        private DsesActivitySourceListener? _activitySourceListener;
+        private IDisposable? _activitySourceListener;
 
         public ParsedFilterAndPayloadSpecs(
             DsesFilterAndTransform? specList,
-            DsesActivitySourceListener? activitySourceListener)
+            IDisposable? activitySourceListener)
         {
             _specList = specList;
             _activitySourceListener = activitySourceListener;
@@ -726,16 +742,10 @@ internal sealed class DsesFilterAndTransform : IDisposable
                     if (propertyName == EnumeratePropertyName)
                     {
                         // If there are multiple implementations of IEnumerable<T>, this arbitrarily uses the first one
-                        foreach (Type iFaceType in typeInfo.GetInterfaces())
+                        Type[] enumerableInterfaces = type.GetInterfacesWithSameMetadataDefinitionAs(typeof(IEnumerable<>));
+                        if (enumerableInterfaces.Length > 0)
                         {
-                            TypeInfo iFaceTypeInfo = iFaceType.GetTypeInfo();
-                            if (!iFaceTypeInfo.IsGenericType ||
-                                iFaceTypeInfo.GetGenericTypeDefinition() != typeof(IEnumerable<>))
-                            {
-                                continue;
-                            }
-
-                            return CreateEnumeratePropertyFetch(type, iFaceTypeInfo);
+                            return CreateEnumeratePropertyFetch(type, enumerableInterfaces[0].GetTypeInfo());
                         }
 
                         // no implementation of IEnumerable<T> found, return a null fetcher
@@ -947,7 +957,7 @@ internal sealed class DsesFilterAndTransform : IDisposable
 
             private readonly DiagnosticSourceEventSource _eventSource;
             private readonly string _propertyName;
-            private volatile PropertyFetch? _fetchForExpectedType;
+            private PropertyFetch? _fetchForExpectedType;
             #endregion
         }
 

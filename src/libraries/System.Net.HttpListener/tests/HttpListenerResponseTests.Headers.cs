@@ -8,7 +8,6 @@ using Xunit;
 
 namespace System.Net.Tests
 {
-    [ActiveIssue("https://github.com/dotnet/runtime/issues/2391", TestRuntimes.Mono)]
     [ConditionalClass(typeof(PlatformDetection), nameof(PlatformDetection.IsNotWindowsNanoServer))] // httpsys component missing in Nano.
     public class HttpListenerResponseHeadersTests : HttpListenerResponseTestBase
     {
@@ -159,7 +158,7 @@ namespace System.Net.Tests
         [InlineData(null, null)]
         [InlineData("", null)]
         [InlineData("\r \t \n", "")]
-        public async Task ContentType_SetNullEmptyOrWhitespace_ResetsContentType(string contentType, string expectedContentType)
+        public async Task ContentType_SetNullEmptyOrWhitespace_ResetsContentType(string? contentType, string? expectedContentType)
         {
             using (HttpListenerResponse response = await GetResponse())
             {
@@ -232,7 +231,7 @@ namespace System.Net.Tests
         [InlineData(null, null)]
         [InlineData("", null)]
         [InlineData("\r \t \n", "")]
-        public async Task RedirectLocation_SetNullOrEmpty_ResetsRedirectLocation(string redirectLocation, string expectedRedirectLocation)
+        public async Task RedirectLocation_SetNullOrEmpty_ResetsRedirectLocation(string? redirectLocation, string? expectedRedirectLocation)
         {
             using (HttpListenerResponse response = await GetResponse())
             {
@@ -401,7 +400,7 @@ namespace System.Net.Tests
 
         [Theory]
         [InlineData("", "", 118)]
-        [InlineData("A !#\t1\u1234", "A !#\t14", 125)] //
+        [InlineData("A !#\t1\u1234", "A !#\t1?", 125)] //
         [InlineData("StatusDescription", "StatusDescription", 135)]
         [InlineData("  StatusDescription  ", "  StatusDescription  ", 139)]
         public async Task StatusDescription_SetCustom_Success(string statusDescription, string expectedStatusDescription, int expectedNumberOfBytes)

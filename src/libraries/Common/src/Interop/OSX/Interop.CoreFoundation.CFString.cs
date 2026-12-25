@@ -4,6 +4,7 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.Marshalling;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
@@ -16,12 +17,12 @@ internal static partial class Interop
         /// If it has the wrong encoding, or if the interior pointer isn't being shared for some reason, returns NULL
         /// </summary>
         [LibraryImport(Libraries.CoreFoundationLibrary)]
-        private static partial IntPtr CFStringGetCStringPtr(
+        private static unsafe partial byte* CFStringGetCStringPtr(
             SafeCFStringHandle cfString,
             CFStringBuiltInEncodings encoding);
 
         [LibraryImport(Libraries.CoreFoundationLibrary)]
-        private static partial SafeCFDataHandle CFStringCreateExternalRepresentation(
+        private static unsafe partial SafeCFDataHandle CFStringCreateExternalRepresentation(
             IntPtr alloc,
             SafeCFStringHandle theString,
             CFStringBuiltInEncodings encoding,
@@ -36,20 +37,25 @@ internal static partial class Interop
             // If the string is already stored internally as UTF-8 we can (usually)
             // get the raw pointer to the data blob, then we can Marshal in the string
             // via pointer semantics, avoiding a copy.
-            IntPtr interiorPointer = CFStringGetCStringPtr(
-                cfString,
-                CFStringBuiltInEncodings.kCFStringEncodingUTF8);
 
-            if (interiorPointer != IntPtr.Zero)
+            SafeCFDataHandle cfData;
+            // SAFETY: To be audited
+            unsafe
             {
-                return Marshal.PtrToStringUTF8(interiorPointer)!;
-            }
+                byte* interiorPointer = CFStringGetCStringPtr(
+                    cfString,
+                    CFStringBuiltInEncodings.kCFStringEncodingUTF8);
 
-            SafeCFDataHandle cfData = CFStringCreateExternalRepresentation(
-                IntPtr.Zero,
-                cfString,
-                CFStringBuiltInEncodings.kCFStringEncodingUTF8,
-                0);
+                if (interiorPointer != null)
+                {
+                    return Utf8StringMarshaller.ConvertToManaged(interiorPointer)!;
+                }
+                cfData = CFStringCreateExternalRepresentation(
+                    IntPtr.Zero,
+                    cfString,
+                    CFStringBuiltInEncodings.kCFStringEncodingUTF8,
+                    0);
+            }
 
             using (cfData)
             {
@@ -59,6 +65,7 @@ internal static partial class Interop
                 {
                     cfData.DangerousAddRef(ref addedRef);
 
+                    // SAFETY: To be audited
                     unsafe
                     {
                         // Note that CFDataGetLength(cfData).ToInt32() will throw on
@@ -97,7 +104,11 @@ namespace Microsoft.Win32.SafeHandles
 
         protected override bool ReleaseHandle()
         {
-            Interop.CoreFoundation.CFRelease(handle);
+            // SAFETY: To be audited
+            unsafe
+            {
+                Interop.CoreFoundation.CFRelease(handle);
+            }
             SetHandle(IntPtr.Zero);
             return true;
         }

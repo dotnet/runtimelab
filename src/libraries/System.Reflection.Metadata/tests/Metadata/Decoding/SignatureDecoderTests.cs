@@ -15,7 +15,7 @@ namespace System.Reflection.Metadata.Decoding.Tests
     public partial class SignatureDecoderTests
     {
         [Fact]
-        public unsafe void VerifyMultipleOptionalModifiers()
+        public void VerifyMultipleOptionalModifiers()
         {
             // Type 1: int32 modopt([mscorlib]System.Runtime.CompilerServices.IsLong) modopt([mscorlib]System.Runtime.CompilerServices.CallConvCdecl)
             // Type 2: char*
@@ -32,7 +32,12 @@ namespace System.Reflection.Metadata.Decoding.Tests
 
             fixed (byte* testSignaturePtr = &testSignature[0])
             {
-                var signatureBlob = new BlobReader(testSignaturePtr, testSignature.Length);
+                BlobReader signatureBlob;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    signatureBlob = new BlobReader(testSignaturePtr, testSignature.Length);
+                }
                 var provider = new OpaqueTokenTypeProvider();
                 var decoder = new SignatureDecoder<string, DisassemblingGenericContext>(provider, metadataReader: null, genericContext: null);
 
@@ -49,11 +54,16 @@ namespace System.Reflection.Metadata.Decoding.Tests
 
         [Theory]
         [InlineData(new string[] { "int32", "string" }, new byte[] { 0x0A /*GENERICINST*/, 2  /*count*/, 0x8 /*I4*/, 0xE /*STRING*/ })]
-        public unsafe void DecodeValidMethodSpecificationSignature(string[] expectedTypes, byte[] testSignature)
+        public void DecodeValidMethodSpecificationSignature(string[] expectedTypes, byte[] testSignature)
         {
             fixed (byte* testSignaturePtr = &testSignature[0])
             {
-                var signatureBlob = new BlobReader(testSignaturePtr, testSignature.Length);
+                BlobReader signatureBlob;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    signatureBlob = new BlobReader(testSignaturePtr, testSignature.Length);
+                }
                 var provider = new OpaqueTokenTypeProvider();
                 var decoder = new SignatureDecoder<string, DisassemblingGenericContext>(provider, metadataReader: null, genericContext: null);
 
@@ -67,11 +77,15 @@ namespace System.Reflection.Metadata.Decoding.Tests
         [Theory]
         [InlineData(new byte[] { 0 })]  // bad header
         [InlineData(new byte[] { 0x0A /*GENERICINST*/, 0 /*count*/ })] // no type parameters
-        public unsafe void DecodeInvalidMethodSpecificationSignature(byte[] testSignature)
+        public void DecodeInvalidMethodSpecificationSignature(byte[] testSignature)
         {
             fixed (byte* testSignaturePtr = &testSignature[0])
             {
-                var signatureBlob = new BlobReader(testSignaturePtr, testSignature.Length);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    var signatureBlob = new BlobReader(testSignaturePtr, testSignature.Length);
+                }
                 var provider = new OpaqueTokenTypeProvider();
                 var decoder = new SignatureDecoder<string, DisassemblingGenericContext>(provider, metadataReader: null, genericContext: null);
             }
@@ -130,7 +144,7 @@ namespace System.Reflection.Metadata.Decoding.Tests
 
         // Test as much as we can with simple C# examples inline below.
         [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.HasAssemblyFiles))]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/91923", typeof(PlatformDetection), nameof(PlatformDetection.IsMonoRuntime), nameof(PlatformDetection.IsBuiltWithAggressiveTrimming), nameof(PlatformDetection.IsAppleMobile))]
+        [ActiveIssue("https://github.com/dotnet/runtime/issues/91923", typeof(PlatformDetection), nameof(PlatformDetection.IsBuiltWithAggressiveTrimming), nameof(PlatformDetection.IsAppleMobile))]
         public void SimpleSignatureProviderCoverage()
         {
             using (FileStream stream = File.OpenRead(AssemblyPathHelper.GetAssemblyLocation(typeof(SignaturesToDecode<>).GetTypeInfo().Assembly)))
@@ -210,7 +224,7 @@ namespace System.Reflection.Metadata.Decoding.Tests
             }
         }
 
-        public unsafe class SignaturesToDecode<T> : List<T>
+        public class SignaturesToDecode<T> : List<T>
         {
             public sbyte SByte;
             public byte Byte;
@@ -229,7 +243,7 @@ namespace System.Reflection.Metadata.Decoding.Tests
             public bool Boolean;
             public char Char;
             public volatile int ModifiedType;
-            public int* Pointer;
+            public unsafe int* Pointer;
             public int[] SZArray;
             public int[,] Array;
             public void ByReference(ref int i) { }
@@ -239,8 +253,8 @@ namespace System.Reflection.Metadata.Decoding.Tests
             public struct Nested { }
             public Nested Property { get { throw null; } }
             public event EventHandler<EventArgs> Event { add { } remove { } }
-            public delegate* managed<int, bool> ManagedFunctionPointer;
-            public delegate* unmanaged[Stdcall]<int, bool> NativeFunctionPointer;
+            public unsafe delegate* managed<int, bool> ManagedFunctionPointer;
+            public unsafe delegate* unmanaged[Stdcall]<int, bool> NativeFunctionPointer;
         }
 
         [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.HasAssemblyFiles))]
@@ -260,8 +274,11 @@ namespace System.Reflection.Metadata.Decoding.Tests
 
                 MethodBodyBlock body = peReader.GetMethodBody(methodDef.RelativeVirtualAddress);
                 var il = body.GetILBytes();
-                // ILStrip replaces method body with the 'ret' IL opcode i.e. 0x2a
-                if (!(il?.Length == 1 && il[0] == 0x2a)) {
+                bool isStripped =
+                    (il?.Length == 1 && il[0] == 0x2A) ||
+                    (il?.Length == 2 && il[0] == 0xFE && il[1] == 0x24);
+                if (!isStripped)
+                {
                     StandaloneSignature localSignature = reader.GetStandaloneSignature(body.LocalSignature);
                     ImmutableArray<string> localTypes = localSignature.DecodeLocalSignature(provider, genericContext: null);
 
@@ -275,13 +292,17 @@ namespace System.Reflection.Metadata.Decoding.Tests
 
         public static class PinnedAndUnpinnedLocalsToDecode
         {
-            public static unsafe int DoSomething()
+            public static int DoSomething()
             {
                 byte[] bytes = new byte[] { 1, 2, 3 };
                 Keep(ref bytes);
                 fixed (byte* bytePtr = bytes)
                 {
-                    return *bytePtr;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        return *bytePtr;
+                    }
                 }
 
                 // Reference local variables to prevent them from being optimized out by Roslyn
@@ -377,11 +398,16 @@ namespace System.Reflection.Metadata.Decoding.Tests
         [InlineData(new byte[] { 0x12 /*CLASS*/, 0x06 /*encoded type spec*/ })] // not def or ref
         [InlineData(new byte[] { 0x11 /*VALUETYPE*/, 0x06 /*encoded type spec*/})] // not def or ref
         [InlineData(new byte[] { 0x60 })] // Bad type code
-        public unsafe void BadTypeSignature(byte[] signature)
+        public void BadTypeSignature(byte[] signature)
         {
             fixed (byte* bytes = signature)
             {
-                BlobReader reader = new BlobReader(bytes, signature.Length);
+                BlobReader reader;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    reader = new BlobReader(bytes, signature.Length);
+                }
                 Assert.Throws<BadImageFormatException>(() => new SignatureDecoder<string, DisassemblingGenericContext>(new OpaqueTokenTypeProvider(), metadataReader: null, genericContext: null).DecodeType(ref reader));
             }
         }
@@ -392,11 +418,16 @@ namespace System.Reflection.Metadata.Decoding.Tests
         [InlineData("int32[...,...,...]", new byte[] { 0x14 /*ARRAY*/, 0x8 /*I4*/, 3 /*rank*/, 0 /*sizes*/, 0/*lower bounds*/  })]
         [InlineData("int32[-1...1]", new byte[] { 0x14 /*ARRAY*/, 0x8 /*I4*/, 1 /*rank*/, 1 /*sizes*/, 3 /*size*/, 1 /*lower bounds*/, 0x7F /*lower bound (compressed -1)*/ })]
         [InlineData("int32[1...]", new byte[] { 0x14 /*ARRAY*/, 0x8 /*I4*/, 1 /*rank*/, 0 /*sizes*/, 1 /*lower bounds*/, 2 /*lower bound (compressed +1)*/ })]
-        public unsafe void ExoticTypeSignature(string expected, byte[] signature)
+        public void ExoticTypeSignature(string expected, byte[] signature)
         {
             fixed (byte* bytes = signature)
             {
-                BlobReader reader = new BlobReader(bytes, signature.Length);
+                BlobReader reader;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    reader = new BlobReader(bytes, signature.Length);
+                }
                 Assert.Equal(expected, new SignatureDecoder<string, DisassemblingGenericContext>(new OpaqueTokenTypeProvider(), metadataReader: null, genericContext: null).DecodeType(ref reader));
             }
         }

@@ -2,6 +2,10 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Linq;
+#if NET
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
+#endif
 using System.Text;
 using Xunit;
 
@@ -273,6 +277,173 @@ namespace System.Buffers.Text.Tests
             Assert.Equal(expectedConsumed, consumed);
             Assert.Equal(decodedBytes.Length, decodedByteCount);
             Assert.True(Base64TestHelper.VerifyUrlDecodingCorrectness(expectedConsumed, decodedBytes.Length, source, decodedBytes));
+        }
+
+#if NET
+        [Theory]
+        [InlineData(false, OperationStatus.DestinationTooSmall, 40)]
+        [InlineData(true, OperationStatus.Done, 45)]
+        public void DecodingDoesNotWritePastDestination(bool trailingWhitespace, OperationStatus expectedStatus, int expectedConsumed)
+        {
+            if (!Avx2.IsSupported)
+            {
+                return;
+            }
+
+            string input = new string('A', trailingWhitespace ? 40 : 45) + (trailingWhitespace ? "     " : "");
+            byte[] utf8Source = Encoding.ASCII.GetBytes(input);
+            char[] charSource = input.ToCharArray();
+            // decodedLength - 2 bytes followed by a no-access page catches an overlong AVX2 store.
+            using BoundedMemory<byte> destination = BoundedMemory.Allocate<byte>(31, PoisonPagePlacement.After);
+
+            OperationStatus status = default;
+            int consumed = 0;
+            int written = 0;
+
+            for (int iteration = 0; iteration < 10_000; iteration++)
+            {
+                status = Base64Url.DecodeFromUtf8(utf8Source, destination.Span, out consumed, out written);
+            }
+
+            Assert.Equal(expectedStatus, status);
+            Assert.Equal(expectedConsumed, consumed);
+            Assert.Equal(30, written);
+
+            for (int iteration = 0; iteration < 10_000; iteration++)
+            {
+                status = Base64Url.DecodeFromChars(charSource, destination.Span, out consumed, out written);
+            }
+
+            Assert.Equal(expectedStatus, status);
+            Assert.Equal(expectedConsumed, consumed);
+            Assert.Equal(30, written);
+        }
+
+        [Fact]
+        public void DecodingDoesNotWritePastDestinationArm64()
+        {
+            if (!AdvSimd.Arm64.IsSupported)
+            {
+                return;
+            }
+
+            byte[] utf8Source = Enumerable.Repeat((byte)'A', 66).ToArray();
+            char[] charSource = new string('A', 66).ToCharArray();
+            // decodedLength - 2 bytes followed by a no-access page catches an overlong AdvSimd store.
+            using BoundedMemory<byte> destination = BoundedMemory.Allocate<byte>(47, PoisonPagePlacement.After);
+
+            OperationStatus status = default;
+            int consumed = 0;
+            int written = 0;
+
+            for (int iteration = 0; iteration < 10_000; iteration++)
+            {
+                status = Base64Url.DecodeFromUtf8(utf8Source, destination.Span, out consumed, out written);
+            }
+
+            Assert.Equal(OperationStatus.DestinationTooSmall, status);
+            Assert.Equal(60, consumed);
+            Assert.Equal(45, written);
+
+            for (int iteration = 0; iteration < 10_000; iteration++)
+            {
+                status = Base64Url.DecodeFromChars(charSource, destination.Span, out consumed, out written);
+            }
+
+            Assert.Equal(OperationStatus.DestinationTooSmall, status);
+            Assert.Equal(60, consumed);
+            Assert.Equal(45, written);
+        }
+#endif
+
+        [Fact]
+        public void DecodingDoesNotWritePastDestinationBoundaries()
+        {
+            const byte Sentinel = 0xA5;
+            const int MaxSourceLength = 300;
+
+            byte[] rawData = Enumerable.Range(0, Base64Url.GetMaxDecodedLength(MaxSourceLength))
+                .Select(i => (byte)((i % 127) + 1))
+                .ToArray();
+
+            for (int sourceLength = 1; sourceLength <= MaxSourceLength; sourceLength++)
+            {
+                int maxDecodedLength = Base64Url.GetMaxDecodedLength(sourceLength);
+                int minimumDestinationLength = Math.Max(0, maxDecodedLength - 3);
+                int validSourceLength = (sourceLength & 0x3) == 1 ? sourceLength - 1 : sourceLength;
+                byte[] utf8Source = new byte[sourceLength];
+                char[] charSource = new char[sourceLength];
+                byte[] reference = new byte[maxDecodedLength];
+
+                Assert.Equal(
+                    OperationStatus.Done,
+                    Base64Url.EncodeToUtf8(
+                        rawData.AsSpan(0, maxDecodedLength),
+                        utf8Source.AsSpan(0, validSourceLength),
+                        out int rawConsumed,
+                        out int encodedWritten));
+                Assert.Equal(maxDecodedLength, rawConsumed);
+                Assert.Equal(validSourceLength, encodedWritten);
+
+                if (validSourceLength != sourceLength)
+                {
+                    utf8Source[validSourceLength] = (byte)'A';
+                }
+
+                for (int i = 0; i < sourceLength; i++)
+                {
+                    charSource[i] = (char)utf8Source[i];
+                }
+
+                OperationStatus referenceStatus = Base64Url.DecodeFromUtf8(
+                    utf8Source,
+                    reference,
+                    out int referenceConsumed,
+                    out int referenceWritten);
+                Assert.True(reference.AsSpan(0, referenceWritten).SequenceEqual(rawData.AsSpan(0, referenceWritten)));
+
+                for (int destinationLength = minimumDestinationLength; destinationLength <= maxDecodedLength; destinationLength++)
+                {
+                    byte[] destination = new byte[destinationLength + 1];
+                    destination.AsSpan(0, destinationLength).Fill(0xCC);
+                    destination[destinationLength] = Sentinel;
+
+                    OperationStatus utf8Status = Base64Url.DecodeFromUtf8(
+                        utf8Source,
+                        destination.AsSpan(0, destinationLength),
+                        out int utf8Consumed,
+                        out int utf8Written);
+
+                    Assert.InRange(utf8Consumed, 0, sourceLength);
+                    Assert.InRange(utf8Written, 0, destinationLength);
+                    Assert.Equal(Sentinel, destination[destinationLength]);
+                    Assert.True(destination.AsSpan(0, utf8Written).SequenceEqual(reference.AsSpan(0, utf8Written)));
+
+                    destination.AsSpan(0, destinationLength).Fill(0xCC);
+                    destination[destinationLength] = Sentinel;
+
+                    OperationStatus charsStatus = Base64Url.DecodeFromChars(
+                        charSource,
+                        destination.AsSpan(0, destinationLength),
+                        out int charsConsumed,
+                        out int charsWritten);
+
+                    Assert.InRange(charsConsumed, 0, sourceLength);
+                    Assert.InRange(charsWritten, 0, destinationLength);
+                    Assert.Equal(Sentinel, destination[destinationLength]);
+                    Assert.Equal(utf8Status, charsStatus);
+                    Assert.Equal(utf8Consumed, charsConsumed);
+                    Assert.Equal(utf8Written, charsWritten);
+                    Assert.True(destination.AsSpan(0, charsWritten).SequenceEqual(reference.AsSpan(0, charsWritten)));
+
+                    if (destinationLength == maxDecodedLength)
+                    {
+                        Assert.Equal(referenceStatus, utf8Status);
+                        Assert.Equal(referenceConsumed, utf8Consumed);
+                        Assert.Equal(referenceWritten, utf8Written);
+                    }
+                }
+            }
         }
 
         [Theory]
@@ -894,6 +1065,137 @@ namespace System.Buffers.Text.Tests
             Assert.Equal(expectedConsumed, consumed);
             Assert.Equal(expectedWritten, decodedByteCount);
             Assert.True(Base64TestHelper.VerifyDecodingCorrectness(expectedConsumed, expectedWritten, source, decodedBytes));
+        }
+
+        [Fact]
+        public void DecodingWithWhiteSpaceIntoSmallDestination_DecodeFromUtf8()
+        {
+            // Input "  zA==  " (8 bytes) contains "zA==" which decodes to 1 byte (0xCC).
+            // 'z' = 51, 'A' = 0 -> bits: 110011 000000 -> 0b11001100 = 0xCC
+            // With destination of 1 byte, this should succeed, not report "Destination too short".
+            byte[] input = Encoding.UTF8.GetBytes("  zA==  ");
+
+            byte[] destination5 = new byte[5];
+            OperationStatus status5 = Base64Url.DecodeFromUtf8(input, destination5, out int consumed5, out int written5);
+            Assert.Equal(OperationStatus.Done, status5);
+            Assert.Equal(input.Length, consumed5);
+            Assert.Equal(1, written5);
+            Assert.Equal(0xCC, destination5[0]);
+
+            byte[] destination1 = new byte[1];
+            OperationStatus status1 = Base64Url.DecodeFromUtf8(input, destination1, out int consumed1, out int written1);
+            Assert.Equal(OperationStatus.Done, status1);
+            Assert.Equal(input.Length, consumed1);
+            Assert.Equal(1, written1);
+            Assert.Equal(0xCC, destination1[0]);
+        }
+
+        [Fact]
+        public void DecodingWithWhiteSpaceIntoSmallDestination_DecodeFromChars()
+        {
+            // Input "        " (8 spaces) decodes to 0 bytes.
+            // With destination of 1 byte, this should succeed, not report "Destination too short".
+            char[] allSpaces = new string(' ', 8).ToCharArray();
+
+            byte[] destination = new byte[1];
+            OperationStatus status = Base64Url.DecodeFromChars(allSpaces, destination, out int consumed, out int written);
+            Assert.Equal(OperationStatus.Done, status);
+            Assert.Equal(allSpaces.Length, consumed);
+            Assert.Equal(0, written);
+
+            // Also test with empty destination buffer
+            byte[] emptyDestination = Array.Empty<byte>();
+            OperationStatus statusEmpty = Base64Url.DecodeFromChars(allSpaces, emptyDestination, out int consumedEmpty, out int writtenEmpty);
+            Assert.Equal(OperationStatus.Done, statusEmpty);
+            Assert.Equal(allSpaces.Length, consumedEmpty);
+            Assert.Equal(0, writtenEmpty);
+        }
+
+        [Fact]
+        public void DecodingWithWhiteSpaceIntoSmallDestination_ActualDestinationTooSmall()
+        {
+            // Input "  AQID" (leading whitespace only) decodes to 3 bytes.
+            // With destination of 1 byte, this should correctly report "Destination too short".
+            byte[] input = Encoding.UTF8.GetBytes("  AQID");
+
+            byte[] destination1 = new byte[1];
+            OperationStatus status1 = Base64Url.DecodeFromUtf8(input, destination1, out _, out _);
+            Assert.Equal(OperationStatus.DestinationTooSmall, status1);
+
+            // With destination of 3 bytes, this should succeed.
+            byte[] destination3 = new byte[3];
+            OperationStatus status3 = Base64Url.DecodeFromUtf8(input, destination3, out int consumed3, out int written3);
+            Assert.Equal(OperationStatus.Done, status3);
+            Assert.Equal(input.Length, consumed3);
+            Assert.Equal(3, written3);
+            Assert.Equal(new byte[] { 1, 2, 3 }, destination3);
+        }
+
+        [Fact]
+        public void DecodingWithEmbeddedWhiteSpaceIntoSmallDestination_DecodeFromUtf8()
+        {
+            // Tests DecodeWithWhiteSpaceBlockwiseWrapper path - whitespace embedded in Base64Url data.
+            // Input "z A==" has whitespace in the middle. Decodes to 1 byte (0xCC).
+            byte[] input = Encoding.UTF8.GetBytes("z A==");
+
+            byte[] destination1 = new byte[1];
+            OperationStatus status1 = Base64Url.DecodeFromUtf8(input, destination1, out int consumed1, out int written1);
+            Assert.Equal(OperationStatus.Done, status1);
+            Assert.Equal(input.Length, consumed1);
+            Assert.Equal(1, written1);
+            Assert.Equal(0xCC, destination1[0]);
+
+            // Also test with larger embedded whitespace
+            byte[] input2 = Encoding.UTF8.GetBytes("z  A  = =");
+            byte[] destination2 = new byte[1];
+            OperationStatus status2 = Base64Url.DecodeFromUtf8(input2, destination2, out int consumed2, out int written2);
+            Assert.Equal(OperationStatus.Done, status2);
+            Assert.Equal(input2.Length, consumed2);
+            Assert.Equal(1, written2);
+            Assert.Equal(0xCC, destination2[0]);
+        }
+
+        [Fact]
+        public void DecodingWithEmbeddedWhiteSpaceIntoSmallDestination_DecodeFromChars()
+        {
+            // Tests DecodeWithWhiteSpaceBlockwiseWrapper path for chars - whitespace embedded in Base64Url data.
+            char[] input = "z A==".ToCharArray();
+
+            byte[] destination1 = new byte[1];
+            OperationStatus status1 = Base64Url.DecodeFromChars(input, destination1, out int consumed1, out int written1);
+            Assert.Equal(OperationStatus.Done, status1);
+            Assert.Equal(input.Length, consumed1);
+            Assert.Equal(1, written1);
+            Assert.Equal(0xCC, destination1[0]);
+
+            // Also test with larger embedded whitespace
+            char[] input2 = "z  A  = =".ToCharArray();
+            byte[] destination2 = new byte[1];
+            OperationStatus status2 = Base64Url.DecodeFromChars(input2, destination2, out int consumed2, out int written2);
+            Assert.Equal(OperationStatus.Done, status2);
+            Assert.Equal(input2.Length, consumed2);
+            Assert.Equal(1, written2);
+            Assert.Equal(0xCC, destination2[0]);
+        }
+
+        [Fact]
+        public void DecodingWithEmbeddedWhiteSpaceIntoSmallDestination_ActualDestinationTooSmall()
+        {
+            // Tests DecodeWithWhiteSpaceBlockwiseWrapper path with actual destination too small.
+            // Input "A Q I D" (embedded whitespace) decodes to 3 bytes.
+            byte[] input = Encoding.UTF8.GetBytes("A Q I D");
+
+            byte[] destination1 = new byte[1];
+            OperationStatus status1 = Base64Url.DecodeFromUtf8(input, destination1, out _, out _);
+            Assert.Equal(OperationStatus.DestinationTooSmall, status1);
+
+            // With destination of 3 bytes, this should succeed.
+            byte[] destination3 = new byte[3];
+            OperationStatus status3 = Base64Url.DecodeFromUtf8(input, destination3, out int consumed3, out int written3);
+            Assert.Equal(OperationStatus.Done, status3);
+            Assert.Equal(input.Length, consumed3);
+            Assert.Equal(3, written3);
+            Assert.Equal(new byte[] { 1, 2, 3 }, destination3);
         }
     }
 }

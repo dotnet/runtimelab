@@ -1,0 +1,72 @@
+<Project>
+  <Import Project="$(MSBuildThisFileDirectory)..\src\wasm\browser\build\BrowserWasmApp.CoreCLR.Native.targets" />
+
+  <!-- AcquireEmscriptenSdk.targets/AcquireWasiSdk.targets only exist in-tree (they live next to this
+       file under eng/, not in the packaged workload). When this file is imported from the packaged
+       Microsoft.NET.Runtime.WebAssembly.Sdk (app-level relink), $(RepositoryEngineeringDir) is unset,
+       so skip these imports rather than failing the app build. -->
+  <Import Project="$(RepositoryEngineeringDir)AcquireEmscriptenSdk.targets"
+          Condition="'$(RepositoryEngineeringDir)' != '' and Exists('$(RepositoryEngineeringDir)AcquireEmscriptenSdk.targets')" />
+  <Import Project="$(RepositoryEngineeringDir)AcquireWasiSdk.targets"
+          Condition="'$(TargetsWasi)' == 'true' and '$(RepositoryEngineeringDir)' != '' and Exists('$(RepositoryEngineeringDir)AcquireWasiSdk.targets')" />
+
+  <!-- The runtime pack already includes ICU for app-level relinks. -->
+  <ItemGroup Condition="'$(IsBrowserWasmProject)' != 'true'">
+    <PackageReference Condition="'$(TargetsWasmArch)' == 'true'" Include="Microsoft.NETCore.Runtime.ICU.Transport" PrivateAssets="all" Version="$(MicrosoftNETCoreRuntimeICUTransportVersion)" GeneratePathProperty="true" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <_RuntimeVariant />
+    <_RuntimeVariant Condition="'$(WasmEnableThreads)' == 'true'">-threads</_RuntimeVariant>
+    <FeatureMultithreading Condition="('$(TargetsBrowser)' != 'true' and '$(TargetsWasi)' != 'true') or '$(WasmEnableThreads)' == 'true'">true</FeatureMultithreading>
+
+    <_IcuDir Condition="'$(PkgMicrosoft_NETCore_Runtime_ICU_Transport)' != '' and '$(TargetsWasmArch)' == 'true'">$(PkgMicrosoft_NETCore_Runtime_ICU_Transport)/runtimes/$(TargetOS)-$(TargetArchitecture)$(_RuntimeVariant)/native</_IcuDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+      <NativeCMakeArg Condition="'$(_IcuDir)' != ''" Include="-cmakeargs &quot;-DCMAKE_ICU_DIR=$(_IcuDir)&quot;" />
+      <NativeCMakeArg Include="-cmakeargs &quot;-DCLR_CMAKE_RUNTIME_CORECLR=1&quot;" />
+      <NativeCMakeArg Include="-cmakeargs &quot;-DCMAKE_PRODUCT_VERSION=$(ProductVersion)&quot;" />
+      <NativeCMakeArg Include="-cmakeargs &quot;-DCMAKE_CONTINUOUS_INTEGRATION_BUILD=$(ContinuousIntegrationBuild)&quot;" />
+      <NativeCMakeArg Include="-cmakeargs &quot;-DCMAKE_NET_CORE_APP_CURRENT_VERSION=$(NetCoreAppCurrentVersion)&quot;" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetsBrowser)' == 'true'">
+      <NativeCMakeArg Include="-cmakeargs &quot;-DGEN_PINVOKE=1&quot;" />
+      <NativeCMakeArg Include="-cmakeargs &quot;-DFEATURE_PERFTRACING_PAL_WS=1&quot;" />
+      <NativeCMakeArg Include="-cmakeargs &quot;-DFEATURE_PERFTRACING_DISABLE_PERFTRACING_LISTEN_PORTS=1&quot;" />
+      <NativeCMakeArg Include="-cmakeargs &quot;-DFEATURE_PERFTRACING_DISABLE_DEFAULT_LISTEN_PORT=1&quot;" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetsWasi)' == 'true'">
+      <NativeCMakeArg Include="-cmakeargs &quot;-DGEN_PINVOKE=1&quot;" />
+      <!-- WASI has no AF_UNIX sockets, so build the TCP flavor of the diagnostic
+           server PAL. Listen and connect ports stay disabled until a WASI
+           transport is validated; EventPipe works in-process only. -->
+      <NativeCMakeArg Include="-cmakeargs &quot;-DFEATURE_PERFTRACING_PAL_TCP=1&quot;" />
+      <NativeCMakeArg Include="-cmakeargs &quot;-DFEATURE_PERFTRACING_DISABLE_PERFTRACING_LISTEN_PORTS=1&quot;" />
+      <NativeCMakeArg Include="-cmakeargs &quot;-DFEATURE_PERFTRACING_DISABLE_DEFAULT_LISTEN_PORT=1&quot;" />
+      <NativeCMakeArg Include="-cmakeargs &quot;-DFEATURE_PERFTRACING_DISABLE_CONNECT_PORTS=1&quot;" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(FeatureMultithreading)' != 'true'">
+      <NativeCMakeArg Include="-cmakeargs &quot;-DFEATURE_PERFTRACING_DISABLE_THREADS=1&quot;" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(FeatureMultithreading)' == 'true'">
+      <NativeCMakeArg Include="-cmakeargs &quot;-DFEATURE_MULTITHREADING=1&quot;" />
+      <!-- TODO-WASM - https://github.com/dotnet/runtime/issues/68162
+        -pthread
+        -sPTHREAD_POOL_SIZE=0
+        -sPTHREAD_POOL_SIZE_STRICT=0
+        -Wno-pthreads-mem-growth
+      -->
+  </ItemGroup>
+
+  <Target Name="_NativeWasmGenerateEmccCMakeArgs"
+          Condition="'$(TargetsBrowser)' == 'true'"
+          AfterTargets="GenerateEmccExports">
+    <ItemGroup>
+      <NativeCMakeArg Include="-cmakeargs &quot;-DCMAKE_EMCC_EXPORTED_RUNTIME_METHODS=$(_EmccExportedRuntimeMethods)&quot;" />
+      <NativeCMakeArg Include="-cmakeargs &quot;-DCMAKE_EMCC_EXPORTED_FUNCTIONS=$(_EmccExportedFunctions)&quot;" />
+      <NativeCMakeArg Include="-cmakeargs &quot;-DCMAKE_EMCC_INCOMING_MODULE_JS_API=$(_EmccIncomingModuleJSAPIs)&quot;" />
+    </ItemGroup>
+  </Target>
+
+</Project>

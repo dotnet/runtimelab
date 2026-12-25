@@ -16,8 +16,9 @@ internal static partial class Interop
             DsRolePrimaryDomainInfoBasicEx = 4
         }
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Netapi32, StringMarshalling = StringMarshalling.Utf16)]
-        internal static partial int DsRoleGetPrimaryDomainInformation(
+        internal static unsafe partial int DsRoleGetPrimaryDomainInformation(
             string? lpServer,
             DSROLE_PRIMARY_DOMAIN_INFO_LEVEL InfoLevel,
             out IntPtr Buffer);

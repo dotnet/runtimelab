@@ -48,61 +48,6 @@ internal static class Utils
         => !File.Exists(inFile) || !File.Exists(outFile) ||
                 (File.GetLastWriteTimeUtc(inFile) > File.GetLastWriteTimeUtc(outFile));
 
-    public static (int exitCode, string output) RunShellCommand(
-                                        TaskLoggingHelper logger,
-                                        string command,
-                                        IDictionary<string, string> envVars,
-                                        string workingDir,
-                                        bool silent=false,
-                                        bool logStdErrAsMessage=false,
-                                        MessageImportance debugMessageImportance=MessageImportance.Low,
-                                        string? label=null)
-    {
-        string scriptFileName = CreateTemporaryBatchFile(command);
-        (string shell, string args) = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
-                                                    ? ("cmd", $"/c \"{scriptFileName}\"")
-                                                    : ("/bin/sh", $"\"{scriptFileName}\"");
-
-        string msgPrefix = label == null ? string.Empty : $"[{label}] ";
-        logger.LogMessage(debugMessageImportance, $"{msgPrefix}Running {command} via script {scriptFileName}:", msgPrefix);
-        logger.LogMessage(debugMessageImportance, File.ReadAllText(scriptFileName), msgPrefix);
-
-        return TryRunProcess(logger,
-                             shell,
-                             args,
-                             envVars,
-                             workingDir,
-                             silent: silent,
-                             logStdErrAsMessage: logStdErrAsMessage,
-                             label: label,
-                             debugMessageImportance: debugMessageImportance);
-
-        static string CreateTemporaryBatchFile(string command)
-        {
-            string extn = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? ".cmd" : ".sh";
-            string file = Path.Combine(Path.GetTempPath(), $"tmp{Guid.NewGuid():N}{extn}");
-
-            using StreamWriter sw = new(file);
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                // set encoding to UTF-8 -> full Unicode support is needed for usernames -
-                // `command` contains tmp dir path with the username
-                sw.WriteLine(@"%SystemRoot%\System32\chcp.com 65001>nul");
-                sw.WriteLine("setlocal");
-                sw.WriteLine("set errorlevel=dummy");
-                sw.WriteLine("set errorlevel=");
-            }
-            else
-            {
-                // Use sh rather than bash, as not all 'nix systems necessarily have Bash installed
-                sw.WriteLine("#!/bin/sh");
-            }
-
-            sw.WriteLine(command);
-            return file;
-        }
-    }
-
     public static string RunProcess(
         TaskLoggingHelper logger,
         string path,
@@ -138,7 +83,8 @@ internal static class Utils
         bool logStdErrAsMessage = false,
         MessageImportance debugMessageImportance=MessageImportance.High,
         string? label=null,
-        Action<Stream>? inputProvider = null)
+        Action<Stream>? inputProvider = null,
+        Encoding? outputEncoding = null)
     {
         string msgPrefix = label == null ? string.Empty : $"[{label}] ";
         logger.LogMessage(debugMessageImportance, $"{msgPrefix}Running: {path} {args}");
@@ -150,7 +96,11 @@ internal static class Utils
             CreateNoWindow = true,
             RedirectStandardError = true,
             RedirectStandardOutput = true,
-            RedirectStandardInput = inputProvider != null,
+            // Always redirect stdin so that, after the optional inputProvider runs, it can be closed to
+            // send EOF. This prevents a child process that reads stdin from blocking on inherited stdin.
+            RedirectStandardInput = true,
+            StandardOutputEncoding = outputEncoding,
+            StandardErrorEncoding = outputEncoding,
             Arguments = args,
         };
 
@@ -208,23 +158,97 @@ internal static class Utils
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
         inputProvider?.Invoke(process.StandardInput.BaseStream);
+        process.StandardInput.Close();
         process.WaitForExit();
 
         logger.LogMessage(debugMessageImportance, $"{msgPrefix}Exit code: {process.ExitCode}");
         return (process.ExitCode, outputBuilder.ToString().Trim('\r', '\n'));
     }
 
+    private static bool ContentEqual(string filePathA, string filePathB)
+    {
+        const int bufferSize = 8192;
+        using FileStream streamA = new(filePathA, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: bufferSize, FileOptions.SequentialScan);
+        using FileStream streamB = new(filePathB, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: bufferSize, FileOptions.SequentialScan);
+
+        if (streamA.Length != streamB.Length)
+            return false;
+
+        byte[] bufferA = new byte[bufferSize];
+        byte[] bufferB = new byte[bufferSize];
+
+        int readA = 0;
+        int readB = 0;
+        int consumedA = 0;
+        int consumedB = 0;
+
+        /*
+            Read both streams in parallel into rolling buffers, comparing overlapping bytes.
+            Advance the consumed amount by the overlap. Refill a buffer when the previous read is exhausted.
+            This keeps the comparison position in sync, even if the read amounts differ.
+         */
+
+        while (true)
+        {
+            if (consumedA == readA)
+            {
+                readA = streamA.Read(bufferA, 0, bufferSize);
+                consumedA = 0;
+            }
+
+            if (consumedB == readB)
+            {
+                readB = streamB.Read(bufferB, 0, bufferSize);
+                consumedB = 0;
+            }
+
+            if (readA == 0 && readB == 0)
+                return true;
+
+            if (readA == 0 || readB == 0)
+                return false;
+
+            int overlap = Math.Min(readA - consumedA, readB - consumedB);
+            if (!bufferA.AsSpan(consumedA, overlap).SequenceEqual(bufferB.AsSpan(consumedB, overlap)))
+                return false;
+
+            consumedA += overlap;
+            consumedB += overlap;
+        }
+    }
+
+#pragma warning disable  IDE0060 // Remove unused parameter
     public static bool CopyIfDifferent(string src, string dst, bool useHash)
+#pragma warning restore  IDE0060 // Remove unused parameter
     {
         if (!File.Exists(src))
             throw new ArgumentException($"Cannot find {src} file to copy", nameof(src));
 
-        bool areDifferent = !File.Exists(dst) ||
-                                (useHash && ComputeHash(src) != ComputeHash(dst)) ||
-                                (File.ReadAllText(src) != File.ReadAllText(dst));
-
+        bool areDifferent = !File.Exists(dst) || !ContentEqual(src, dst);
         if (areDifferent)
             File.Copy(src, dst, true);
+
+        return areDifferent;
+    }
+
+    public static bool MoveIfDifferent(string src, string dst)
+    {
+        if (!File.Exists(src))
+            throw new ArgumentException($"Cannot find {src} file to move", nameof(src));
+
+        bool areDifferent = !File.Exists(dst) || !ContentEqual(src, dst);
+        if (areDifferent)
+        {
+
+#if NET
+            File.Move(src, dst, true);
+#else
+            if (File.Exists(dst))
+                File.Delete(dst);
+
+            File.Move(src, dst);
+#endif
+        }
 
         return areDifferent;
     }
@@ -252,41 +276,24 @@ internal static class Utils
 
     private static byte[] ComputeHashFromStream(Stream stream, HashAlgorithmType algorithm)
     {
-        if (algorithm == HashAlgorithmType.SHA512)
+        using HashAlgorithm hash = algorithm switch
         {
-            using HashAlgorithm hashAlgorithm = SHA512.Create();
-            return hashAlgorithm.ComputeHash(stream);
-        }
-        else if (algorithm == HashAlgorithmType.SHA384)
-        {
-            using HashAlgorithm hashAlgorithm = SHA384.Create();
-            return hashAlgorithm.ComputeHash(stream);
-        }
-        else if (algorithm == HashAlgorithmType.SHA256)
-        {
-            using HashAlgorithm hashAlgorithm = SHA256.Create();
-            return hashAlgorithm.ComputeHash(stream);
-        }
-        else
-        {
-            throw new ArgumentException($"Unsupported hash algorithm: {algorithm}");
-        }
+            HashAlgorithmType.SHA512 => SHA512.Create(),
+            HashAlgorithmType.SHA384 => SHA384.Create(),
+            HashAlgorithmType.SHA256 => SHA256.Create(),
+            _ => throw new ArgumentException($"Unsupported hash algorithm: {algorithm}")
+        };
+        return hash.ComputeHash(stream);
     }
 
     private static string EncodeHash(byte[] data, HashEncodingType encoding)
     {
-        if (encoding == HashEncodingType.Base64)
+        return encoding switch
         {
-            return Convert.ToBase64String(data);
-        }
-        else if (encoding == HashEncodingType.Base64Safe)
-        {
-            return ToBase64SafeString(data);
-        }
-        else
-        {
-            throw new ArgumentException($"Unsupported hash encoding: {encoding}");
-        }
+            HashEncodingType.Base64 => Convert.ToBase64String(data),
+            HashEncodingType.Base64Safe => ToBase64SafeString(data),
+            _ => throw new ArgumentException($"Unsupported hash encoding: {encoding}")
+        };
     }
 
     public static string ComputeHash(string filepath)
@@ -415,7 +422,7 @@ internal static class Utils
         }
     }
 
-    // Keep synced with mono_fixup_symbol_name from src/mono/mono/metadata/native-library.c
+    // Keep in sync with FixupSymbolName in src/coreclr/tools/aot/ILCompiler.ReadyToRun/PortableCallHelpers/PInvokeTableGenerator.cs
     public static string FixupSymbolName(string name)
     {
         UTF8Encoding utf8 = new();

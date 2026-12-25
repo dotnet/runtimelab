@@ -12,6 +12,7 @@ using Internal.TypeSystem;
 using Internal.TypeSystem.Ecma;
 using Internal.CorConstants;
 using System.Diagnostics;
+using ILCompiler.ReadyToRun.TypeSystem;
 
 namespace ILCompiler.DependencyAnalysis.ReadyToRun
 {
@@ -52,21 +53,26 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
             _manifestMutableModule = mutableModule;
         }
 
-        public ModuleToken GetModuleTokenForType(EcmaType type, bool allowDynamicallyCreatedReference, bool throwIfNotFound = true)
+        public ModuleToken GetModuleTokenForType(TypeDesc type, bool allowDynamicallyCreatedReference, bool throwIfNotFound = true)
         {
-            if (_compilationModuleGroup.VersionsWithType(type))
-            {
-                return new ModuleToken(type.EcmaModule, (mdToken)MetadataTokens.GetToken(type.Handle));
-            }
-
             ModuleToken token;
-            if (_typeToRefTokens.TryGetValue(type, out token))
+            if (type is EcmaType ecmaType)
             {
-                return token;
+                // The global module type always has TypeDef token 0x02000001 (ECMA-335 II.22.37),
+                // so its token remains valid even outside the version bubble.
+                if (_compilationModuleGroup.VersionsWithType(ecmaType) || ecmaType.IsModuleType)
+                {
+                    return new ModuleToken(ecmaType.Module, (mdToken)MetadataTokens.GetToken(ecmaType.Handle));
+                }
+
+                if (_typeToRefTokens.TryGetValue(ecmaType, out token))
+                {
+                    return token;
+                }
             }
 
             // If the token was not lazily mapped, search the input compilation set for a type reference token
-            if (_compilationModuleGroup.TryGetModuleTokenForExternalType(type, out token))
+            if (!_compilationModuleGroup.VersionsWithType(type) && _compilationModuleGroup.TryGetModuleTokenForExternalType(type, out token))
             {
                 return token;
             }
@@ -97,7 +103,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
         {
             method = method.GetCanonMethodTarget(CanonicalFormKind.Specific);
 
-            if (method.GetTypicalMethodDefinition() is EcmaMethod ecmaMethod)
+            if (method.GetPrimaryMethodDesc().GetTypicalMethodDefinition() is EcmaMethod ecmaMethod)
             {
                 if (_compilationModuleGroup.VersionsWithMethodBody(ecmaMethod))
                 {
@@ -126,6 +132,37 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
             }
         }
 
+        public ModuleToken GetModuleTokenForField(FieldDesc field, bool allowDynamicallyCreatedReference, bool throwIfNotFound)
+        {
+            if (field.GetTypicalFieldDefinition() is EcmaField ecmaField)
+            {
+                if (_compilationModuleGroup.VersionsWithType(ecmaField.OwningType))
+                {
+                    return new ModuleToken(ecmaField.Module, ecmaField.Handle);
+                }
+
+                // If that didn't work, it may be in the manifest module used for version resilient cross module inlining
+                if (allowDynamicallyCreatedReference)
+                {
+                    var handle = _manifestMutableModule.TryGetExistingEntityHandle(ecmaField);
+                    if (handle.HasValue)
+                    {
+                        return new ModuleToken(_manifestMutableModule, handle.Value);
+                    }
+                }
+            }
+
+            // Reverse lookup failed
+            if (throwIfNotFound)
+            {
+                throw new NotImplementedException(field.ToString());
+            }
+            else
+            {
+                return default(ModuleToken);
+            }
+        }
+
         public void AddModuleTokenForMethod(MethodDesc method, ModuleToken token)
         {
             if (token.TokenType == CorTokenType.mdtMethodSpec)
@@ -146,7 +183,6 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
             if (token.TokenType == CorTokenType.mdtMethodDef)
             {
                 MethodDefinition methodDef = token.MetadataReader.GetMethodDefinition((MethodDefinitionHandle)token.Handle);
-                TokenResolverProvider rentedProvider = TokenResolverProvider.Rent(this, token.Module);
                 DecodeMethodSignatureToDiscoverUsedTypeTokens(methodDef.Signature, token);
             }
         }
@@ -178,7 +214,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
         {
             MetadataReader metadataReader = token.MetadataReader;
             TokenResolverProvider rentedProvider = TokenResolverProvider.Rent(this, token.Module);
-            SignatureDecoder<DummyTypeInfo, ModuleTokenResolver> sigDecoder = new (rentedProvider, metadataReader, this);
+            SignatureDecoder<DummyTypeInfo, ModuleTokenResolver> sigDecoder = new(rentedProvider, metadataReader, this);
             BlobReader signature = metadataReader.GetBlobReader(signatureHandle);
 
             SignatureHeader header = signature.ReadSignatureHeader();
@@ -188,10 +224,10 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                 throw new BadImageFormatException();
             }
 
-            int genericParameterCount = 0;
             if (header.IsGeneric)
             {
-                genericParameterCount = signature.ReadCompressedInteger();
+                // Skip the generic parameter count
+                _ = signature.ReadCompressedInteger();
             }
 
             int parameterCount = signature.ReadCompressedInteger();
@@ -245,7 +281,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
 
         // Add TypeSystemEntity -> ModuleToken mapping to a ConcurrentDictionary. Using CompareTo sort the token used, so it will
         // be consistent in all runs of the compiler
-        void SetModuleTokenForTypeSystemEntity<T>(ConcurrentDictionary<T, ModuleToken> dictionary, T tse, ModuleToken token)
+        private void SetModuleTokenForTypeSystemEntity<T>(ConcurrentDictionary<T, ModuleToken> dictionary, T tse, ModuleToken token)
         {
             // We can only use tokens from the manifest mutable module or from one of the modules that versions
             // with the current compilation. Any other module tokens may change while the code executes
@@ -297,6 +333,10 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
                     SetModuleTokenForTypeSystemEntity(_typeToRefTokens, ecmaType, token);
                 }
             }
+            else if (type.IsCanonicalDefinitionType(CanonicalFormKind.Specific))
+            {
+                return;
+            }
             else if (!specialTypeFound)
             {
                 throw new NotImplementedException(type.ToString());
@@ -305,6 +345,14 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
 
         public int GetModuleIndex(IEcmaModule module)
         {
+            int moduleIndex = _moduleIndexLookup(module);
+            if (moduleIndex != 0 && !(module is Internal.TypeSystem.Ecma.MutableModule))
+            {
+                if (!_compilationModuleGroup.VersionsWithModule((ModuleDesc)module))
+                {
+                    throw new InternalCompilerErrorException("Attempt to use token from a module not within the version bubble");
+                }
+            }
             return _moduleIndexLookup(module);
         }
 
@@ -314,16 +362,18 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
         /// a dummy class to clearly indicate what aspects of the resolver need
         /// changing if the propagation becomes necessary.
         /// </summary>
-        private class DummyTypeInfo
+        private sealed class DummyTypeInfo
         {
-            public static DummyTypeInfo Instance = new DummyTypeInfo(); 
+            public static readonly DummyTypeInfo Instance = new DummyTypeInfo();
+
+            private DummyTypeInfo() { }
         }
 
         private class TokenResolverProvider : ISignatureTypeProvider<DummyTypeInfo, ModuleTokenResolver>
         {
-            ModuleTokenResolver _resolver;
+            private ModuleTokenResolver _resolver;
 
-            IEcmaModule _contextModule;
+            private IEcmaModule _contextModule;
 
             [ThreadStatic]
             private static TokenResolverProvider _rentalObject;
@@ -430,4 +480,3 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
         }
     }
 }
-

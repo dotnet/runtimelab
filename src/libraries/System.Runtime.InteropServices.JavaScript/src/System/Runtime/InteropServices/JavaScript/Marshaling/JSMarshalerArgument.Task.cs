@@ -40,16 +40,18 @@ namespace System.Runtime.InteropServices.JavaScript
         /// <param name="value">The value to be marshaled.</param>
         public unsafe void ToManaged(out Task? value)
         {
-            // there is no nice way in JS how to check that JS promise is already resolved, to send MarshalerType.TaskRejected, MarshalerType.TaskResolved
-            if (slot.Type == MarshalerType.None)
+            // there is no nice way in JS how to check that JS promise is already resolved, to send MarshalerKind.TaskRejected, MarshalerKind.TaskResolved
+            if (slot.Kind == MarshalerKind.None)
             {
                 value = null;
                 return;
             }
             var ctx = ToManagedContext;
+#if FEATURE_WASM_MANAGED_THREADS
             lock (ctx)
+#endif
             {
-                PromiseHolder holder = ctx.GetPromiseHolder(slot.GCHandle);
+                PromiseHolder holder = ctx.GetPromiseHolder(slot.Value.GCHandle.Value);
                 TaskCompletionSource tcs = new TaskCompletionSource(holder, TaskCreationOptions.RunContinuationsAsynchronously);
                 ToManagedCallback callback = (JSMarshalerArgument* arguments_buffer) =>
                 {
@@ -63,7 +65,7 @@ namespace System.Runtime.InteropServices.JavaScript
                     }
                     ref JSMarshalerArgument arg_2 = ref arguments_buffer[3]; // set by caller when this is SetException call
                                                                              // arg_3 set by caller when this is SetResult call, un-used here
-                    if (arg_2.slot.Type != MarshalerType.None)
+                    if (arg_2.slot.Kind != MarshalerKind.None)
                     {
                         arg_2.ToManaged(out Exception? fail);
                         if (!tcs.TrySetException(fail!))
@@ -98,16 +100,18 @@ namespace System.Runtime.InteropServices.JavaScript
         /// <typeparam name="T">Type of marshaled result of the <see cref="Task"/>.</typeparam>
         public unsafe void ToManaged<T>(out Task<T>? value, ArgumentToManagedCallback<T> marshaler)
         {
-            // there is no nice way in JS how to check that JS promise is already resolved, to send MarshalerType.TaskRejected, MarshalerType.TaskResolved
-            if (slot.Type == MarshalerType.None)
+            // there is no nice way in JS how to check that JS promise is already resolved, to send MarshalerKind.TaskRejected, MarshalerKind.TaskResolved
+            if (slot.Kind == MarshalerKind.None)
             {
                 value = null;
                 return;
             }
             var ctx = ToManagedContext;
+#if FEATURE_WASM_MANAGED_THREADS
             lock (ctx)
+#endif
             {
-                var holder = ctx.GetPromiseHolder(slot.GCHandle);
+                var holder = ctx.GetPromiseHolder(slot.Value.GCHandle.Value);
                 TaskCompletionSource<T> tcs = new TaskCompletionSource<T>(holder, TaskCreationOptions.RunContinuationsAsynchronously);
                 ToManagedCallback callback = (JSMarshalerArgument* arguments_buffer) =>
                 {
@@ -122,7 +126,7 @@ namespace System.Runtime.InteropServices.JavaScript
 
                     ref JSMarshalerArgument arg_2 = ref arguments_buffer[3]; // set by caller when this is SetException call
                     ref JSMarshalerArgument arg_3 = ref arguments_buffer[4]; // set by caller when this is SetResult call
-                    if (arg_2.slot.Type != MarshalerType.None)
+                    if (arg_2.slot.Kind != MarshalerKind.None)
                     {
                         arg_2.ToManaged(out Exception? fail);
                         if (fail == null) throw new InvalidOperationException(SR.FailedToMarshalException);
@@ -134,7 +138,7 @@ namespace System.Runtime.InteropServices.JavaScript
                     else
                     {
                         marshaler(ref arg_3, out T result);
-                        if(!tcs.TrySetResult(result))
+                        if (!tcs.TrySetResult(result))
                         {
                             Environment.FailFast("Failed to set result to TaskCompletionSource (marshaler type is none)");
                         }
@@ -164,7 +168,7 @@ namespace System.Runtime.InteropServices.JavaScript
                 {
                     Environment.FailFast("Marshalling null return Task to JS is not supported in MT");
                 }
-                slot.Type = MarshalerType.None;
+                slot.Kind = MarshalerKind.None;
                 return;
             }
 
@@ -174,8 +178,8 @@ namespace System.Runtime.InteropServices.JavaScript
                 {
                     Exception ex = task.Exception;
                     ToJS(ex);
-                    slot.ElementType = slot.Type;
-                    slot.Type = MarshalerType.TaskRejected;
+                    slot.ElementKind = slot.Kind;
+                    slot.Kind = MarshalerKind.TaskRejected;
                     return;
                 }
                 else
@@ -183,31 +187,31 @@ namespace System.Runtime.InteropServices.JavaScript
                     if (GetTaskResultDynamic(task, out object? result))
                     {
                         ToJS(result);
-                        slot.ElementType = slot.Type;
+                        slot.ElementKind = slot.Kind;
                     }
                     else
                     {
-                        slot.ElementType = MarshalerType.Void;
+                        slot.ElementKind = MarshalerKind.Void;
                     }
-                    slot.Type = MarshalerType.TaskResolved;
+                    slot.Kind = MarshalerKind.TaskResolved;
                     return;
                 }
             }
 
 
-            if (slot.Type != MarshalerType.TaskPreCreated)
+            if (slot.Kind != MarshalerKind.TaskPreCreated)
             {
                 // this path should only happen when the Task is passed as argument of JSImport
-                slot.JSHandle = ctx.AllocJSVHandle();
-                slot.Type = MarshalerType.Task;
+                slot.Value.JSHandle.Value = ctx.AllocJSVHandle();
+                slot.Kind = MarshalerKind.Task;
             }
             else
             {
                 // this path should hit for return values from JSExport/call_entry_point
-                // promise and handle is pre-allocated in slot.JSHandle
+                // promise and handle is pre-allocated in slot.Value.JSHandle.Value
             }
 
-            var taskHolder = ctx.CreateCSOwnedProxy(slot.JSHandle);
+            var taskHolder = ctx.CreateCSOwnedProxy(slot.Value.JSHandle.Value);
 
 #if FEATURE_WASM_MANAGED_THREADS
             // AsyncTaskScheduler will make sure that the resolve message is always sent after this call is completed
@@ -260,7 +264,7 @@ namespace System.Runtime.InteropServices.JavaScript
                 {
                     Environment.FailFast("Marshalling null return Task to JS is not supported in MT");
                 }
-                slot.Type = MarshalerType.None;
+                slot.Kind = MarshalerKind.None;
                 return;
             }
             if (canMarshalTaskResultOnSameCall && task.IsCompleted)
@@ -269,31 +273,31 @@ namespace System.Runtime.InteropServices.JavaScript
                 {
                     Exception ex = task.Exception;
                     ToJS(ex);
-                    slot.ElementType = slot.Type;
-                    slot.Type = MarshalerType.TaskRejected;
+                    slot.ElementKind = slot.Kind;
+                    slot.Kind = MarshalerKind.TaskRejected;
                     return;
                 }
                 else
                 {
-                    slot.ElementType = MarshalerType.Void;
-                    slot.Type = MarshalerType.TaskResolved;
+                    slot.ElementKind = MarshalerKind.Void;
+                    slot.Kind = MarshalerKind.TaskResolved;
                     return;
                 }
             }
 
-            if (slot.Type != MarshalerType.TaskPreCreated)
+            if (slot.Kind != MarshalerKind.TaskPreCreated)
             {
                 // this path should only happen when the Task is passed as argument of JSImport
-                slot.JSHandle = ctx.AllocJSVHandle();
-                slot.Type = MarshalerType.Task;
+                slot.Value.JSHandle.Value = ctx.AllocJSVHandle();
+                slot.Kind = MarshalerKind.Task;
             }
             else
             {
                 // this path should hit for return values from JSExport/call_entry_point
-                // promise and handle is pre-allocated in slot.JSHandle
+                // promise and handle is pre-allocated in slot.Value.JSHandle.Value
             }
 
-            var taskHolder = ctx.CreateCSOwnedProxy(slot.JSHandle);
+            var taskHolder = ctx.CreateCSOwnedProxy(slot.Value.JSHandle.Value);
 
 #if FEATURE_WASM_MANAGED_THREADS
             // AsyncTaskScheduler will make sure that the resolve message is always sent after this call is completed
@@ -336,7 +340,7 @@ namespace System.Runtime.InteropServices.JavaScript
                 {
                     Environment.FailFast("Marshalling null return Task to JS is not supported in MT");
                 }
-                slot.Type = MarshalerType.None;
+                slot.Kind = MarshalerKind.None;
                 return;
             }
 
@@ -346,33 +350,33 @@ namespace System.Runtime.InteropServices.JavaScript
                 {
                     Exception ex = task.Exception;
                     ToJS(ex);
-                    slot.ElementType = slot.Type;
-                    slot.Type = MarshalerType.TaskRejected;
+                    slot.ElementKind = slot.Kind;
+                    slot.Kind = MarshalerKind.TaskRejected;
                     return;
                 }
                 else
                 {
                     T result = task.Result;
-                    ToJS(result);
-                    slot.ElementType = slot.Type;
-                    slot.Type = MarshalerType.TaskResolved;
+                    marshaler(ref this, result);
+                    slot.ElementKind = slot.Kind;
+                    slot.Kind = MarshalerKind.TaskResolved;
                     return;
                 }
             }
 
-            if (slot.Type != MarshalerType.TaskPreCreated)
+            if (slot.Kind != MarshalerKind.TaskPreCreated)
             {
                 // this path should only happen when the Task is passed as argument of JSImport
-                slot.JSHandle = ctx.AllocJSVHandle();
-                slot.Type = MarshalerType.Task;
+                slot.Value.JSHandle.Value = ctx.AllocJSVHandle();
+                slot.Kind = MarshalerKind.Task;
             }
             else
             {
                 // this path should hit for return values from JSExport/call_entry_point
-                // promise and handle is pre-allocated in slot.JSHandle
+                // promise and handle is pre-allocated in slot.Value.JSHandle.Value
             }
 
-            var taskHolder = ctx.CreateCSOwnedProxy(slot.JSHandle);
+            var taskHolder = ctx.CreateCSOwnedProxy(slot.Value.JSHandle.Value);
 
 #if FEATURE_WASM_MANAGED_THREADS
             // AsyncTaskScheduler will make sure that the resolve message is always sent after this call is completed
@@ -404,7 +408,7 @@ namespace System.Runtime.InteropServices.JavaScript
         // We can't marshal resolved/rejected/null Task.Result directly into current argument when this is marshaling return of JSExport across threads
         private bool CanMarshalTaskResultOnSameCall(JSProxyContext ctx)
         {
-            if (slot.Type != MarshalerType.TaskPreCreated)
+            if (slot.Kind != MarshalerKind.TaskPreCreated)
             {
                 // this means that we are not in the return value of JSExport
                 // we are marshaling parameter of JSImport
@@ -421,7 +425,7 @@ namespace System.Runtime.InteropServices.JavaScript
             }
 
             // Otherwise this is JSExport return value and we can't use the args buffer, because the args buffer arrived in async message and nobody is reading after this.
-            // In such case the JS side already pre-created the Promise and we have to use it, to resolve it in separate call via `mono_wasm_resolve_or_reject_promise_post`
+            // In such case the JS side already pre-created the Promise and we have to use it, to resolve it in separate call via `SystemInteropJS_ResolveOrRejectPromisePost`
             // there is JSVHandle in this arg
             return false;
         }
@@ -437,7 +441,7 @@ namespace System.Runtime.InteropServices.JavaScript
 
         private sealed record HolderAndMarshaler<T>(JSObject TaskHolder, ArgumentToJSCallback<T> Marshaler);
 
-        private static void RejectPromise(JSObject holder, Exception ex)
+        private static unsafe void RejectPromise(JSObject holder, Exception ex)
         {
             holder.AssertNotDisposed();
 
@@ -459,8 +463,8 @@ namespace System.Runtime.InteropServices.JavaScript
 #endif
 
             // should update existing promise
-            arg_handle.slot.Type = MarshalerType.TaskRejected;
-            arg_handle.slot.JSHandle = holder.JSHandle;
+            arg_handle.slot.Kind = MarshalerKind.TaskRejected;
+            arg_handle.slot.Value.JSHandle.Value = holder.JSHandle;
 
             // should fail it with exception
             arg_value.ToJS(ex);
@@ -472,7 +476,7 @@ namespace System.Runtime.InteropServices.JavaScript
             JSFunctionBinding.ResolveOrRejectPromise(holder.ProxyContext, args);
         }
 
-        private static void ResolveVoidPromise(JSObject holder)
+        private static unsafe void ResolveVoidPromise(JSObject holder)
         {
             holder.AssertNotDisposed();
 
@@ -494,10 +498,10 @@ namespace System.Runtime.InteropServices.JavaScript
 #endif
 
             // should update existing promise
-            arg_handle.slot.Type = MarshalerType.TaskResolved;
-            arg_handle.slot.JSHandle = holder.JSHandle;
+            arg_handle.slot.Kind = MarshalerKind.TaskResolved;
+            arg_handle.slot.Value.JSHandle.Value = holder.JSHandle;
 
-            arg_value.slot.Type = MarshalerType.Void;
+            arg_value.slot.Kind = MarshalerKind.Void;
 
             // we can free the JSHandle here and the holder.resolve_or_reject will do the rest
             holder.DisposeImpl(skipJsCleanup: true);
@@ -506,7 +510,7 @@ namespace System.Runtime.InteropServices.JavaScript
             JSFunctionBinding.ResolveOrRejectPromise(holder.ProxyContext, args);
         }
 
-        private static void ResolvePromise<T>(JSObject holder, T value, ArgumentToJSCallback<T> marshaler)
+        private static unsafe void ResolvePromise<T>(JSObject holder, T value, ArgumentToJSCallback<T> marshaler)
         {
             holder.AssertNotDisposed();
 
@@ -528,8 +532,8 @@ namespace System.Runtime.InteropServices.JavaScript
 #endif
 
             // should update existing promise
-            arg_handle.slot.Type = MarshalerType.TaskResolved;
-            arg_handle.slot.JSHandle = holder.JSHandle;
+            arg_handle.slot.Kind = MarshalerKind.TaskResolved;
+            arg_handle.slot.Value.JSHandle.Value = holder.JSHandle;
 
             // and resolve it with value
             marshaler(ref arg_value, value);

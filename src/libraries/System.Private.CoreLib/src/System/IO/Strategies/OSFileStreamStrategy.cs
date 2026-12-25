@@ -74,12 +74,17 @@ namespace System.IO.Strategies
 
         public sealed override bool CanWrite => !_fileHandle.IsClosed && (_access & FileAccess.Write) != 0;
 
-        public sealed override unsafe long Length => _fileHandle.GetFileLength();
+        public sealed override long Length => _fileHandle.GetFileLength();
 
         // in case of concurrent incomplete reads, there can be multiple threads trying to update the position
         // at the same time. That is why we are using Interlocked here.
         internal void OnIncompleteOperation(int expectedBytesTransferred, int actualBytesTransferred)
-            => Interlocked.Add(ref _filePosition, actualBytesTransferred - expectedBytesTransferred);
+        {
+            if (expectedBytesTransferred != actualBytesTransferred)
+            {
+                Interlocked.Add(ref _filePosition, actualBytesTransferred - expectedBytesTransferred);
+            }
+        }
 
         /// <summary>Gets or sets the position within the current stream</summary>
         public sealed override long Position
@@ -93,7 +98,7 @@ namespace System.IO.Strategies
         internal sealed override bool IsClosed => _fileHandle.IsClosed;
 
         // Flushing is the responsibility of BufferedFileStreamStrategy
-        internal sealed override SafeFileHandle SafeFileHandle
+        internal override SafeFileHandle SafeFileHandle
         {
             get
             {
@@ -114,7 +119,7 @@ namespace System.IO.Strategies
             if (_fileHandle != null && !_fileHandle.IsClosed)
             {
                 _fileHandle.ThreadPoolBinding?.Dispose();
-                _fileHandle.Dispose();
+                _fileHandle.DisposeAndCheckForError();
             }
 
             return ValueTask.CompletedTask;
@@ -126,7 +131,7 @@ namespace System.IO.Strategies
             if (disposing && _fileHandle != null && !_fileHandle.IsClosed)
             {
                 _fileHandle.ThreadPoolBinding?.Dispose();
-                _fileHandle.Dispose();
+                _fileHandle.DisposeAndCheckForError();
             }
         }
 
@@ -158,8 +163,8 @@ namespace System.IO.Strategies
             }
             else
             {
-                // keep throwing the same exception we did when seek was causing actual offset change
-                FileStreamHelpers.ThrowInvalidArgument(_fileHandle);
+                // keep throwing the same exception type we did when seek was causing actual offset change
+                throw new IOException(SR.IO_SeekBeforeBegin);
             }
 
             // Prevent users from overwriting data in a file that was opened in append mode.
@@ -184,7 +189,7 @@ namespace System.IO.Strategies
             SetLengthCore(value);
         }
 
-        protected unsafe void SetLengthCore(long value)
+        protected void SetLengthCore(long value)
         {
             Debug.Assert(value >= 0);
 
@@ -241,8 +246,7 @@ namespace System.IO.Strategies
                 ThrowHelper.ThrowNotSupportedException_UnwritableStream();
             }
 
-            RandomAccess.WriteAtOffset(_fileHandle, buffer, _filePosition);
-            _filePosition += buffer.Length;
+            RandomAccess.WriteAtOffset(_fileHandle, buffer, ref _filePosition);
         }
 
         public sealed override IAsyncResult BeginWrite(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state) =>

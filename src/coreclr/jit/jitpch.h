@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 #include <windows.h>
+#include <dn-safecrt.h>
+#include <minipal/intrinsics.h>
 #include <wchar.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -48,7 +50,6 @@ using std::min;
 #include "rationalize.h"
 #include "jitstd.h"
 #include "ssaconfig.h"
-#include "blockset.h"
 #include "bitvec.h"
 #include "inline.h"
 #include "objectalloc.h"

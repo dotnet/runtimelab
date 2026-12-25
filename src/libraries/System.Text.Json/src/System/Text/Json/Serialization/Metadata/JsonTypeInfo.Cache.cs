@@ -9,11 +9,6 @@ namespace System.Text.Json.Serialization.Metadata
 {
     public abstract partial class JsonTypeInfo
     {
-        /// <summary>
-        /// Cached typeof(object). It is faster to cache this than to call typeof(object) multiple times.
-        /// </summary>
-        internal static readonly Type ObjectType = typeof(object);
-
         // The number of parameters the deserialization constructor has. If this is not equal to ParameterCache.Count, this means
         // that not all parameters are bound to object properties, and an exception will be thrown if deserialization is attempted.
         internal int ParameterCount { get; private protected set; }
@@ -33,7 +28,7 @@ namespace System.Text.Json.Serialization.Metadata
             get
             {
                 Debug.Assert(IsConfigured);
-                return _parameterCache != null;
+                return _parameterCache is not null;
             }
         }
 
@@ -73,7 +68,6 @@ namespace System.Text.Json.Serialization.Metadata
         /// <summary>
         /// Defines the core property lookup logic for a given unescaped UTF-8 encoded property name.
         /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal JsonPropertyInfo? GetProperty(ReadOnlySpan<byte> propertyName, ref ReadStackFrame frame, out byte[] utf8PropertyName)
         {
             Debug.Assert(IsConfigured);
@@ -159,7 +153,8 @@ namespace System.Text.Json.Serialization.Metadata
             // inclusion to the UTF-8 cache once deserialization is complete.
 
             ref PropertyRefCacheBuilder? cacheBuilder = ref frame.PropertyRefCacheBuilder;
-            if ((cacheBuilder?.TotalCount ?? utf8PropertyCache.Length) < PropertyRefCacheBuilder.MaxCapacity)
+            if ((info is not null || propertyName.Length <= PropertyRefCacheBuilder.MaxUnmappedPropertyNameLength) &&
+                (cacheBuilder?.TotalCount ?? utf8PropertyCache.Length) < PropertyRefCacheBuilder.MaxCapacity)
             {
                 (cacheBuilder ??= new(utf8PropertyCache)).TryAdd(new(key, info, utf8PropertyName));
             }
@@ -182,7 +177,7 @@ namespace System.Text.Json.Serialization.Metadata
             {
                 PropertyRef[] newCache = cacheBuilder.ToArray();
                 Debug.Assert(newCache.Length <= PropertyRefCacheBuilder.MaxCapacity);
-                _utf8PropertyCache = cacheBuilder.ToArray();
+                _utf8PropertyCache = newCache;
             }
 
             frame.PropertyRefCacheBuilder = null;

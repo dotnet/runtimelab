@@ -27,14 +27,12 @@ namespace System.Reflection.Emit.Tests
 
             // Ignores any CallingConventions, sets to CallingConventions.Standard
             yield return new object[] { MethodAttributes.Public, new Type[0], CallingConventions.Any };
-            yield return new object[] { MethodAttributes.Public, new Type[0], CallingConventions.ExplicitThis };
             yield return new object[] { MethodAttributes.Public, new Type[0], CallingConventions.HasThis };
             yield return new object[] { MethodAttributes.Public, new Type[0], CallingConventions.Standard };
             yield return new object[] { MethodAttributes.Public, new Type[0], CallingConventions.VarArgs };
         }
 
         [Theory]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/2389", TestRuntimes.Mono)]
         [MemberData(nameof(TestData))]
         public void DefineConstructor(MethodAttributes attributes, Type[] parameterTypes, CallingConventions callingConvention)
         {
@@ -64,7 +62,6 @@ namespace System.Reflection.Emit.Tests
         }
 
         [Theory]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/2389", TestRuntimes.Mono)]
         [MemberData(nameof(TestData))]
         public void DefineConstructor_NullRequiredAndOptionalCustomModifiers(MethodAttributes attributes, Type[] parameterTypes, CallingConventions callingConvention)
         {
@@ -115,14 +112,6 @@ namespace System.Reflection.Emit.Tests
             Assert.Throws<InvalidOperationException>(() => type.DefineConstructor(MethodAttributes.Public, CallingConventions.Standard, new Type[0]));
         }
 
-        [Fact]
-        public void DefineConstructor_ConstructorNotCreated_ThrowsInvalidOperationExceptionOnCreation()
-        {
-            TypeBuilder type = Helpers.DynamicType(TypeAttributes.Public);
-            type.DefineConstructor(MethodAttributes.Public, CallingConventions.Standard, new Type[0]);
-            Assert.Throws<InvalidOperationException>(() => type.CreateTypeInfo());
-        }
-
         [Theory]
         [InlineData(CallingConventions.Any)]
         [InlineData(CallingConventions.VarArgs)]
@@ -134,6 +123,22 @@ namespace System.Reflection.Emit.Tests
             ConstructorBuilder constructor = type.DefineConstructor(MethodAttributes.Static, conventions, new Type[0]);
             constructor.GetILGenerator().Emit(OpCodes.Ret);
 
+            Assert.Throws<TypeLoadException>(() => type.CreateTypeInfo());
+        }
+
+        [Fact]
+        public void DefineConstructor_ExplicitThisCallingConventionsForInstanceMethod_ThrowsTypeLoadExceptionOnCreation()
+        {
+            TypeBuilder type = Helpers.DynamicType(TypeAttributes.Public);
+
+            ConstructorBuilder constructor = type.DefineConstructor(
+                MethodAttributes.Public,
+                CallingConventions.HasThis | CallingConventions.ExplicitThis,
+                new Type[0]);
+
+            constructor.GetILGenerator().Emit(OpCodes.Ret);
+
+            // ExplicitThis is not valid on definitions; it is only used when calling.
             Assert.Throws<TypeLoadException>(() => type.CreateTypeInfo());
         }
 

@@ -9,6 +9,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using Xunit;
+using TestLibrary;
 
 public class Test_vsw529206ModuleCctor
 {

@@ -3,6 +3,7 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Diagnostics;
 using Xunit;
+using TestLibrary;
 
 public class Program 
 {

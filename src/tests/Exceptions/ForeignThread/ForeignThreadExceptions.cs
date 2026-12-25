@@ -3,7 +3,9 @@
 
 using System;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using Xunit;
+using TestLibrary;
 
 public delegate void MyCallback();
 
@@ -14,6 +16,14 @@ public class ForeignThreadExceptionsTest
 
     [DllImport("ForeignThreadExceptionsNative")]
     public static extern void InvokeCallbackOnNewThread(MyCallback callback);
+
+    [DllImport("ForeignThreadExceptionsNative")]
+    [SupportedOSPlatform("windows")]
+    public static extern void InvokeCallbackAndCatchTwiceOnNewThread(MyCallback callback);
+
+    [DllImport("ForeignThreadExceptionsNative")]
+    [SupportedOSPlatform("windows")]
+    public static extern void ThrowException();
 
     public static void MethodThatThrows()
     {
@@ -56,9 +66,31 @@ public class ForeignThreadExceptionsTest
                 Console.WriteLine("Caught hardware exception in a delegate called through Reverse PInvoke on a foreign thread.");
             }
         });
-    }
 
-    [Fact]
+        if (OperatingSystem.IsWindows() && !TestLibrary.Utilities.IsNativeAot)
+        {
+            InvokeCallbackAndCatchTwiceOnNewThread(() => {
+                throw new Exception("Exception unhandled in any managed code");
+            });
+
+            int finallyCallsCount = 0;
+            InvokeCallbackAndCatchTwiceOnNewThread(() => {
+                try
+                {
+                    // Throw native exception that is not handled in any managed code
+                    ThrowException();
+                }
+                finally
+                {
+                    finallyCallsCount++;
+                }
+            });
+
+            Assert.Equal(2, finallyCallsCount);
+        }
+    }
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/64127", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
+    [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsDynamicEntrypointSupported), nameof(PlatformDetection.IsMultithreadingSupported))]
     public static int TestEntryPoint()
     {
         try

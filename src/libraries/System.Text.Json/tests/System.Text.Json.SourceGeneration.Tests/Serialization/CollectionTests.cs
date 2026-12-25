@@ -1,4 +1,4 @@
-﻿// Licensed to the .NET Foundation under one or more agreements.
+// Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Collections;
@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
+using System.Linq;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Tests;
@@ -41,7 +42,7 @@ namespace System.Text.Json.SourceGeneration.Tests
         [Fact]
         public async Task DeserializeAsyncEnumerable()
         {
-            using var stream = new Utf8MemoryStream(@"[null, {}, { ""Field1"" : 42, ""Field2"" : ""str"", ""Field3"" : true }]");
+            using var stream = new Utf8MemoryStream("""[null, {}, { "Field1" : 42, "Field2" : "str", "Field3" : true }]""");
             var expected = new AsyncEnumerableElement[] { null, new(default, default, default), new(42, "str", true) };
             List<AsyncEnumerableElement> actual = await JsonSerializer.DeserializeAsyncEnumerable(stream, CollectionTestsContext_Metadata.Default.AsyncEnumerableElement).ToListAsync();
             Assert.Equal(expected, actual);
@@ -66,6 +67,10 @@ namespace System.Text.Json.SourceGeneration.Tests
         [JsonSerializable(typeof(ImmutableDictionary<string, string>))]
         [JsonSerializable(typeof(IImmutableDictionary<string, string>))]
         [JsonSerializable(typeof(ImmutableSortedDictionary<string, string>))]
+        [JsonSerializable(typeof(ImmutableSortedDictionary<ComparisonKey, int>))]
+        [JsonSerializable(typeof(Dictionary<string, ImmutableSortedDictionary<ComparisonKey, int[]>>))]
+        [JsonSerializable(typeof(ImmutableDictionary<Uri, int>))]
+        [JsonSerializable(typeof(IImmutableDictionary<Uri, int>))]
         [JsonSerializable(typeof(Hashtable))]
         [JsonSerializable(typeof(SortedList))]
         [JsonSerializable(typeof(WrapperForIDictionary))]
@@ -120,6 +125,7 @@ namespace System.Text.Json.SourceGeneration.Tests
         [JsonSerializable(typeof(ClassWithDictionaryAndProperty_DictionaryLast))]
         [JsonSerializable(typeof(SimpleClassWithDictionaries))]
         [JsonSerializable(typeof(DictionaryThatOnlyImplementsIDictionaryOfStringTValue<int>))]
+        [JsonSerializable(typeof(DictionaryThatOnlyImplementsIDictionaryOfStringTValue<string>))]
         [JsonSerializable(typeof(DictionaryThatOnlyImplementsIDictionaryOfStringTValue<Poco>))]
         [JsonSerializable(typeof(DictionaryThatOnlyImplementsIDictionaryOfStringPoco))]
         [JsonSerializable(typeof(DictionaryThatHasIncompatibleEnumerator))]
@@ -202,6 +208,19 @@ namespace System.Text.Json.SourceGeneration.Tests
         [JsonSerializable(typeof(ISet<int[]>))]
         [JsonSerializable(typeof(ISet<int>[]), TypeInfoPropertyName = "ArrayOfIntISet")]
         [JsonSerializable(typeof(ISet<int>))]
+
+#if NET
+        [JsonSerializable(typeof(IReadOnlySet<IReadOnlySet<int>>))]
+        [JsonSerializable(typeof(GenericIReadOnlySetWrapper<StringIReadOnlySetWrapper>))]
+        [JsonSerializable(typeof(GenericStructIReadOnlySetWrapper<int>))]
+        [JsonSerializable(typeof(GenericStructIReadOnlySetWrapper<int>?))]
+        [JsonSerializable(typeof(IReadOnlySet<HashSet<int>>))]
+        [JsonSerializable(typeof(HashSet<IReadOnlySet<int>>))]
+        [JsonSerializable(typeof(IReadOnlySet<int[]>))]
+        [JsonSerializable(typeof(IReadOnlySet<int>[]), TypeInfoPropertyName = "ArrayOfIntIReadOnlySet")]
+        [JsonSerializable(typeof(IReadOnlySet<int>))]
+#endif
+
         [JsonSerializable(typeof(Stack<Stack<int>>))]
         [JsonSerializable(typeof(GenericStackWrapper<StringStackWrapper>))]
         [JsonSerializable(typeof(Stack<int[]>))]
@@ -385,6 +404,10 @@ namespace System.Text.Json.SourceGeneration.Tests
         [JsonSerializable(typeof(SimpleTestClassWithStringIReadOnlyCollectionWrapper))]
         [JsonSerializable(typeof(SimpleTestClassWithStringIReadOnlyListWrapper))]
         [JsonSerializable(typeof(SimpleTestClassWithStringToStringIReadOnlyDictionaryWrapper))]
+#if NET
+        [JsonSerializable(typeof(SimpleTestClassWithStringIReadOnlySetWrapper))]
+        [JsonSerializable(typeof(WrapperForIReadOnlySetOfT<string>))]
+#endif
         [JsonSerializable(typeof(Dictionary<string, int?>))]
         [JsonSerializable(typeof(Dictionary<ETestEnum, ETestEnum>))]
         [JsonSerializable(typeof(ClassWithEnumProperties))]
@@ -399,6 +422,12 @@ namespace System.Text.Json.SourceGeneration.Tests
         [JsonSerializable(typeof(GenericIListWrapperInternalConstructor<string>))]
         [JsonSerializable(typeof(GenericISetWrapperPrivateConstructor<string>))]
         [JsonSerializable(typeof(GenericISetWrapperInternalConstructor<string>))]
+
+#if NET
+        [JsonSerializable(typeof(GenericIReadOnlySetWrapperPrivateConstructor<string>))]
+        [JsonSerializable(typeof(GenericIReadOnlySetWrapperInternalConstructor<string>))]
+#endif
+
         [JsonSerializable(typeof(GenericIDictionaryWrapperPrivateConstructor<string, string>))]
         [JsonSerializable(typeof(GenericIDictionaryWrapperInternalConstructor<string, string>))]
         [JsonSerializable(typeof(StringToStringIReadOnlyDictionaryWrapperPrivateConstructor))]
@@ -450,6 +479,7 @@ namespace System.Text.Json.SourceGeneration.Tests
         [JsonSerializable(typeof(KeyValuePair<string, KeyValuePair<string, string>>))]
         [JsonSerializable(typeof(KeyValuePair<string, KeyValuePair<string, object>>))]
         [JsonSerializable(typeof(KeyValuePair<string, KeyValuePair<string, SimpleClassWithKeyValuePairs>>))]
+        [JsonSerializable(typeof(SelfCancellingEnumerable))]
         [JsonSerializable(typeof(SimpleClassWithKeyValuePairs))]
         [JsonSerializable(typeof(KeyNameNullPolicy))]
         [JsonSerializable(typeof(ValueNameNullPolicy))]
@@ -458,11 +488,23 @@ namespace System.Text.Json.SourceGeneration.Tests
         [JsonSerializable(typeof(StackWrapper))]
         [JsonSerializable(typeof(ClassWithRecursiveCollectionTypes))]
         [JsonSerializable(typeof(MemoryOfTClass<byte>))]
+        [JsonSerializable(typeof(ReadOnlyMemory<string>))]
+        [JsonSerializable(typeof(Memory<string>))]
         [JsonSerializable(typeof(ReadOnlyMemoryOfTClass<byte>))]
         [JsonSerializable(typeof(MemoryOfTClass<int>))]
         [JsonSerializable(typeof(ReadOnlyMemoryOfTClass<int>))]
         [JsonSerializable(typeof(MemoryOfTClass<EmptyClass>))]
         [JsonSerializable(typeof(ReadOnlyMemoryOfTClass<EmptyClass>))]
+        [JsonSerializable(typeof(Dictionary<int, string>))]
+        [JsonSerializable(typeof(SortedDictionary<int, string>))]
+        [JsonSerializable(typeof(SortedList<int, string>))]
+        [JsonSerializable(typeof(IDictionary<int, string>))]
+        [JsonSerializable(typeof(IReadOnlyDictionary<int, string>))]
+        [JsonSerializable(typeof(ImmutableDictionary<int, string>))]
+        [JsonSerializable(typeof(IImmutableDictionary<int, string>))]
+        [JsonSerializable(typeof(ImmutableSortedDictionary<int, string>))]
+        [JsonSerializable(typeof(ConcurrentDictionary<int, string>))]
+        [JsonSerializable(typeof(GenericIDictionaryWrapper<int, string>))]
         internal sealed partial class CollectionTestsContext_Metadata : JsonSerializerContext
         {
         }
@@ -493,6 +535,10 @@ namespace System.Text.Json.SourceGeneration.Tests
         [JsonSerializable(typeof(ImmutableDictionary<string, string>))]
         [JsonSerializable(typeof(IImmutableDictionary<string, string>))]
         [JsonSerializable(typeof(ImmutableSortedDictionary<string, string>))]
+        [JsonSerializable(typeof(ImmutableSortedDictionary<ComparisonKey, int>))]
+        [JsonSerializable(typeof(Dictionary<string, ImmutableSortedDictionary<ComparisonKey, int[]>>))]
+        [JsonSerializable(typeof(ImmutableDictionary<Uri, int>))]
+        [JsonSerializable(typeof(IImmutableDictionary<Uri, int>))]
         [JsonSerializable(typeof(Hashtable))]
         [JsonSerializable(typeof(SortedList))]
         [JsonSerializable(typeof(WrapperForIDictionary))]
@@ -547,6 +593,7 @@ namespace System.Text.Json.SourceGeneration.Tests
         [JsonSerializable(typeof(ClassWithDictionaryAndProperty_DictionaryLast))]
         [JsonSerializable(typeof(SimpleClassWithDictionaries))]
         [JsonSerializable(typeof(DictionaryThatOnlyImplementsIDictionaryOfStringTValue<int>))]
+        [JsonSerializable(typeof(DictionaryThatOnlyImplementsIDictionaryOfStringTValue<string>))]
         [JsonSerializable(typeof(DictionaryThatOnlyImplementsIDictionaryOfStringTValue<Poco>))]
         [JsonSerializable(typeof(DictionaryThatOnlyImplementsIDictionaryOfStringPoco))]
         [JsonSerializable(typeof(DictionaryThatHasIncompatibleEnumerator))]
@@ -629,6 +676,19 @@ namespace System.Text.Json.SourceGeneration.Tests
         [JsonSerializable(typeof(ISet<int[]>))]
         [JsonSerializable(typeof(ISet<int>[]), TypeInfoPropertyName = "ArrayOfIntISet")]
         [JsonSerializable(typeof(ISet<int>))]
+
+#if NET
+        [JsonSerializable(typeof(IReadOnlySet<IReadOnlySet<int>>))]
+        [JsonSerializable(typeof(GenericIReadOnlySetWrapper<StringIReadOnlySetWrapper>))]
+        [JsonSerializable(typeof(GenericStructIReadOnlySetWrapper<int>))]
+        [JsonSerializable(typeof(GenericStructIReadOnlySetWrapper<int>?))]
+        [JsonSerializable(typeof(IReadOnlySet<HashSet<int>>))]
+        [JsonSerializable(typeof(HashSet<IReadOnlySet<int>>))]
+        [JsonSerializable(typeof(IReadOnlySet<int[]>))]
+        [JsonSerializable(typeof(IReadOnlySet<int>[]), TypeInfoPropertyName = "ArrayOfIntIReadOnlySet")]
+        [JsonSerializable(typeof(IReadOnlySet<int>))]
+#endif
+
         [JsonSerializable(typeof(Stack<Stack<int>>))]
         [JsonSerializable(typeof(GenericStackWrapper<StringStackWrapper>))]
         [JsonSerializable(typeof(Stack<int[]>))]
@@ -797,6 +857,10 @@ namespace System.Text.Json.SourceGeneration.Tests
         [JsonSerializable(typeof(SimpleTestClassWithStringIReadOnlyCollectionWrapper))]
         [JsonSerializable(typeof(SimpleTestClassWithStringIReadOnlyListWrapper))]
         [JsonSerializable(typeof(SimpleTestClassWithStringToStringIReadOnlyDictionaryWrapper))]
+#if NET
+        [JsonSerializable(typeof(SimpleTestClassWithStringIReadOnlySetWrapper))]
+        [JsonSerializable(typeof(WrapperForIReadOnlySetOfT<string>))]
+#endif
         [JsonSerializable(typeof(Dictionary<string, int?>))]
         [JsonSerializable(typeof(Dictionary<ETestEnum, ETestEnum>))]
         [JsonSerializable(typeof(ClassWithEnumProperties))]
@@ -862,6 +926,7 @@ namespace System.Text.Json.SourceGeneration.Tests
         [JsonSerializable(typeof(KeyValuePair<string, KeyValuePair<string, string>>))]
         [JsonSerializable(typeof(KeyValuePair<string, KeyValuePair<string, object>>))]
         [JsonSerializable(typeof(KeyValuePair<string, KeyValuePair<string, SimpleClassWithKeyValuePairs>>))]
+        [JsonSerializable(typeof(SelfCancellingEnumerable))]
         [JsonSerializable(typeof(SimpleClassWithKeyValuePairs))]
         [JsonSerializable(typeof(KeyNameNullPolicy))]
         [JsonSerializable(typeof(ValueNameNullPolicy))]
@@ -870,11 +935,23 @@ namespace System.Text.Json.SourceGeneration.Tests
         [JsonSerializable(typeof(StackWrapper))]
         [JsonSerializable(typeof(ClassWithRecursiveCollectionTypes))]
         [JsonSerializable(typeof(MemoryOfTClass<byte>))]
+        [JsonSerializable(typeof(ReadOnlyMemory<string>))]
+        [JsonSerializable(typeof(Memory<string>))]
         [JsonSerializable(typeof(ReadOnlyMemoryOfTClass<byte>))]
         [JsonSerializable(typeof(MemoryOfTClass<int>))]
         [JsonSerializable(typeof(ReadOnlyMemoryOfTClass<int>))]
         [JsonSerializable(typeof(MemoryOfTClass<EmptyClass>))]
         [JsonSerializable(typeof(ReadOnlyMemoryOfTClass<EmptyClass>))]
+        [JsonSerializable(typeof(Dictionary<int, string>))]
+        [JsonSerializable(typeof(SortedDictionary<int, string>))]
+        [JsonSerializable(typeof(SortedList<int, string>))]
+        [JsonSerializable(typeof(IDictionary<int, string>))]
+        [JsonSerializable(typeof(IReadOnlyDictionary<int, string>))]
+        [JsonSerializable(typeof(ImmutableDictionary<int, string>))]
+        [JsonSerializable(typeof(IImmutableDictionary<int, string>))]
+        [JsonSerializable(typeof(ImmutableSortedDictionary<int, string>))]
+        [JsonSerializable(typeof(ConcurrentDictionary<int, string>))]
+        [JsonSerializable(typeof(GenericIDictionaryWrapper<int, string>))]
         internal sealed partial class CollectionTestsContext_Default : JsonSerializerContext
         {
         }

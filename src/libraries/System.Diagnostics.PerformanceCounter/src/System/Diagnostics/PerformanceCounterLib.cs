@@ -44,9 +44,9 @@ namespace System.Diagnostics
         private const string LanguageKeyword = "language";
         private const string DllName = "netfxperf.dll";
 
-        private static volatile string s_computerName;
-        private static volatile string s_iniFilePath;
-        private static volatile string s_symbolFilePath;
+        private static string s_computerName;
+        private static string s_iniFilePath;
+        private static string s_symbolFilePath;
 
         private static CultureInfo? s_englishCulture;
 
@@ -55,7 +55,7 @@ namespace System.Diagnostics
         private readonly string _perfLcid;
 
 
-        private static volatile Hashtable s_libraryTable;
+        private static Hashtable s_libraryTable;
         private Hashtable _customCategoryTable;
         private Hashtable _categoryTable;
         private Hashtable _nameTable;
@@ -120,15 +120,7 @@ namespace System.Diagnostics
             }
         }
 
-#if !NET
-        internal static T Read<T>(ReadOnlySpan<byte> span) where T : struct
-            => System.Runtime.InteropServices.MemoryMarshal.Read<T>(span);
-
-        internal static ref readonly T AsRef<T>(ReadOnlySpan<byte> span) where T : struct
-            => ref System.Runtime.InteropServices.MemoryMarshal.Cast<byte, T>(span)[0];
-#endif
-
-        private Hashtable CategoryTable
+        internal Hashtable CategoryTable
         {
             get
             {
@@ -140,57 +132,69 @@ namespace System.Diagnostics
                         {
                             ReadOnlySpan<byte> data = GetPerformanceData("Global");
 
-                            ref readonly PERF_DATA_BLOCK dataBlock = ref MemoryMarshal.AsRef<PERF_DATA_BLOCK>(data);
-                            int pos = dataBlock.HeaderLength;
-
-                            int numPerfObjects = dataBlock.NumObjectTypes;
 
                             // on some machines MSMQ claims to have 4 categories, even though it only has 2.
                             // This causes us to walk past the end of our data, potentially crashing or reading
                             // data we shouldn't.  We use dataBlock.TotalByteLength to make sure we don't go past the end
                             // of the perf data.
-                            Hashtable tempCategoryTable = new Hashtable(numPerfObjects, StringComparer.OrdinalIgnoreCase);
-                            for (int index = 0; index < numPerfObjects && pos < dataBlock.TotalByteLength; index++)
+                            Hashtable tempCategoryTable;
+                            // SAFETY: To be audited
+                            unsafe
                             {
-                                ref readonly PERF_OBJECT_TYPE perfObject = ref MemoryMarshal.AsRef<PERF_OBJECT_TYPE>(data.Slice(pos));
+                                ref readonly PERF_DATA_BLOCK dataBlock = ref MemoryMarshal.AsRef<PERF_DATA_BLOCK>(data);
+                                dataBlock.Validate(data.Length);
 
-                                CategoryEntry newCategoryEntry = new CategoryEntry(in perfObject);
-                                int nextPos = pos + perfObject.TotalByteLength;
-                                pos += perfObject.HeaderLength;
+                                int pos = dataBlock.HeaderLength;
 
-                                int index3 = 0;
-                                int previousCounterIndex = -1;
-                                //Need to filter out counters that are repeated, some providers might
-                                //return several adjacent copies of the same counter.
-                                for (int index2 = 0; index2 < newCategoryEntry.CounterIndexes.Length; ++index2)
+                                int numPerfObjects = dataBlock.NumObjectTypes;
+                                tempCategoryTable = new Hashtable(numPerfObjects, StringComparer.OrdinalIgnoreCase);
+                                for (int index = 0; index < numPerfObjects && pos < dataBlock.TotalByteLength; index++)
                                 {
-                                    ref readonly PERF_COUNTER_DEFINITION perfCounter = ref MemoryMarshal.AsRef<PERF_COUNTER_DEFINITION>(data.Slice(pos));
-                                    if (perfCounter.CounterNameTitleIndex != previousCounterIndex)
+                                    ReadOnlySpan<byte> dataSpan = data.Slice(pos);
+                                    ref readonly PERF_OBJECT_TYPE perfObject = ref MemoryMarshal.AsRef<PERF_OBJECT_TYPE>(dataSpan);
+                                    perfObject.Validate(dataSpan.Length);
+
+                                    CategoryEntry newCategoryEntry = new CategoryEntry(in perfObject);
+                                    int nextPos = pos + perfObject.TotalByteLength;
+                                    pos += perfObject.HeaderLength;
+
+                                    int index3 = 0;
+                                    int previousCounterIndex = -1;
+                                    //Need to filter out counters that are repeated, some providers might
+                                    //return several adjacent copies of the same counter.
+                                    for (int index2 = 0; index2 < newCategoryEntry.CounterIndexes.Length; ++index2)
                                     {
-                                        newCategoryEntry.CounterIndexes[index3] = perfCounter.CounterNameTitleIndex;
-                                        newCategoryEntry.HelpIndexes[index3] = perfCounter.CounterHelpTitleIndex;
-                                        previousCounterIndex = perfCounter.CounterNameTitleIndex;
-                                        ++index3;
+                                        dataSpan = data.Slice(pos);
+                                        ref readonly PERF_COUNTER_DEFINITION perfCounter = ref MemoryMarshal.AsRef<PERF_COUNTER_DEFINITION>(dataSpan);
+                                        perfCounter.Validate(dataSpan.Length);
+
+                                        if (perfCounter.CounterNameTitleIndex != previousCounterIndex)
+                                        {
+                                            newCategoryEntry.CounterIndexes[index3] = perfCounter.CounterNameTitleIndex;
+                                            newCategoryEntry.HelpIndexes[index3] = perfCounter.CounterHelpTitleIndex;
+                                            previousCounterIndex = perfCounter.CounterNameTitleIndex;
+                                            ++index3;
+                                        }
+                                        pos += perfCounter.ByteLength;
                                     }
-                                    pos += perfCounter.ByteLength;
+
+                                    //Lets adjust the entry counter arrays in case there were repeated copies
+                                    if (index3 < newCategoryEntry.CounterIndexes.Length)
+                                    {
+                                        int[] adjustedCounterIndexes = new int[index3];
+                                        int[] adjustedHelpIndexes = new int[index3];
+                                        Array.Copy(newCategoryEntry.CounterIndexes, adjustedCounterIndexes, index3);
+                                        Array.Copy(newCategoryEntry.HelpIndexes, adjustedHelpIndexes, index3);
+                                        newCategoryEntry.CounterIndexes = adjustedCounterIndexes;
+                                        newCategoryEntry.HelpIndexes = adjustedHelpIndexes;
+                                    }
+
+                                    string categoryName = (string)NameTable[newCategoryEntry.NameIndex];
+                                    if (categoryName != null)
+                                        tempCategoryTable[categoryName] = newCategoryEntry;
+
+                                    pos = nextPos;
                                 }
-
-                                //Lets adjust the entry counter arrays in case there were repeated copies
-                                if (index3 < newCategoryEntry.CounterIndexes.Length)
-                                {
-                                    int[] adjustedCounterIndexes = new int[index3];
-                                    int[] adjustedHelpIndexes = new int[index3];
-                                    Array.Copy(newCategoryEntry.CounterIndexes, adjustedCounterIndexes, index3);
-                                    Array.Copy(newCategoryEntry.HelpIndexes, adjustedHelpIndexes, index3);
-                                    newCategoryEntry.CounterIndexes = adjustedCounterIndexes;
-                                    newCategoryEntry.HelpIndexes = adjustedHelpIndexes;
-                                }
-
-                                string categoryName = (string)NameTable[newCategoryEntry.NameIndex];
-                                if (categoryName != null)
-                                    tempCategoryTable[categoryName] = newCategoryEntry;
-
-                                pos = nextPos;
                             }
 
                             _categoryTable = tempCategoryTable;
@@ -1391,13 +1395,20 @@ namespace System.Diagnostics
             _library = library;
             int categoryIndex = entry.NameIndex;
 
-            ref readonly PERF_DATA_BLOCK dataBlock = ref MemoryMarshal.AsRef<PERF_DATA_BLOCK>(data);
+            int pos;
+            int numPerfObjects;
+            // SAFETY: To be audited
+            unsafe
+            {
+                ref readonly PERF_DATA_BLOCK dataBlock = ref MemoryMarshal.AsRef<PERF_DATA_BLOCK>(data);
+                dataBlock.Validate(data.Length);
 
-            _systemFrequency = dataBlock.PerfFreq;
-            _timeStamp = dataBlock.PerfTime;
-            _timeStamp100nSec = dataBlock.PerfTime100nSec;
-            int pos = dataBlock.HeaderLength;
-            int numPerfObjects = dataBlock.NumObjectTypes;
+                _systemFrequency = dataBlock.PerfFreq;
+                _timeStamp = dataBlock.PerfTime;
+                _timeStamp100nSec = dataBlock.PerfTime100nSec;
+                pos = dataBlock.HeaderLength;
+                numPerfObjects = dataBlock.NumObjectTypes;
+            }
             if (numPerfObjects == 0)
             {
                 _counterTable = new Hashtable();
@@ -1408,44 +1419,66 @@ namespace System.Diagnostics
             //Need to find the right category, GetPerformanceData might return
             //several of them.
             bool foundCategory = false;
+            ReadOnlySpan<byte> dataSpan;
             for (int index = 0; index < numPerfObjects; index++)
             {
-                ref readonly PERF_OBJECT_TYPE perfObjectType = ref MemoryMarshal.AsRef<PERF_OBJECT_TYPE>(data.Slice(pos));
-
-                if (perfObjectType.ObjectNameTitleIndex == categoryIndex)
+                dataSpan = data.Slice(pos);
+                // SAFETY: To be audited
+                unsafe
                 {
-                    foundCategory = true;
-                    break;
-                }
+                    ref readonly PERF_OBJECT_TYPE perfObjectType = ref MemoryMarshal.AsRef<PERF_OBJECT_TYPE>(dataSpan);
+                    perfObjectType.Validate(dataSpan.Length);
 
-                pos += perfObjectType.TotalByteLength;
+                    if (perfObjectType.ObjectNameTitleIndex == categoryIndex)
+                    {
+                        foundCategory = true;
+                        break;
+                    }
+
+                    pos += perfObjectType.TotalByteLength;
+                }
             }
 
             if (!foundCategory)
                 throw new InvalidOperationException(SR.Format(SR.CantReadCategoryIndex, categoryIndex.ToString()));
 
-            ref readonly PERF_OBJECT_TYPE perfObject = ref MemoryMarshal.AsRef<PERF_OBJECT_TYPE>(data.Slice(pos));
+            dataSpan = data.Slice(pos);
+            int counterNumber;
+            int instanceNumber;
+            // SAFETY: To be audited
+            unsafe
+            {
+                ref readonly PERF_OBJECT_TYPE perfObject = ref MemoryMarshal.AsRef<PERF_OBJECT_TYPE>(dataSpan);
+                // We already validated this object above.
 
-            _counterFrequency = perfObject.PerfFreq;
-            _counterTimeStamp = perfObject.PerfTime;
-            int counterNumber = perfObject.NumCounters;
-            int instanceNumber = perfObject.NumInstances;
+                _counterFrequency = perfObject.PerfFreq;
+                _counterTimeStamp = perfObject.PerfTime;
+                counterNumber = perfObject.NumCounters;
+                instanceNumber = perfObject.NumInstances;
 
-            if (instanceNumber == -1)
-                _isMultiInstance = false;
-            else
-                _isMultiInstance = true;
+                if (instanceNumber == -1)
+                    _isMultiInstance = false;
+                else
+                    _isMultiInstance = true;
 
-            // Move pointer forward to end of PERF_OBJECT_TYPE
-            pos += perfObject.HeaderLength;
+                // Move pointer forward to end of PERF_OBJECT_TYPE
+                pos += perfObject.HeaderLength;
+            }
 
             CounterDefinitionSample[] samples = new CounterDefinitionSample[counterNumber];
             _counterTable = new Hashtable(counterNumber);
             for (int index = 0; index < samples.Length; ++index)
             {
-                ref readonly PERF_COUNTER_DEFINITION perfCounter = ref MemoryMarshal.AsRef<PERF_COUNTER_DEFINITION>(data.Slice(pos));
-                samples[index] = new CounterDefinitionSample(in perfCounter, this, instanceNumber);
-                pos += perfCounter.ByteLength;
+                dataSpan = data.Slice(pos);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    ref readonly PERF_COUNTER_DEFINITION perfCounter = ref MemoryMarshal.AsRef<PERF_COUNTER_DEFINITION>(dataSpan);
+                    perfCounter.Validate(dataSpan.Length);
+
+                    samples[index] = new CounterDefinitionSample(in perfCounter, this, instanceNumber);
+                    pos += perfCounter.ByteLength;
+                }
 
                 int currentSampleType = samples[index]._counterType;
                 if (!PerformanceCounterLib.IsBaseCounter(currentSampleType))
@@ -1480,39 +1513,53 @@ namespace System.Diagnostics
                 _instanceNameTable = new Hashtable(instanceNumber, StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < instanceNumber; i++)
                 {
-                    ref readonly PERF_INSTANCE_DEFINITION perfInstance = ref MemoryMarshal.AsRef<PERF_INSTANCE_DEFINITION>(data.Slice(pos));
-                    if (perfInstance.ParentObjectTitleIndex > 0 && parentInstanceNames == null)
-                        parentInstanceNames = GetInstanceNamesFromIndex(perfInstance.ParentObjectTitleIndex);
-
-                    string instanceName = PERF_INSTANCE_DEFINITION.GetName(in perfInstance, data.Slice(pos)).ToString();
-                    if (parentInstanceNames != null && perfInstance.ParentObjectInstance >= 0 && perfInstance.ParentObjectInstance < parentInstanceNames.Length - 1)
-                        instanceName = parentInstanceNames[perfInstance.ParentObjectInstance] + "/" + instanceName;
-
-                    //In some cases instance names are not unique (Process), same as perfmon
-                    //generate a unique name.
-                    string newInstanceName = instanceName;
-                    int newInstanceNumber = 1;
-                    while (true)
+                    dataSpan = data.Slice(pos);
+                    // SAFETY: To be audited
+                    unsafe
                     {
-                        if (!_instanceNameTable.ContainsKey(newInstanceName))
+                        ref readonly PERF_INSTANCE_DEFINITION perfInstance = ref MemoryMarshal.AsRef<PERF_INSTANCE_DEFINITION>(dataSpan);
+                        perfInstance.Validate(dataSpan.Length);
+
+                        if (perfInstance.ParentObjectTitleIndex > 0 && parentInstanceNames == null)
+                            parentInstanceNames = GetInstanceNamesFromIndex(perfInstance.ParentObjectTitleIndex);
+
+                        string instanceName = PERF_INSTANCE_DEFINITION.GetName(in perfInstance, data.Slice(pos)).ToString();
+                        if (parentInstanceNames != null && perfInstance.ParentObjectInstance >= 0 && perfInstance.ParentObjectInstance < parentInstanceNames.Length - 1)
+                            instanceName = parentInstanceNames[perfInstance.ParentObjectInstance] + "/" + instanceName;
+
+                        //In some cases instance names are not unique (Process), same as perfmon
+                        //generate a unique name.
+                        string newInstanceName = instanceName;
+                        int newInstanceNumber = 1;
+                        while (true)
                         {
-                            _instanceNameTable[newInstanceName] = i;
-                            break;
+                            if (!_instanceNameTable.ContainsKey(newInstanceName))
+                            {
+                                _instanceNameTable[newInstanceName] = i;
+                                break;
+                            }
+                            else
+                            {
+                                newInstanceName = instanceName + "#" + newInstanceNumber.ToString(CultureInfo.InvariantCulture);
+                                ++newInstanceNumber;
+                            }
                         }
-                        else
-                        {
-                            newInstanceName = instanceName + "#" + newInstanceNumber.ToString(CultureInfo.InvariantCulture);
-                            ++newInstanceNumber;
-                        }
+
+                        pos += perfInstance.ByteLength;
                     }
-
-
-                    pos += perfInstance.ByteLength;
 
                     for (int index = 0; index < samples.Length; ++index)
                         samples[index].SetInstanceValue(i, data.Slice(pos));
 
-                    pos += MemoryMarshal.AsRef<PERF_COUNTER_BLOCK>(data.Slice(pos)).ByteLength;
+                    dataSpan = data.Slice(pos);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        ref readonly PERF_COUNTER_BLOCK perfCounterBlock = ref MemoryMarshal.AsRef<PERF_COUNTER_BLOCK>(dataSpan);
+                        perfCounterBlock.Validate(dataSpan.Length);
+
+                        pos += perfCounterBlock.ByteLength;
+                    }
                 }
             }
         }
@@ -1523,32 +1570,55 @@ namespace System.Diagnostics
 
             ReadOnlySpan<byte> data = _library.GetPerformanceData(categoryIndex.ToString(CultureInfo.InvariantCulture));
 
-            ref readonly PERF_DATA_BLOCK dataBlock = ref MemoryMarshal.AsRef<PERF_DATA_BLOCK>(data);
-            int pos = dataBlock.HeaderLength;
-            int numPerfObjects = dataBlock.NumObjectTypes;
+
+            int pos;
+            int numPerfObjects;
+            // SAFETY: To be audited
+            unsafe
+            {
+                ref readonly PERF_DATA_BLOCK dataBlock = ref MemoryMarshal.AsRef<PERF_DATA_BLOCK>(data);
+                dataBlock.Validate(data.Length);
+                pos = dataBlock.HeaderLength;
+                numPerfObjects = dataBlock.NumObjectTypes;
+            }
 
             bool foundCategory = false;
+            ReadOnlySpan<byte> dataSpan;
             for (int index = 0; index < numPerfObjects; index++)
             {
-                ref readonly PERF_OBJECT_TYPE type = ref MemoryMarshal.AsRef<PERF_OBJECT_TYPE>(data.Slice(pos));
-
-                if (type.ObjectNameTitleIndex == categoryIndex)
+                dataSpan = data.Slice(pos);
+                // SAFETY: To be audited
+                unsafe
                 {
-                    foundCategory = true;
-                    break;
-                }
+                    ref readonly PERF_OBJECT_TYPE type = ref MemoryMarshal.AsRef<PERF_OBJECT_TYPE>(dataSpan);
+                    type.Validate(dataSpan.Length);
 
-                pos += type.TotalByteLength;
+                    if (type.ObjectNameTitleIndex == categoryIndex)
+                    {
+                        foundCategory = true;
+                        break;
+                    }
+
+                    pos += type.TotalByteLength;
+                }
             }
 
             if (!foundCategory)
                 return Array.Empty<string>();
 
-            ref readonly PERF_OBJECT_TYPE perfObject = ref MemoryMarshal.AsRef<PERF_OBJECT_TYPE>(data.Slice(pos));
+            dataSpan = data.Slice(pos);
 
-            int counterNumber = perfObject.NumCounters;
-            int instanceNumber = perfObject.NumInstances;
-            pos += perfObject.HeaderLength;
+            int counterNumber;
+            int instanceNumber;
+            // SAFETY: To be audited
+            unsafe
+            {
+                ref readonly PERF_OBJECT_TYPE perfObject = ref MemoryMarshal.AsRef<PERF_OBJECT_TYPE>(dataSpan);
+                perfObject.Validate(dataSpan.Length);
+                counterNumber = perfObject.NumCounters;
+                instanceNumber = perfObject.NumInstances;
+                pos += perfObject.HeaderLength;
+            }
 
             if (instanceNumber == -1)
                 return Array.Empty<string>();
@@ -1556,17 +1626,40 @@ namespace System.Diagnostics
             CounterDefinitionSample[] samples = new CounterDefinitionSample[counterNumber];
             for (int index = 0; index < samples.Length; ++index)
             {
-                pos += MemoryMarshal.AsRef<PERF_COUNTER_DEFINITION>(data.Slice(pos)).ByteLength;
+                dataSpan = data.Slice(pos);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    ref readonly PERF_COUNTER_DEFINITION perfCounterDefinition = ref MemoryMarshal.AsRef<PERF_COUNTER_DEFINITION>(dataSpan);
+                    perfCounterDefinition.Validate(dataSpan.Length);
+
+                    pos += perfCounterDefinition.ByteLength;
+                }
             }
 
             string[] instanceNames = new string[instanceNumber];
             for (int i = 0; i < instanceNumber; i++)
             {
-                ref readonly PERF_INSTANCE_DEFINITION perfInstance = ref MemoryMarshal.AsRef<PERF_INSTANCE_DEFINITION>(data.Slice(pos));
-                instanceNames[i] = PERF_INSTANCE_DEFINITION.GetName(in perfInstance, data.Slice(pos)).ToString();
-                pos += perfInstance.ByteLength;
+                dataSpan = data.Slice(pos);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    ref readonly PERF_INSTANCE_DEFINITION perfInstance = ref MemoryMarshal.AsRef<PERF_INSTANCE_DEFINITION>(dataSpan);
+                    perfInstance.Validate(dataSpan.Length);
 
-                pos += MemoryMarshal.AsRef<PERF_COUNTER_BLOCK>(data.Slice(pos)).ByteLength;
+                    instanceNames[i] = PERF_INSTANCE_DEFINITION.GetName(in perfInstance, data.Slice(pos)).ToString();
+                    pos += perfInstance.ByteLength;
+                }
+
+                dataSpan = data.Slice(pos);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    ref readonly PERF_COUNTER_BLOCK perfCounterBlock = ref MemoryMarshal.AsRef<PERF_COUNTER_BLOCK>(dataSpan);
+                    perfCounterBlock.Validate(dataSpan.Length);
+
+                    pos += perfCounterBlock.ByteLength;
+                }
             }
 
             return instanceNames;
@@ -1681,11 +1774,11 @@ namespace System.Diagnostics
         {
             if (_size == 4)
             {
-                return (long)MemoryMarshal.Read<uint>(data.Slice(_offset));
+                return (long)BitConverter.ToUInt32(data.Slice(_offset));
             }
             else if (_size == 8)
             {
-                return MemoryMarshal.Read<long>(data.Slice(_offset));
+                return BitConverter.ToInt64(data.Slice(_offset));
             }
 
             return -1;

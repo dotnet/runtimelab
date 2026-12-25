@@ -7,8 +7,9 @@
 // Best-scoring C# .NET Core version as of 2017-09-01
 
 /* The Computer Language Benchmarks Game
+using TestLibrary;
    http://benchmarksgame.alioth.debian.org/
- 
+
    submitted by Josh Goldfoot
    Modified to reduce memory and do more in parallel by Anthony Lloyd
  */
@@ -20,6 +21,7 @@ using System.Linq;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using System.Runtime.CompilerServices;
+using TestLibrary;
 using Xunit;
 
 namespace BenchmarksGame
@@ -253,7 +255,8 @@ namespace BenchmarksGame
             return string.Concat(n.ToString(), "\t", fragment);
         }
 
-        [Fact]
+        [ActiveIssue("https://github.com/dotnet/runtime/issues/86772", TestPlatforms.Browser | TestPlatforms.iOS | TestPlatforms.tvOS | TestPlatforms.MacCatalyst)]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         public static int TestEntryPoint()
         {
             var helpers = new TestHarnessHelpers(bigInput: false);

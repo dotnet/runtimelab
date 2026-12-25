@@ -10,6 +10,7 @@ internal static partial class Interop
 {
     internal static partial class BCrypt
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.BCrypt)]
         private static unsafe partial NTSTATUS BCryptFinalizeKeyPair(
             SafeBCryptKeyHandle hKey,
@@ -17,7 +18,12 @@ internal static partial class Interop
 
         internal static void BCryptFinalizeKeyPair(SafeBCryptKeyHandle key)
         {
-            NTSTATUS status = BCryptFinalizeKeyPair(key, 0);
+            NTSTATUS status;
+            // SAFETY: To be audited
+            unsafe
+            {
+                status = BCryptFinalizeKeyPair(key, 0);
+            }
 
             if (status != NTSTATUS.STATUS_SUCCESS)
             {

@@ -9,8 +9,9 @@ internal static partial class Interop
 {
     internal static partial class Advapi32
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.Advapi32, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        internal static partial bool ImpersonateNamedPipeClient(SafePipeHandle hNamedPipe);
+        internal static unsafe partial bool ImpersonateNamedPipeClient(SafePipeHandle hNamedPipe);
     }
 }

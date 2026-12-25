@@ -383,7 +383,7 @@ namespace System.Threading.Tasks.Tests
         /// <summary>
         /// Test Unwrap when the outer task for a non-generic inner task is marked as AttachedToParent.
         /// </summary>
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         public void NonGeneric_AttachedToParent()
         {
             Exception error = new InvalidTimeZoneException();
@@ -408,7 +408,7 @@ namespace System.Threading.Tasks.Tests
         /// <summary>
         /// Test Unwrap when the outer task for a generic inner task is marked as AttachedToParent.
         /// </summary>
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         public void Generic_AttachedToParent()
         {
             Exception error = new InvalidTimeZoneException();
@@ -433,47 +433,47 @@ namespace System.Threading.Tasks.Tests
         /// <summary>
         /// Test that Unwrap with a non-generic task doesn't use TaskScheduler.Current.
         /// </summary>
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
-        public void NonGeneric_DefaultSchedulerUsed()
+        [Fact]
+        public Task NonGeneric_DefaultSchedulerUsed()
         {
             var scheduler = new CountingScheduler();
-            Task.Factory.StartNew(() =>
+            return Task.Factory.StartNew(async () =>
             {
                 int initialCallCount = scheduler.QueueTaskCalls;
 
                 Task<Task> outer = Task.Factory.StartNew(() => Task.Run(() => { }),
                     CancellationToken.None, TaskCreationOptions.None, TaskScheduler.Default);
                 Task unwrappedInner = outer.Unwrap();
-                unwrappedInner.Wait();
+                await unwrappedInner.ConfigureAwait(false);
 
                 Assert.Equal(initialCallCount, scheduler.QueueTaskCalls);
-            }, CancellationToken.None, TaskCreationOptions.None, scheduler).GetAwaiter().GetResult();
+            }, CancellationToken.None, TaskCreationOptions.None, scheduler).Unwrap();
         }
 
         /// <summary>
         /// Test that Unwrap with a generic task doesn't use TaskScheduler.Current.
         /// </summary>
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
-        public void Generic_DefaultSchedulerUsed()
+        [Fact]
+        public Task Generic_DefaultSchedulerUsed()
         {
             var scheduler = new CountingScheduler();
-            Task.Factory.StartNew(() =>
+            return Task.Factory.StartNew(async () =>
             {
                 int initialCallCount = scheduler.QueueTaskCalls;
 
                 Task<Task<int>> outer = Task.Factory.StartNew(() => Task.Run(() => 42),
                     CancellationToken.None, TaskCreationOptions.None, TaskScheduler.Default);
                 Task<int> unwrappedInner = outer.Unwrap();
-                unwrappedInner.Wait();
+                await unwrappedInner.ConfigureAwait(false);
 
                 Assert.Equal(initialCallCount, scheduler.QueueTaskCalls);
-            }, CancellationToken.None, TaskCreationOptions.None, scheduler).GetAwaiter().GetResult();
+            }, CancellationToken.None, TaskCreationOptions.None, scheduler).Unwrap();
         }
 
         /// <summary>
         /// Test that a long chain of Unwraps can execute without overflowing the stack.
         /// </summary>
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         public void RunStackGuardTests()
         {
             const int DiveDepth = 12000;

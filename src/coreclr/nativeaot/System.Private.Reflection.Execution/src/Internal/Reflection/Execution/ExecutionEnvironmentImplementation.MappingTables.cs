@@ -218,39 +218,17 @@ namespace Internal.Reflection.Execution
             return TypeLoaderEnvironment.Instance.TryGetConstructedGenericTypeForComponents(genericTypeDefinitionHandle, genericTypeArgumentHandles, out runtimeTypeHandle);
         }
 
-        public sealed override MethodBaseInvoker TryGetMethodInvoker(RuntimeTypeHandle declaringTypeHandle, QMethodDefinition methodHandle, RuntimeTypeHandle[] genericMethodTypeArgumentHandles)
+        public sealed override void ValidateGenericMethodConstraints(MethodInfo method)
+        {
+            ConstraintValidator.EnsureSatisfiesClassConstraints(method);
+        }
+
+        public sealed override MethodBaseInvoker TryGetMethodInvokerNoConstraintCheck(RuntimeTypeHandle declaringTypeHandle, QMethodDefinition methodHandle, RuntimeTypeHandle[] genericMethodTypeArgumentHandles)
         {
             MethodBase methodInfo = ExecutionDomain.GetMethod(declaringTypeHandle, methodHandle, genericMethodTypeArgumentHandles);
 
-            // Validate constraints first. This is potentially useless work if the method already exists, but it prevents bad
-            // inputs to reach the type loader (we don't have support to e.g. represent pointer types within the type loader)
-            if (genericMethodTypeArgumentHandles != null && genericMethodTypeArgumentHandles.Length > 0)
-                ConstraintValidator.EnsureSatisfiesClassConstraints((MethodInfo)methodInfo);
-
-            MethodSignatureComparer methodSignatureComparer = new MethodSignatureComparer(methodHandle);
-
-            MethodInvokeInfo methodInvokeInfo;
-#if GENERICS_FORCE_USG
-            // Stress mode to force the usage of universal canonical method targets for reflection invokes.
-            // It is recommended to use "/SharedGenericsMode GenerateAllUniversalGenerics" NUTC command line argument when
-            // compiling the application in order to effectively use the GENERICS_FORCE_USG mode.
-
-            // If we are just trying to invoke a non-generic method on a non-generic type, we won't force the universal lookup
-            if (!RuntimeAugments.IsGenericType(declaringTypeHandle) && (genericMethodTypeArgumentHandles == null || genericMethodTypeArgumentHandles.Length == 0))
-                methodInvokeInfo = TryGetMethodInvokeInfo(declaringTypeHandle, methodHandle, genericMethodTypeArgumentHandles,
-                    methodInfo, ref methodSignatureComparer, CanonicalFormKind.Specific);
-            else
-                methodInvokeInfo = TryGetMethodInvokeInfo(declaringTypeHandle, methodHandle, genericMethodTypeArgumentHandles,
-                    methodInfo, ref methodSignatureComparer, CanonicalFormKind.Universal);
-#else
-            methodInvokeInfo = TryGetMethodInvokeInfo(declaringTypeHandle, methodHandle, genericMethodTypeArgumentHandles,
-                methodInfo, ref methodSignatureComparer, CanonicalFormKind.Specific);
-
-            // If we failed to get a MethodInvokeInfo for an exact method, or a canonically equivalent method, check if there is a universal canonically
-            // equivalent entry that could be used (it will be much slower, and require a calling convention converter)
-            methodInvokeInfo ??= TryGetMethodInvokeInfo(declaringTypeHandle, methodHandle, genericMethodTypeArgumentHandles,
-                    methodInfo, ref methodSignatureComparer, CanonicalFormKind.Universal);
-#endif
+            MethodInvokeInfo methodInvokeInfo = TryGetMethodInvokeInfo(declaringTypeHandle, methodHandle, genericMethodTypeArgumentHandles,
+                methodInfo);
 
             if (methodInvokeInfo == null)
                 return null;
@@ -280,12 +258,10 @@ namespace Internal.Reflection.Execution
             return result;
         }
 
-        private static IntPtr TryGetVirtualResolveData(NativeFormatModuleInfo module,
-            RuntimeTypeHandle methodHandleDeclaringType, QMethodDefinition methodHandle, RuntimeTypeHandle[] genericArgs,
-            ref MethodSignatureComparer methodSignatureComparer)
+        private static IntPtr TryGetVirtualResolveData(RuntimeTypeHandle methodHandleDeclaringType, QMethodDefinition methodHandle, RuntimeTypeHandle[] genericArgs)
         {
             TypeLoaderEnvironment.VirtualResolveDataResult lookupResult;
-            bool success = TypeLoaderEnvironment.TryGetVirtualResolveData(module, methodHandleDeclaringType, genericArgs, ref methodSignatureComparer, out lookupResult);
+            bool success = TypeLoaderEnvironment.TryGetVirtualResolveData(methodHandleDeclaringType, methodHandle, genericArgs, out lookupResult);
             if (!success)
                 return IntPtr.Zero;
             else
@@ -311,16 +287,12 @@ namespace Internal.Reflection.Execution
         /// <param name="methodHandle">Handle of method to look up</param>
         /// <param name="genericMethodTypeArgumentHandles">Runtime handles of generic method arguments</param>
         /// <param name="methodInfo">MethodInfo of method to look up</param>
-        /// <param name="methodSignatureComparer">Helper structure used for comparing signatures</param>
-        /// <param name="canonFormKind">Requested canon form</param>
         /// <returns>Constructed method invoke info, null on failure</returns>
         private static unsafe MethodInvokeInfo TryGetMethodInvokeInfo(
             RuntimeTypeHandle declaringTypeHandle,
             QMethodDefinition methodHandle,
             RuntimeTypeHandle[] genericMethodTypeArgumentHandles,
-            MethodBase methodInfo,
-            ref MethodSignatureComparer methodSignatureComparer,
-            CanonicalFormKind canonFormKind)
+            MethodBase methodInfo)
         {
             MethodInvokeMetadata methodInvokeMetadata;
 
@@ -328,17 +300,9 @@ namespace Internal.Reflection.Execution
                 declaringTypeHandle,
                 methodHandle,
                 genericMethodTypeArgumentHandles,
-                ref methodSignatureComparer,
-                canonFormKind,
                 out methodInvokeMetadata))
             {
                 // Method invoke info not found
-                return null;
-            }
-
-            if ((methodInvokeMetadata.InvokeTableFlags & InvokeTableFlags.CallingConventionMask) != 0)
-            {
-                // MethodInvokeInfo found, but it references a method with a native calling convention.
                 return null;
             }
 
@@ -351,9 +315,7 @@ namespace Internal.Reflection.Execution
             IntPtr resolver = IntPtr.Zero;
             if ((methodInvokeMetadata.InvokeTableFlags & InvokeTableFlags.HasVirtualInvoke) != 0)
             {
-                resolver = TryGetVirtualResolveData(ModuleList.Instance.GetModuleInfoForMetadataReader(methodHandle.NativeFormatReader),
-                    declaringTypeHandle, methodHandle, genericMethodTypeArgumentHandles,
-                    ref methodSignatureComparer);
+                resolver = TryGetVirtualResolveData(declaringTypeHandle, methodHandle, genericMethodTypeArgumentHandles);
 
                 // Unable to find virtual resolution information, cannot return valid MethodInvokeInfo
                 if (resolver == IntPtr.Zero)
@@ -480,22 +442,36 @@ namespace Internal.Reflection.Execution
         // ldftn reverse lookup hash. Must be cleared and reset if the module list changes. (All sets to
         // this variable must happen under a lock)
         private volatile KeyValuePair<NativeFormatModuleInfo, FunctionPointersToOffsets>[] _ldftnReverseLookup_InvokeMap;
+#if TARGET_WASMARCH
+        // Virtual IPs and callable table indices are distinct, overlapping address spaces.
+        private volatile KeyValuePair<NativeFormatModuleInfo, FunctionPointersToOffsets>[] _startAddressReverseLookup_InvokeMap;
+#endif
 
         /// <summary>
         /// Initialize a lookup array of module to function pointer/parser offset pair arrays.
         /// </summary>
-        private KeyValuePair<NativeFormatModuleInfo, FunctionPointersToOffsets>[] GetLdFtnReverseLookups_InvokeMap()
+        private KeyValuePair<NativeFormatModuleInfo, FunctionPointersToOffsets>[] GetReverseLookups_InvokeMap(bool isFunctionPointer)
         {
+#if TARGET_WASMARCH
+            KeyValuePair<NativeFormatModuleInfo, FunctionPointersToOffsets>[] ldFtnReverseLookup = isFunctionPointer
+                ? _ldftnReverseLookup_InvokeMap : _startAddressReverseLookup_InvokeMap;
+#else
             KeyValuePair<NativeFormatModuleInfo, FunctionPointersToOffsets>[] ldFtnReverseLookup = _ldftnReverseLookup_InvokeMap;
+#endif
             if (ldFtnReverseLookup == null)
             {
                 var ldFtnReverseLookupBuilder = default(ArrayBuilder<KeyValuePair<NativeFormatModuleInfo, FunctionPointersToOffsets>>);
                 foreach (NativeFormatModuleInfo module in ModuleList.EnumerateModules())
                 {
-                    ldFtnReverseLookupBuilder.Add(new KeyValuePair<NativeFormatModuleInfo, FunctionPointersToOffsets>(module, ComputeLdftnReverseLookup_InvokeMap(module)));
+                    ldFtnReverseLookupBuilder.Add(new KeyValuePair<NativeFormatModuleInfo, FunctionPointersToOffsets>(module, ComputeReverseLookup_InvokeMap(module, isFunctionPointer)));
                 }
                 ldFtnReverseLookup = ldFtnReverseLookupBuilder.ToArray();
-                _ldftnReverseLookup_InvokeMap = ldFtnReverseLookup;
+#if TARGET_WASMARCH
+                if (!isFunctionPointer)
+                    _startAddressReverseLookup_InvokeMap = ldFtnReverseLookup;
+                else
+#endif
+                    _ldftnReverseLookup_InvokeMap = ldFtnReverseLookup;
             }
             return ldFtnReverseLookup;
         }
@@ -505,12 +481,12 @@ namespace Internal.Reflection.Execution
             if (FunctionPointerOps.IsGenericMethodPointer(originalLdFtnResult))
             {
                 GenericMethodDescriptor* realTargetData = FunctionPointerOps.ConvertToGenericDescriptor(originalLdFtnResult);
-                canonOriginalLdFtnResult = RuntimeAugments.GetCodeTarget(realTargetData->MethodFunctionPointer);
+                canonOriginalLdFtnResult = RuntimeAugments.GetTargetOfWrapperStub(realTargetData->MethodFunctionPointer, includeInstantiatingStubs: false);
                 instantiationArgument = realTargetData->InstantiationArgument;
             }
             else
             {
-                canonOriginalLdFtnResult = RuntimeAugments.GetCodeTarget(originalLdFtnResult);
+                canonOriginalLdFtnResult = RuntimeAugments.GetTargetOfWrapperStub(originalLdFtnResult, includeInstantiatingStubs: false);
                 instantiationArgument = IntPtr.Zero;
             }
         }
@@ -518,16 +494,7 @@ namespace Internal.Reflection.Execution
         internal bool TryGetMethodForOriginalLdFtnResult(IntPtr originalLdFtnResult, ref RuntimeTypeHandle declaringTypeHandle, out QMethodDefinition methodHandle, out RuntimeTypeHandle[] genericMethodTypeArgumentHandles)
         {
             GetFunctionPointerAndInstantiationArgumentForOriginalLdFtnResult(originalLdFtnResult, out IntPtr canonOriginalLdFtnResult, out IntPtr instantiationArgument);
-
-            if (instantiationArgument != IntPtr.Zero)
-            {
-                // Search TemplateMethodMap
-                if (TryGetMethodForOriginalLdFtnResult_GenericMethodWithInstantiationArgument(instantiationArgument, ref declaringTypeHandle, out methodHandle, out genericMethodTypeArgumentHandles))
-                    return true;
-            }
-
-            // Search InvokeMap
-            foreach (KeyValuePair<NativeFormatModuleInfo, FunctionPointersToOffsets> perModuleLookup in GetLdFtnReverseLookups_InvokeMap())
+            foreach (KeyValuePair<NativeFormatModuleInfo, FunctionPointersToOffsets> perModuleLookup in GetReverseLookups_InvokeMap(isFunctionPointer: true))
             {
                 int startIndex;
                 int endIndex;
@@ -548,20 +515,20 @@ namespace Internal.Reflection.Execution
             return false;
         }
 
-        internal bool TryGetMethodForStartAddress(IntPtr methodStartAddress, ref RuntimeTypeHandle declaringTypeHandle, out QMethodDefinition methodHandle)
+        internal bool TryGetMethodForAddress(IntPtr address, bool isFunctionPointer, ref RuntimeTypeHandle declaringTypeHandle, out QMethodDefinition methodHandle)
         {
             // Search InvokeMap
-            foreach (KeyValuePair<NativeFormatModuleInfo, FunctionPointersToOffsets> perModuleLookup in GetLdFtnReverseLookups_InvokeMap())
+            foreach (KeyValuePair<NativeFormatModuleInfo, FunctionPointersToOffsets> perModuleLookup in GetReverseLookups_InvokeMap(isFunctionPointer))
             {
                 int startIndex;
                 int endIndex;
 
-                if (perModuleLookup.Value.TryGetOffsetsRange(methodStartAddress, out startIndex, out endIndex))
+                if (perModuleLookup.Value.TryGetOffsetsRange(address, out startIndex, out endIndex))
                 {
                     for (int curIndex = startIndex; curIndex <= endIndex; curIndex++)
                     {
                         uint parserOffset = perModuleLookup.Value.Data[curIndex].Offset;
-                        if (TryGetMethodForOriginalLdFtnResult_InvokeMap_Inner(perModuleLookup.Key, forStartAddress: true, methodStartAddress, IntPtr.Zero, parserOffset, ref declaringTypeHandle, out methodHandle, out _))
+                        if (TryGetMethodForOriginalLdFtnResult_InvokeMap_Inner(perModuleLookup.Key, forStartAddress: true, address, IntPtr.Zero, parserOffset, ref declaringTypeHandle, out methodHandle, out _))
                         {
                             if (RuntimeAugments.IsGenericType(declaringTypeHandle))
                                 declaringTypeHandle = RuntimeAugments.GetGenericDefinition(declaringTypeHandle);
@@ -575,7 +542,7 @@ namespace Internal.Reflection.Execution
             return false;
         }
 
-        private static FunctionPointersToOffsets ComputeLdftnReverseLookup_InvokeMap(NativeFormatModuleInfo mappingTableModule)
+        private static FunctionPointersToOffsets ComputeReverseLookup_InvokeMap(NativeFormatModuleInfo mappingTableModule, bool isFunctionPointer)
         {
             FunctionPointersToOffsets functionPointerToOffsetInInvokeMap = default;
 
@@ -610,6 +577,17 @@ namespace Internal.Reflection.Execution
                 RuntimeTypeHandle declaringTypeHandle = externalReferences.GetRuntimeTypeHandleFromIndex(entryParser.GetUnsigned());
 
                 IntPtr entryMethodEntrypoint = externalReferences.GetFunctionPointerFromIndex(entryParser.GetUnsigned());
+#if TARGET_WASMARCH
+                if (!isFunctionPointer)
+                {
+                    if ((entryFlags & InvokeTableFlags.HasVirtualIP) != 0)
+                    {
+                        IntPtr virtualIP = externalReferences.GetIntPtrFromIndex(entryParser.GetUnsigned());
+                        functionPointers.Add(new FunctionPointerOffsetPair(virtualIP, parserOffset));
+                    }
+                    continue;
+                }
+#endif
                 functionPointers.Add(new FunctionPointerOffsetPair(entryMethodEntrypoint, parserOffset));
 
                 // Add resolved stub targets to the reverse LdFtn lookup map for the purpose of reflection-based
@@ -618,18 +596,10 @@ namespace Internal.Reflection.Execution
                 // within the actual method, not the stub.
                 if (RuntimeAugments.IsValueType(declaringTypeHandle))
                 {
-                    IntPtr targetAddress = RuntimeAugments.GetCodeTarget(entryMethodEntrypoint);
+                    IntPtr targetAddress = RuntimeAugments.GetTargetOfWrapperStub(entryMethodEntrypoint, includeInstantiatingStubs: true);
                     if (targetAddress != IntPtr.Zero && targetAddress != entryMethodEntrypoint)
                     {
                         functionPointers.Add(new FunctionPointerOffsetPair(targetAddress, parserOffset));
-                    }
-
-                    IntPtr targetAddress2;
-                    if (TypeLoaderEnvironment.TryGetTargetOfUnboxingAndInstantiatingStub(entryMethodEntrypoint, out targetAddress2) &&
-                        targetAddress2 != entryMethodEntrypoint &&
-                        targetAddress2 != targetAddress)
-                    {
-                        functionPointers.Add(new FunctionPointerOffsetPair(targetAddress2, parserOffset));
                     }
                 }
             }
@@ -672,6 +642,9 @@ namespace Internal.Reflection.Execution
 
             IntPtr entryMethodEntrypoint = externalReferences.GetFunctionPointerFromIndex(entryParser.GetUnsigned());
 
+            if ((entryFlags & InvokeTableFlags.HasVirtualIP) != 0)
+                entryParser.SkipInteger();
+
             if ((entryFlags & InvokeTableFlags.NeedsParameterInterpretation) == 0)
                 entryParser.SkipInteger(); // skip dynamic invoke cookie
 
@@ -682,11 +655,8 @@ namespace Internal.Reflection.Execution
             else
             {
 #if DEBUG
-                IntPtr targetAddress;
                 Debug.Assert(entryMethodEntrypoint == canonOriginalLdFtnResult ||
-                    RuntimeAugments.GetCodeTarget(entryMethodEntrypoint) == canonOriginalLdFtnResult ||
-                    TypeLoaderEnvironment.TryGetTargetOfUnboxingAndInstantiatingStub(entryMethodEntrypoint, out targetAddress) &&
-                        targetAddress == canonOriginalLdFtnResult);
+                    RuntimeAugments.GetTargetOfWrapperStub(entryMethodEntrypoint, includeInstantiatingStubs: true) == canonOriginalLdFtnResult);
 #endif
 
                 if ((entryFlags & InvokeTableFlags.RequiresInstArg) == 0 && declaringTypeHandle.IsNull())
@@ -713,55 +683,15 @@ namespace Internal.Reflection.Execution
                 declaringTypeHandle = GetExactDeclaringType(entryType, declaringTypeHandle);
             }
 
-            if ((entryFlags & InvokeTableFlags.HasMetadataHandle) != 0)
-            {
-                RuntimeTypeHandle declaringTypeHandleDefinition = GetTypeDefinition(declaringTypeHandle);
-                QTypeDefinition qTypeDefinition = GetMetadataForNamedType(declaringTypeHandleDefinition);
+            RuntimeTypeHandle declaringTypeHandleDefinition = GetTypeDefinition(declaringTypeHandle);
+            QTypeDefinition qTypeDefinition = GetMetadataForNamedType(declaringTypeHandleDefinition);
 
-                MethodHandle nativeFormatMethodHandle =
-                    (((int)HandleType.Method << 24) | (int)entryMethodHandleOrNameAndSigRaw).AsMethodHandle();
+            MethodHandle nativeFormatMethodHandle =
+                (((int)HandleType.Method << 25) | (int)entryMethodHandleOrNameAndSigRaw).AsMethodHandle();
 
-                methodHandle = new QMethodDefinition(qTypeDefinition.NativeFormatReader, nativeFormatMethodHandle);
-            }
-            else
-            {
-#if FEATURE_SHARED_LIBRARY
-                uint nameAndSigOffset = entryMethodHandleOrNameAndSigRaw;
-                MethodNameAndSignature nameAndSig;
-                if (!TypeLoaderEnvironment.Instance.TryGetMethodNameAndSignatureFromNativeLayoutOffset(mappingTableModule.Handle, nameAndSigOffset, out nameAndSig))
-                {
-                    Debug.Assert(false);
-                    return false;
-                }
-
-                if (!TypeLoaderEnvironment.Instance.TryGetMetadataForTypeMethodNameAndSignature(declaringTypeHandle, nameAndSig, out methodHandle))
-                {
-                    Debug.Assert(false);
-                    return false;
-                }
-#else
-                throw NotImplemented.ByDesign;
-#endif
-            }
+            methodHandle = new QMethodDefinition(qTypeDefinition.NativeFormatReader, nativeFormatMethodHandle);
 
             return true;
-        }
-
-        private static unsafe bool TryGetMethodForOriginalLdFtnResult_GenericMethodWithInstantiationArgument(IntPtr instantiationArgument, ref RuntimeTypeHandle declaringTypeHandle, out QMethodDefinition methodHandle, out RuntimeTypeHandle[] genericMethodTypeArgumentHandles)
-        {
-            MethodNameAndSignature nameAndSig;
-            bool success = TypeLoaderEnvironment.Instance.TryGetGenericMethodComponents(instantiationArgument, out declaringTypeHandle, out nameAndSig, out genericMethodTypeArgumentHandles);
-            if (success)
-            {
-                if (TypeLoaderEnvironment.Instance.TryGetMetadataForTypeMethodNameAndSignature(declaringTypeHandle, nameAndSig, out methodHandle))
-                {
-                    return true;
-                }
-            }
-
-            methodHandle = default(QMethodDefinition);
-
-            return false;
         }
 
         public sealed override FieldAccessor TryGetFieldAccessor(
@@ -772,8 +702,7 @@ namespace Internal.Reflection.Execution
         {
             FieldAccessMetadata fieldAccessMetadata;
 
-            if (!TypeLoaderEnvironment.TryGetFieldAccessMetadata(
-                metadataReader,
+            if (!TypeLoaderEnvironment.TryGetFieldAccessMetadataFromFieldAccessMap(
                 declaringTypeHandle,
                 fieldHandle,
                 out fieldAccessMetadata))
@@ -800,7 +729,9 @@ namespace Internal.Reflection.Execution
 
                 case FieldTableFlags.NonGCStatic:
                 case FieldTableFlags.GCStatic:
+#if FEATURE_MULTITHREADING
                 case FieldTableFlags.ThreadStatic:
+#endif
                     {
                         int fieldOffset;
                         IntPtr staticsBase;
@@ -813,15 +744,15 @@ namespace Internal.Reflection.Execution
                                 staticsBase = fieldBase switch
                                 {
                                     FieldTableFlags.GCStatic => TypeLoaderEnvironment.Instance.TryGetGcStaticFieldData(declaringTypeHandle),
-                                    FieldTableFlags.NonGCStatic => TypeLoaderEnvironment.Instance.TryGetNonGcStaticFieldData(declaringTypeHandle),
-                                    _ => TypeLoaderEnvironment.Instance.TryGetThreadStaticFieldData(declaringTypeHandle),
+#if FEATURE_MULTITHREADING
+                                    FieldTableFlags.ThreadStatic => TypeLoaderEnvironment.Instance.TryGetThreadStaticFieldData(declaringTypeHandle),
+#endif
+                                    _ => TypeLoaderEnvironment.Instance.TryGetNonGcStaticFieldData(declaringTypeHandle),
                                 };
                             }
                         }
                         else
                         {
-                            Debug.Assert((fieldAccessMetadata.Flags & FieldTableFlags.IsUniversalCanonicalEntry) == 0);
-
                             if (fieldBase != FieldTableFlags.NonGCStatic)
                             {
                                 fieldOffset = fieldAccessMetadata.Offset;
@@ -854,12 +785,7 @@ namespace Internal.Reflection.Execution
         //
         public sealed override unsafe bool TryGetMethodFromHandle(RuntimeMethodHandle runtimeMethodHandle, out RuntimeTypeHandle declaringTypeHandle, out QMethodDefinition methodHandle, out RuntimeTypeHandle[] genericMethodTypeArgumentHandles)
         {
-            MethodNameAndSignature nameAndSignature;
-            methodHandle = default(QMethodDefinition);
-            if (!TypeLoaderEnvironment.Instance.TryGetRuntimeMethodHandleComponents(runtimeMethodHandle, out declaringTypeHandle, out nameAndSignature, out genericMethodTypeArgumentHandles))
-                return false;
-
-            return TypeLoaderEnvironment.Instance.TryGetMetadataForTypeMethodNameAndSignature(declaringTypeHandle, nameAndSignature, out methodHandle);
+            return TypeLoaderEnvironment.Instance.TryGetRuntimeMethodHandleComponents(runtimeMethodHandle, out declaringTypeHandle, out methodHandle, out genericMethodTypeArgumentHandles);
         }
 
         //
@@ -875,32 +801,7 @@ namespace Internal.Reflection.Execution
         //
         public sealed override unsafe bool TryGetFieldFromHandle(RuntimeFieldHandle runtimeFieldHandle, out RuntimeTypeHandle declaringTypeHandle, out FieldHandle fieldHandle)
         {
-            fieldHandle = default(FieldHandle);
-
-            string fieldName;
-            if (!TypeLoaderEnvironment.Instance.TryGetRuntimeFieldHandleComponents(runtimeFieldHandle, out declaringTypeHandle, out fieldName))
-                return false;
-
-            RuntimeTypeHandle metadataLookupTypeHandle = GetTypeDefinition(declaringTypeHandle);
-
-            QTypeDefinition qTypeDefinition = GetMetadataForNamedType(metadataLookupTypeHandle);
-
-            // TODO! Handle ecma style types
-            MetadataReader reader = qTypeDefinition.NativeFormatReader;
-            TypeDefinitionHandle typeDefinitionHandle = qTypeDefinition.NativeFormatHandle;
-
-            TypeDefinition typeDefinition = typeDefinitionHandle.GetTypeDefinition(reader);
-            foreach (FieldHandle fh in typeDefinition.Fields)
-            {
-                Field field = fh.GetField(reader);
-                if (field.Name.StringEquals(fieldName, reader))
-                {
-                    fieldHandle = fh;
-                    return true;
-                }
-            }
-
-            return false;
+            return TypeLoaderEnvironment.Instance.TryGetRuntimeFieldHandleComponents(runtimeFieldHandle, out declaringTypeHandle, out fieldHandle);
         }
 
         //

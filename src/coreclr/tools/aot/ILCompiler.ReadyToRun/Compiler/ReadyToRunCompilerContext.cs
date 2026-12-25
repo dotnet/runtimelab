@@ -9,13 +9,21 @@ using Debug = System.Diagnostics.Debug;
 
 namespace ILCompiler
 {
-    partial class CompilerTypeSystemContext
+    public partial class CompilerTypeSystemContext
     {
-        public CompilerTypeSystemContext(TargetDetails details, SharedGenericsMode genericsMode)
+        public CompilerTypeSystemContext(TargetDetails details, SharedGenericsMode genericsMode, bool targetIsSingleThreaded = false)
             : base(details)
         {
+            _virtualMethodAlgorithm = new AsyncAwareVirtualMethodResolutionAlgorithm(this);
+            _continuationTypeHashtable = new(this);
             _genericsMode = genericsMode;
+            _targetIsSingleThreaded = targetIsSingleThreaded;
         }
+
+        /// <summary>
+        /// When true, the target runtime has only one thread and lays out [ThreadStatic] fields as regular statics.
+        /// </summary>
+        public bool TargetIsSingleThreaded => _targetIsSingleThreaded;
 
         internal DefType GetClosestDefType(TypeDesc type)
         {
@@ -49,37 +57,46 @@ namespace ILCompiler
         private VectorOfTFieldLayoutAlgorithm _vectorOfTFieldLayoutAlgorithm;
         private VectorFieldLayoutAlgorithm _vectorFieldLayoutAlgorithm;
         private Int128FieldLayoutAlgorithm _int128FieldLayoutAlgorithm;
+        private DecimalFieldLayoutAlgorithm _decimalFieldLayoutAlgorithm;
         private TypeWithRepeatedFieldsFieldLayoutAlgorithm _typeWithRepeatedFieldsFieldLayoutAlgorithm;
         private RuntimeInterfacesAlgorithm _arrayOfTRuntimeInterfacesAlgorithm;
 
         public ReadyToRunCompilerContext(
             TargetDetails details,
             SharedGenericsMode genericsMode,
-            bool bubbleIncludesCorelib,
+            bool bubbleIncludesCoreModule,
+            bool targetAllowsRuntimeCodeGeneration,
+            bool targetIsSingleThreaded,
             InstructionSetSupport instructionSetSupport,
             CompilerTypeSystemContext oldTypeSystemContext)
-            : base(details, genericsMode)
+            : base(details, genericsMode, targetIsSingleThreaded)
         {
+            BubbleIncludesCoreModule = bubbleIncludesCoreModule;
+            TargetAllowsRuntimeCodeGeneration = targetAllowsRuntimeCodeGeneration;
             InstructionSetSupport = instructionSetSupport;
-            _r2rFieldLayoutAlgorithm = new ReadyToRunMetadataFieldLayoutAlgorithm();
+            _r2rFieldLayoutAlgorithm = new ReadyToRunMetadataFieldLayoutAlgorithm(targetIsSingleThreaded);
             _systemObjectFieldLayoutAlgorithm = new SystemObjectFieldLayoutAlgorithm(_r2rFieldLayoutAlgorithm);
 
-            // Only the Arm64 JIT respects the OS rules for vector type abi currently
-            _vectorFieldLayoutAlgorithm = new VectorFieldLayoutAlgorithm(_r2rFieldLayoutAlgorithm, (details.Architecture == TargetArchitecture.ARM64) ? true : bubbleIncludesCorelib);
+            // There are a few types which require special layout algorithms and which could change based on hardware
+            // or to better match the underlying native ABI in the future. However, these are also fairly core types
+            // which are used in many perf critical functions that exist on startup and which are often tied to an ISA.
+            //
+            // Given that, we treat them as ABI stable today to ensure that R2R works well. If we end up modifying the
+            // ABI handling in the future, we would need to take a major version bump to R2R, which is deemed worthwhile.
 
-            string matchingVectorType = "Unknown";
+            _vectorFieldLayoutAlgorithm = new VectorFieldLayoutAlgorithm(_r2rFieldLayoutAlgorithm);
+
+            ReadOnlySpan<byte> matchingVectorType = "Unknown"u8;
             if (details.MaximumSimdVectorLength == SimdVectorLength.Vector128Bit)
-                matchingVectorType = "Vector128`1";
+                matchingVectorType = "Vector128`1"u8;
             else if (details.MaximumSimdVectorLength == SimdVectorLength.Vector256Bit)
-                matchingVectorType = "Vector256`1";
+                matchingVectorType = "Vector256`1"u8;
             else if (details.MaximumSimdVectorLength == SimdVectorLength.Vector512Bit)
-                matchingVectorType = "Vector512`1";
+                matchingVectorType = "Vector512`1"u8;
 
-            // No architecture has completely stable handling of Vector<T> in the abi (Arm64 may change to SVE)
-            _vectorOfTFieldLayoutAlgorithm = new VectorOfTFieldLayoutAlgorithm(_r2rFieldLayoutAlgorithm, _vectorFieldLayoutAlgorithm, matchingVectorType, bubbleIncludesCorelib);
-
-            // Int128 and UInt128 should be ABI stable on all currently supported platforms
+            _vectorOfTFieldLayoutAlgorithm = new VectorOfTFieldLayoutAlgorithm(_r2rFieldLayoutAlgorithm, _vectorFieldLayoutAlgorithm, matchingVectorType);
             _int128FieldLayoutAlgorithm = new Int128FieldLayoutAlgorithm(_r2rFieldLayoutAlgorithm);
+            _decimalFieldLayoutAlgorithm = new DecimalFieldLayoutAlgorithm(_r2rFieldLayoutAlgorithm);
 
             _typeWithRepeatedFieldsFieldLayoutAlgorithm = new TypeWithRepeatedFieldsFieldLayoutAlgorithm(_r2rFieldLayoutAlgorithm);
 
@@ -89,7 +106,11 @@ namespace ILCompiler
             }
         }
 
+        public bool BubbleIncludesCoreModule { get; }
+
         public InstructionSetSupport InstructionSetSupport { get; }
+
+        public bool TargetAllowsRuntimeCodeGeneration { get; }
 
         public override FieldLayoutAlgorithm GetLayoutAlgorithmForType(DefType type)
         {
@@ -110,6 +131,10 @@ namespace ILCompiler
             else if (Int128FieldLayoutAlgorithm.IsIntegerType(type))
             {
                 return _int128FieldLayoutAlgorithm;
+            }
+            else if (DecimalFieldLayoutAlgorithm.IsDecimalFloatingPointType(type))
+            {
+                return _decimalFieldLayoutAlgorithm;
             }
             else if (type is TypeWithRepeatedFields)
             {
@@ -144,19 +169,26 @@ namespace ILCompiler
             return type.GetMethods();
         }
 
-        protected override bool ComputeHasGCStaticBase(FieldDesc field)
+        protected override StaticBaseKind ComputeStaticBase(FieldDesc field)
         {
             Debug.Assert(field.IsStatic);
 
             TypeDesc fieldType = field.FieldType;
+            bool hasGCBase;
             if (fieldType.IsValueType)
             {
-                return !fieldType.IsPrimitive && !fieldType.IsEnum; // In CoreCLR, all structs are implicitly boxed i.e. stored as GC pointers
+                hasGCBase = !fieldType.IsPrimitive && !fieldType.IsEnum; // In CoreCLR, all structs are implicitly boxed i.e. stored as GC pointers
             }
             else
             {
-                return fieldType.IsGCPointer;
+                hasGCBase = fieldType.IsGCPointer;
             }
+
+            // Single-threaded targets lay out thread statics as regular statics.
+            if (field.IsThreadStatic && !TargetIsSingleThreaded)
+                return hasGCBase ? StaticBaseKind.ThreadGC : StaticBaseKind.ThreadNonGC;
+
+            return hasGCBase ? StaticBaseKind.GC : StaticBaseKind.NonGC;
         }
 
         /// <summary>
@@ -165,21 +197,18 @@ namespace ILCompiler
         /// </summary>
         protected override RuntimeInterfacesAlgorithm GetRuntimeInterfacesAlgorithmForNonPointerArrayType(ArrayType type)
         {
-            if (_arrayOfTRuntimeInterfacesAlgorithm == null)
-            {
-                _arrayOfTRuntimeInterfacesAlgorithm = new SimpleArrayOfTRuntimeInterfacesAlgorithm(SystemModule);
-            }
+            _arrayOfTRuntimeInterfacesAlgorithm ??= new SimpleArrayOfTRuntimeInterfacesAlgorithm(SystemModule);
             return _arrayOfTRuntimeInterfacesAlgorithm;
         }
 
-        TypeDesc _asyncStateMachineBox;
+        private TypeDesc _asyncStateMachineBox;
         public TypeDesc AsyncStateMachineBoxType
         {
             get
             {
                 if (_asyncStateMachineBox == null)
                 {
-                    _asyncStateMachineBox = SystemModule.GetType("System.Runtime.CompilerServices", "AsyncTaskMethodBuilder`1").GetNestedType("AsyncStateMachineBox`1");
+                    _asyncStateMachineBox = SystemModule.GetType("System.Runtime.CompilerServices"u8, "AsyncTaskMethodBuilder`1"u8).GetNestedType("AsyncStateMachineBox`1"u8);
                     if (_asyncStateMachineBox == null)
                         throw new Exception();
                 }
@@ -196,32 +225,35 @@ namespace ILCompiler
     {
         private FieldLayoutAlgorithm _fallbackAlgorithm;
         private FieldLayoutAlgorithm _vectorFallbackAlgorithm;
-        private string _similarVectorName;
+        private byte[] _similarVectorName;
         private DefType _similarVectorOpenType;
-        private bool _vectorAbiIsStable;
 
-        public VectorOfTFieldLayoutAlgorithm(FieldLayoutAlgorithm fallbackAlgorithm, FieldLayoutAlgorithm vectorFallbackAlgorithm, string similarVector, bool vectorAbiIsStable = true)
+        public VectorOfTFieldLayoutAlgorithm(FieldLayoutAlgorithm fallbackAlgorithm, FieldLayoutAlgorithm vectorFallbackAlgorithm, ReadOnlySpan<byte> similarVector)
         {
             _fallbackAlgorithm = fallbackAlgorithm;
             _vectorFallbackAlgorithm = vectorFallbackAlgorithm;
-            _similarVectorName = similarVector;
-            _vectorAbiIsStable = vectorAbiIsStable;
+            _similarVectorName = similarVector.ToArray();
         }
 
-        private DefType GetSimilarVector(DefType vectorOfTType)
+        private InstantiatedType GetSimilarVector(DefType vectorOfTType)
         {
             if (_similarVectorOpenType == null)
             {
-                if (_similarVectorName == "Unknown")
+                if (_similarVectorName.SequenceEqual("Unknown"u8))
                     return null;
 
-                _similarVectorOpenType = ((MetadataType)vectorOfTType.GetTypeDefinition()).Module.GetType("System.Runtime.Intrinsics", _similarVectorName);
+                _similarVectorOpenType = ((MetadataType)vectorOfTType.GetTypeDefinition()).Module.GetType("System.Runtime.Intrinsics"u8, _similarVectorName);
             }
 
             return ((MetadataType)_similarVectorOpenType).MakeInstantiatedType(vectorOfTType.Instantiation);
         }
 
         public override bool ComputeContainsGCPointers(DefType type)
+        {
+            return false;
+        }
+
+        public override bool ComputeContainsByRefs(DefType type)
         {
             return false;
         }
@@ -251,7 +283,7 @@ namespace ILCompiler
                     ByteCountUnaligned = LayoutInt.Indeterminate,
                     ByteCountAlignment = LayoutInt.Indeterminate,
                     Offsets = fieldsAndOffsets.ToArray(),
-                    LayoutAbiStable = false,
+                    LayoutAbiStable = true,
                     IsVectorTOrHasVectorTFields = true,
                 };
                 return instanceLayout;
@@ -270,7 +302,7 @@ namespace ILCompiler
                     FieldAlignment = layoutFromSimilarIntrinsicVector.FieldAlignment,
                     FieldSize = layoutFromSimilarIntrinsicVector.FieldSize,
                     Offsets = layoutFromMetadata.Offsets,
-                    LayoutAbiStable = _vectorAbiIsStable,
+                    LayoutAbiStable = true,
                     IsVectorTOrHasVectorTFields = true,
                 };
 #else
@@ -278,10 +310,13 @@ namespace ILCompiler
                 {
                     ByteCountUnaligned = layoutFromSimilarIntrinsicVector.ByteCountUnaligned,
                     ByteCountAlignment = layoutFromMetadata.ByteCountAlignment,
-                    FieldAlignment = layoutFromMetadata.FieldAlignment,
+                    // On wasm Vector<T> is passed as a v128 and must share its 16-byte alignment.
+                    FieldAlignment = type.Context.Target.IsWasm
+                        ? layoutFromSimilarIntrinsicVector.FieldAlignment
+                        : layoutFromMetadata.FieldAlignment,
                     FieldSize = layoutFromSimilarIntrinsicVector.FieldSize,
                     Offsets = layoutFromMetadata.Offsets,
-                    LayoutAbiStable = _vectorAbiIsStable,
+                    LayoutAbiStable = true,
                     IsVectorTOrHasVectorTFields = true,
                 };
 #endif
@@ -296,7 +331,7 @@ namespace ILCompiler
         public override ValueTypeShapeCharacteristics ComputeValueTypeShapeCharacteristics(DefType type)
         {
             if (type.Context.Target.Architecture == TargetArchitecture.ARM64 &&
-                type.Instantiation[0].IsPrimitiveNumeric)
+                VectorFieldLayoutAlgorithm.IsSupportedVectorBaseType(type.Instantiation[0]))
             {
                 return type.InstanceFieldSize.AsInt switch
                 {
@@ -309,7 +344,7 @@ namespace ILCompiler
 
         public static bool IsVectorOfTType(DefType type)
         {
-            return type.IsIntrinsic && type.Namespace == "System.Numerics" && type.Name == "Vector`1";
+            return type.IsIntrinsic && type.Namespace == "System.Numerics"u8 && type.Name == "Vector`1"u8;
         }
     }
 }

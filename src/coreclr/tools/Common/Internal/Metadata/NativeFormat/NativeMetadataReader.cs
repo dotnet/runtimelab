@@ -89,7 +89,7 @@ namespace Internal.Metadata.NativeFormat
 
         internal void Validate(params HandleType[] permittedTypes)
         {
-            var myHandleType = (HandleType)(_value >> 24);
+            var myHandleType = (HandleType)((uint)_value >> 25);
             foreach (var hType in permittedTypes)
             {
                 if (myHandleType == hType)
@@ -106,14 +106,14 @@ namespace Internal.Metadata.NativeFormat
 
         public Handle(HandleType type, int offset)
         {
-            _value = (int)type << 24 | (int)offset;
+            _value = (int)type << 25 | (int)offset;
         }
 
-        public HandleType HandleType => (HandleType)(_value >> 24);
+        public HandleType HandleType => (HandleType)((uint)_value >> 25);
 
-        internal int Offset => _value & 0x00FFFFFF;
+        internal int Offset => _value & 0x01FFFFFF;
 
-        public bool IsNil => (_value & 0x00FFFFFF) == 0;
+        public bool IsNil => (_value & 0x01FFFFFF) == 0;
 
         public int ToIntToken() => _value;
 
@@ -140,20 +140,14 @@ namespace Internal.Metadata.NativeFormat
         }
     }
 
-    /// <summary>
-    /// ConstantReferenceValue can only be used to encapsulate null reference values,
-    /// and therefore does not actually store the value.
-    /// </summary>
-    public readonly partial struct ConstantReferenceValue
+    public readonly partial struct ByteCollection
     {
-        /// Always returns null value.
-        public object Value
-        { get { return null; } }
-    } // ConstantReferenceValue
+        public ReadOnlySpan<byte> AsSpan() => _reader.ReadLengthPrefixedBytes(_offset);
+    }
 
     public readonly partial struct ConstantStringValueHandle
     {
-        public bool StringEquals(string value, MetadataReader reader)
+        public bool StringEquals(ReadOnlySpan<char> value, MetadataReader reader)
         {
             return reader.StringEquals(this, value);
         }
@@ -194,7 +188,7 @@ namespace Internal.Metadata.NativeFormat
         {
             get
             {
-                return new Handle(((int)HandleType.Null) << 24);
+                return new Handle(((int)HandleType.Null) << 25);
             }
         }
 
@@ -216,17 +210,24 @@ namespace Internal.Metadata.NativeFormat
             return handle;
         }
 
-        internal bool StringEquals(ConstantStringValueHandle handle, string value)
+        internal bool StringEquals(ConstantStringValueHandle handle, ReadOnlySpan<char> value)
         {
             return _streamReader.StringEquals((uint)handle.Offset, value);
+        }
+
+        public ReadOnlySpan<byte> ReadStringAsBytes(ConstantStringValueHandle handle)
+        {
+            if (handle.IsNil)
+            {
+                return [];
+            }
+
+            return _streamReader.ReadLengthPrefixedBytes((uint)handle.Offset);
         }
     }
 
     internal sealed partial class MetadataHeader
     {
-        /// <todo>
-        /// Signature should be updated every time the metadata schema changes.
-        /// </todo>
         public const uint Signature = 0xDEADDFFD;
 
         /// <summary>

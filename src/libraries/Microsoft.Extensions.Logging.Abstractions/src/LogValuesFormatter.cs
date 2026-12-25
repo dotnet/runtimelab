@@ -17,7 +17,7 @@ namespace Microsoft.Extensions.Logging
     {
         private const string NullValue = "(null)";
         private readonly List<string> _valueNames = new List<string>();
-#if NET8_0_OR_GREATER
+#if NET
         private readonly CompositeFormat _format;
 #else
         private readonly string _format;
@@ -29,11 +29,17 @@ namespace Microsoft.Extensions.Logging
 
         public LogValuesFormatter(string format)
         {
-            ThrowHelper.ThrowIfNull(format);
+            ArgumentNullException.ThrowIfNull(format);
 
             OriginalFormat = format;
 
-            var vsb = new ValueStringBuilder(stackalloc char[256]);
+            scoped ValueStringBuilder vsb;
+            // SAFETY: To be audited
+            unsafe
+            {
+                vsb = new ValueStringBuilder(stackalloc char[256]);
+            }
+
             int scanIndex = 0;
             int endIndex = format.Length;
 
@@ -44,7 +50,7 @@ namespace Microsoft.Extensions.Logging
                 {
                     // No holes found.
                     _format =
-#if NET8_0_OR_GREATER
+#if NET
                         CompositeFormat.Parse(format);
 #else
                         format;
@@ -66,7 +72,7 @@ namespace Microsoft.Extensions.Logging
                     formatDelimiterIndex = formatDelimiterIndex < 0 ? closeBraceIndex : formatDelimiterIndex + openBraceIndex;
 
                     vsb.Append(format.AsSpan(scanIndex, openBraceIndex - scanIndex + 1));
-                    vsb.Append(_valueNames.Count.ToString());
+                    vsb.Append(_valueNames.Count.ToString(CultureInfo.InvariantCulture));
                     _valueNames.Add(format.Substring(openBraceIndex + 1, formatDelimiterIndex - openBraceIndex - 1));
                     vsb.Append(format.AsSpan(formatDelimiterIndex, closeBraceIndex - formatDelimiterIndex + 1));
 
@@ -75,7 +81,7 @@ namespace Microsoft.Extensions.Logging
             }
 
             _format =
-#if NET8_0_OR_GREATER
+#if NET
                 CompositeFormat.Parse(vsb.ToString());
 #else
                 vsb.ToString();
@@ -176,14 +182,14 @@ namespace Microsoft.Extensions.Logging
 
         internal string Format()
         {
-#if NET8_0_OR_GREATER
+#if NET
             return _format.Format;
 #else
             return _format;
 #endif
         }
 
-#if NET8_0_OR_GREATER
+#if NET
         internal string Format<TArg0>(TArg0 arg0)
         {
             return
@@ -222,7 +228,7 @@ namespace Microsoft.Extensions.Logging
         {
             if (index < 0 || index > _valueNames.Count)
             {
-                throw new IndexOutOfRangeException(nameof(index));
+                throw new IndexOutOfRangeException();
             }
 
             if (_valueNames.Count > index)
@@ -261,7 +267,13 @@ namespace Microsoft.Extensions.Logging
             // if the value implements IEnumerable but isn't itself a string, build a comma separated string.
             if (value is not string && value is IEnumerable enumerable)
             {
-                var vsb = new ValueStringBuilder(stackalloc char[256]);
+                scoped ValueStringBuilder vsb;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    vsb = new ValueStringBuilder(stackalloc char[256]);
+                }
+
                 bool first = true;
                 foreach (object? e in enumerable)
                 {
@@ -270,7 +282,10 @@ namespace Microsoft.Extensions.Logging
                         vsb.Append(", ");
                     }
 
-                    vsb.Append(e != null ? e.ToString() : NullValue);
+                    vsb.Append(
+                        e is IFormattable f ? f.ToString(null, CultureInfo.InvariantCulture) :
+                        e is not null ? e.ToString() :
+                        NullValue);
                     first = false;
                 }
                 stringValue = vsb.ToString();

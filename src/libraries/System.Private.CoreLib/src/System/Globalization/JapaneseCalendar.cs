@@ -27,12 +27,12 @@ namespace System.Globalization
     /// Calendar support range:
     ///     Calendar    Minimum     Maximum
     ///     ==========  ==========  ==========
-    ///     Gregorian   1868/09/08  9999/12/31
+    ///     Gregorian   1868/10/23  9999/12/31
     ///     Japanese    Meiji 01/01 Reiwa 7981/12/31
     /// </remarks>
     public partial class JapaneseCalendar : Calendar
     {
-        private static readonly DateTime s_calendarMinValue = new DateTime(1868, 9, 8);
+        private static readonly DateTime s_calendarMinValue = new DateTime(1868, 10, 23);
 
         public override DateTime MinSupportedDateTime => s_calendarMinValue;
 
@@ -75,7 +75,7 @@ namespace System.Globalization
                     new EraInfo(4, 1989, 1, 8, 1988, 1, 2019 - 1988, "\x5e73\x6210", "\x5e73", "H"),
                     new EraInfo(3, 1926, 12, 25, 1925, 1, 1989 - 1925, "\x662d\x548c", "\x662d", "S"),
                     new EraInfo(2, 1912, 7, 30, 1911, 1, 1926 - 1911, "\x5927\x6b63", "\x5927", "T"),
-                    new EraInfo(1, 1868, 1, 1, 1867, 1, 1912 - 1867, "\x660e\x6cbb", "\x660e", "M")
+                    new EraInfo(1, 1868, 10, 23, 1867, 1, 1912 - 1867, "\x660e\x6cbb", "\x660e", "M")
                 ];
         }
 

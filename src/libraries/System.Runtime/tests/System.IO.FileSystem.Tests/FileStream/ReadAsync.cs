@@ -5,6 +5,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 using Xunit;
 
 namespace System.IO.Tests
@@ -65,7 +66,7 @@ namespace System.IO.Tests
             }
         }
 
-        [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         [InlineData(0, true)] // 0 == no buffering
         [InlineData(4096, true)] // 4096 == default buffer size
         [InlineData(0, false)]
@@ -99,7 +100,7 @@ namespace System.IO.Tests
             }
         }
 
-        [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         [InlineData(FileShare.None, FileOptions.Asynchronous)] // FileShare.None: exclusive access
         [InlineData(FileShare.ReadWrite, FileOptions.Asynchronous)] // FileShare.ReadWrite: others can write to the file, the length can't be cached
         [InlineData(FileShare.None, FileOptions.None)]
@@ -123,7 +124,7 @@ namespace System.IO.Tests
                 await Task.WhenAll(reads);
                 // but when they are finished, the first buffer should contain valid data:
                 Assert.Equal(fileSize, reads.First().Result);
-                AssertExtensions.SequenceEqual(content, buffers.First().AsSpan(0, fileSize));
+                AssertExtensions.SequenceEqual(content.AsSpan(), buffers.First().AsSpan(0, fileSize));
                 // and other reads should return 0:
                 Assert.All(reads.Skip(1), read => Assert.Equal(0, read.Result));
                 // and the Position must be correct:
@@ -131,7 +132,7 @@ namespace System.IO.Tests
             }
         }
 
-        [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         [InlineData(true, true)]
         [InlineData(true, false)]
         [InlineData(false, false)]
@@ -191,6 +192,58 @@ namespace System.IO.Tests
     {
         protected override Task<int> ReadAsync(Stream stream, byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
             stream.ReadAsync(buffer, offset, count, cancellationToken);
+
+        [Theory]
+        [PlatformSpecific(TestPlatforms.AnyUnix)]
+        [InlineData(FileAccess.Read, false)]
+        [InlineData(FileAccess.Read, true)]
+        [InlineData(FileAccess.Write, false)]
+        [InlineData(FileAccess.Write, true)]
+        public async Task MemoryExceptionDoesNotAdvancePosition(FileAccess access, bool characterDevice)
+        {
+            SafeFileHandle handle;
+            if (!characterDevice)
+            {
+                string path = GetTestFilePath();
+                File.WriteAllBytes(path, new byte[16]);
+                handle = File.OpenHandle(path, FileMode.Open, access, FileShare.ReadWrite, FileOptions.Asynchronous);
+            }
+            else
+            {
+                handle = File.OpenNullHandle();
+            }
+
+            using FileStream stream = new(handle, access, bufferSize: 0);
+            Assert.True(stream.CanSeek);
+            stream.Position = 1;
+            using ThrowingMemoryManager manager = new();
+            Memory<byte> memory = manager.Buffer;
+
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            {
+                if (access == FileAccess.Read)
+                {
+                    await stream.ReadAsync(memory);
+                }
+                else
+                {
+                    await stream.WriteAsync(memory);
+                }
+            });
+            Assert.Equal(1, stream.Position);
+        }
+
+        [ConditionalFact(nameof(IsFullDeviceAvailable))]
+        [PlatformSpecific(TestPlatforms.Linux)]
+        public async Task WriteErrorDoesNotAdvancePosition()
+        {
+            using FileStream stream = new("/dev/full", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, bufferSize: 0, useAsync: true);
+            stream.Position = 1;
+            await Assert.ThrowsAsync<IOException>(async () => await stream.WriteAsync(new byte[4]));
+            Assert.Equal(1, stream.Position);
+        }
+
+        public static bool IsFullDeviceAvailable => File.Exists("/dev/full");
     }
 
     public class FileStream_BeginEndRead_AsyncReads : FileStream_AsyncReads

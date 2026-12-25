@@ -1,10 +1,11 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
-using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.IO.Enumeration;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
@@ -18,13 +19,19 @@ namespace System
         private const string TimeZoneDirectoryEnvironmentVariable = "TZDIR";
         private const string TimeZoneEnvironmentVariable = "TZ";
 
-#if TARGET_WASI || TARGET_BROWSER
-        // if TZDIR is set, then the embedded TZ data will be ignored and normal unix behavior will be used
-        private static readonly bool UseEmbeddedTzDatabase = string.IsNullOrEmpty(Environment.GetEnvironmentVariable(TimeZoneDirectoryEnvironmentVariable));
+#if TARGET_BROWSER
+        private static bool UseEmbeddedTzDatabase => true;
+#elif TARGET_WASI
+        // If TZDIR is set, use the file system instead of the embedded time zone database.
+        private static bool UseEmbeddedTzDatabase { get; } = string.IsNullOrEmpty(Environment.GetEnvironmentVariable(TimeZoneDirectoryEnvironmentVariable));
+#else
+        private static bool UseEmbeddedTzDatabase => false;
 #endif
 
         private static TimeZoneInfo GetLocalTimeZoneCore()
         {
+            if (Invariant) return Utc;
+
             // Without Registry support, create the TimeZoneInfo from a TZ file
             return GetLocalTimeZoneFromTzFile();
         }
@@ -69,6 +76,8 @@ namespace System
 
         private static TimeZoneInfoResult TryGetTimeZoneFromLocalMachineCore(string id, out TimeZoneInfo? value, out Exception? e)
         {
+            Debug.Assert(!Invariant);
+
             value = null;
             e = null;
 
@@ -78,11 +87,10 @@ namespace System
                 return TimeZoneInfoResult.TimeZoneNotFoundException;
             }
 
-            byte[]? rawData = null;
+            byte[]? rawData;
             string timeZoneDirectory = GetTimeZoneDirectory();
             string timeZoneFilePath = Path.Combine(timeZoneDirectory, id);
 
-#if TARGET_WASI || TARGET_BROWSER
             if (UseEmbeddedTzDatabase)
             {
                 if (!TryLoadEmbeddedTzFile(timeZoneFilePath, out rawData))
@@ -101,7 +109,6 @@ namespace System
 
                 return TimeZoneInfoResult.Success;
             }
-#endif
 
             try
             {
@@ -147,26 +154,30 @@ namespace System
         /// </remarks>
         private static IEnumerable<string> GetTimeZoneIds()
         {
+            if (Invariant)
+            {
+                return new string[] { "UTC" };
+            }
+
             try
             {
                 var fileName = Path.Combine(GetTimeZoneDirectory(), TimeZoneFileName);
-#if TARGET_WASI || TARGET_BROWSER
                 if (UseEmbeddedTzDatabase)
                 {
                     if (!TryLoadEmbeddedTzFile(fileName, out var rawData))
                     {
-                        return Array.Empty<string>();
+                        return [];
                     }
                     using var blobReader = new StreamReader(new MemoryStream(rawData), Encoding.UTF8);
                     return ParseTimeZoneIds(blobReader);
                 }
-#endif
+
                 using var reader = new StreamReader(fileName, Encoding.UTF8);
                 return ParseTimeZoneIds(reader);
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
-            return Array.Empty<string>();
+            return [];
         }
 
         private static List<string> ParseTimeZoneIds(StreamReader reader)
@@ -250,113 +261,6 @@ namespace System
             return id;
         }
 
-        private static string? GetDirectoryEntryFullPath(ref Interop.Sys.DirectoryEntry dirent, string currentPath)
-        {
-            ReadOnlySpan<char> direntName = dirent.GetName(stackalloc char[Interop.Sys.DirectoryEntry.NameBufferSize]);
-
-            if ((direntName.Length == 1 && direntName[0] == '.') ||
-                (direntName.Length == 2 && direntName[0] == '.' && direntName[1] == '.'))
-                return null;
-
-            return Path.Join(currentPath.AsSpan(), direntName);
-        }
-
-        /// <summary>
-        /// Enumerate files
-        /// </summary>
-        private static unsafe void EnumerateFilesRecursively(string path, Predicate<string> condition)
-        {
-            List<string>? toExplore = null; // List used as a stack
-
-            int bufferSize = Interop.Sys.GetReadDirRBufferSize();
-            byte[] dirBuffer = ArrayPool<byte>.Shared.Rent(bufferSize);
-            try
-            {
-                string currentPath = path;
-
-                fixed (byte* dirBufferPtr = dirBuffer)
-                {
-                    while (true)
-                    {
-                        IntPtr dirHandle = Interop.Sys.OpenDir(currentPath);
-                        if (dirHandle == IntPtr.Zero)
-                        {
-                            throw Interop.GetExceptionForIoErrno(Interop.Sys.GetLastErrorInfo(), currentPath, isDirError: true);
-                        }
-
-                        try
-                        {
-                            // Read each entry from the enumerator
-                            Interop.Sys.DirectoryEntry dirent;
-                            while (Interop.Sys.ReadDirR(dirHandle, dirBufferPtr, bufferSize, &dirent) == 0)
-                            {
-                                string? fullPath = GetDirectoryEntryFullPath(ref dirent, currentPath);
-                                if (fullPath == null)
-                                    continue;
-
-                                // Get from the dir entry whether the entry is a file or directory.
-                                // We classify everything as a file unless we know it to be a directory.
-                                bool isDir;
-                                if (dirent.InodeType == Interop.Sys.NodeType.DT_DIR)
-                                {
-                                    // We know it's a directory.
-                                    isDir = true;
-                                }
-                                else if (dirent.InodeType == Interop.Sys.NodeType.DT_LNK || dirent.InodeType == Interop.Sys.NodeType.DT_UNKNOWN)
-                                {
-                                    // It's a symlink or unknown: stat to it to see if we can resolve it to a directory.
-                                    // If we can't (e.g. symlink to a file, broken symlink, etc.), we'll just treat it as a file.
-
-                                    Interop.Sys.FileStatus fileinfo;
-                                    if (Interop.Sys.Stat(fullPath, out fileinfo) >= 0)
-                                    {
-                                        isDir = (fileinfo.Mode & Interop.Sys.FileTypes.S_IFMT) == Interop.Sys.FileTypes.S_IFDIR;
-                                    }
-                                    else
-                                    {
-                                        isDir = false;
-                                    }
-                                }
-                                else
-                                {
-                                    // Otherwise, treat it as a file.  This includes regular files, FIFOs, etc.
-                                    isDir = false;
-                                }
-
-                                // Yield the result if the user has asked for it.  In the case of directories,
-                                // always explore it by pushing it onto the stack, regardless of whether
-                                // we're returning directories.
-                                if (isDir)
-                                {
-                                    toExplore ??= new List<string>();
-                                    toExplore.Add(fullPath);
-                                }
-                                else if (condition(fullPath))
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                        finally
-                        {
-                            if (dirHandle != IntPtr.Zero)
-                                Interop.Sys.CloseDir(dirHandle);
-                        }
-
-                        if (toExplore == null || toExplore.Count == 0)
-                            break;
-
-                        currentPath = toExplore[toExplore.Count - 1];
-                        toExplore.RemoveAt(toExplore.Count - 1);
-                    }
-                }
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(dirBuffer);
-            }
-        }
-
         private static bool CompareTimeZoneFile(string filePath, byte[] buffer, byte[] rawData)
         {
             try
@@ -403,6 +307,8 @@ namespace System
         /// </summary>
         private static string FindTimeZoneId(byte[] rawData)
         {
+            Debug.Assert(!Invariant);
+
             // default to "Local" if we can't find the right tzfile
             string id = LocalId;
             string timeZoneDirectory = GetTimeZoneDirectory();
@@ -412,7 +318,7 @@ namespace System
 
             try
             {
-                EnumerateFilesRecursively(timeZoneDirectory, (string filePath) =>
+                foreach (string filePath in Directory.EnumerateFiles(timeZoneDirectory, "*", SearchOption.AllDirectories))
                 {
                     // skip the localtime and posixrules file, since they won't give us the correct id
                     if (!string.Equals(filePath, localtimeFilePath, StringComparison.OrdinalIgnoreCase)
@@ -428,11 +334,11 @@ namespace System
                             {
                                 id = id.Substring(timeZoneDirectory.Length);
                             }
-                            return true;
+
+                            break;
                         }
                     }
-                    return false;
-                });
+                }
             }
             catch (IOException) { }
             catch (SecurityException) { }
@@ -443,6 +349,8 @@ namespace System
 
         private static bool TryLoadTzFile(string tzFilePath, [NotNullWhen(true)] ref byte[]? rawData, [NotNullWhen(true)] ref string? id)
         {
+            Debug.Assert(!Invariant);
+
             if (File.Exists(tzFilePath))
             {
                 try
@@ -466,9 +374,11 @@ namespace System
             return false;
         }
 
-#if TARGET_WASI || TARGET_BROWSER
         private static bool TryLoadEmbeddedTzFile(string name, [NotNullWhen(true)] out byte[]? rawData)
         {
+            Debug.Assert(!Invariant);
+
+#if TARGET_WASI || TARGET_BROWSER
             IntPtr bytes = Interop.Sys.GetTimeZoneData(name, out int length);
             if (bytes == IntPtr.Zero)
             {
@@ -479,8 +389,10 @@ namespace System
             rawData = new byte[length];
             Marshal.Copy(bytes, rawData, 0, length);
             return true;
-        }
+#else
+            throw new PlatformNotSupportedException();
 #endif
+        }
 
         /// <summary>
         /// Gets the tzfile raw data for the current 'local' time zone using the following rules.
@@ -490,9 +402,14 @@ namespace System
         /// 2. Get the default TZ from the device
         /// 3. Use UTC if all else fails.
         ///
-        /// On WASI / Browser
-        /// 1. if TZDIR is not set, use TZ variable as id to embedded database.
-        /// 2. fall back to unix behavior if TZDIR is set.
+        /// On Browser
+        /// 1. Use the TZ variable as an id in the embedded database.
+        /// 2. Use UTC if TZ is unset, empty, an absolute path, or not found.
+        ///
+        /// On WASI
+        /// 1. If TZDIR is not set, use the TZ variable as an id in the embedded database.
+        /// 2. If TZDIR is set, use TZ as an absolute path or a path relative to TZDIR.
+        /// 3. Use UTC if no time zone data can be loaded.
         ///
         /// On all other platforms
         /// 1. Read the TZ environment variable.  If it is set, use it.
@@ -502,8 +419,11 @@ namespace System
         /// </summary>
         private static bool TryGetLocalTzFile([NotNullWhen(true)] out byte[]? rawData, [NotNullWhen(true)] out string? id)
         {
+            Debug.Assert(!Invariant);
+
             rawData = null;
             id = null;
+
             string? tzVariable = GetTzEnvironmentVariable();
 
             // If the env var is null, on iOS/tvOS, grab the default tz from the device.
@@ -513,12 +433,12 @@ namespace System
             {
 #if TARGET_MACCATALYST || TARGET_IOS || TARGET_TVOS
                 tzVariable = Interop.Sys.GetDefaultTimeZone();
-#elif TARGET_WASI || TARGET_BROWSER
-                if (UseEmbeddedTzDatabase)
+#else
+                if (UseEmbeddedTzDatabase || OperatingSystem.IsWasi())
                 {
                     return false; // use UTC
                 }
-#else
+
                 return
                     TryLoadTzFile("/etc/localtime", ref rawData, ref id) ||
                     TryLoadTzFile(Path.Combine(GetTimeZoneDirectory(), "localtime"), ref rawData, ref id);
@@ -545,7 +465,6 @@ namespace System
                 tzFilePath = tzVariable;
             }
 
-#if TARGET_WASI || TARGET_BROWSER
             if (UseEmbeddedTzDatabase)
             {
                 // embedded database only supports relative paths
@@ -560,7 +479,6 @@ namespace System
                 id = tzVariable;
                 return true;
             }
-#endif
 
             return TryLoadTzFile(tzFilePath, ref rawData, ref id);
         }
@@ -573,6 +491,8 @@ namespace System
         /// </summary>
         private static TimeZoneInfo GetLocalTimeZoneFromTzFile()
         {
+            Debug.Assert(!Invariant);
+
             byte[]? rawData;
             string? id;
             if (TryGetLocalTzFile(out rawData, out id))
@@ -590,9 +510,14 @@ namespace System
 
         private static string GetTimeZoneDirectory()
         {
+            if (UseEmbeddedTzDatabase)
+            {
+                return DefaultTimeZoneDirectory;
+            }
+
             string? tzDirectory = Environment.GetEnvironmentVariable(TimeZoneDirectoryEnvironmentVariable);
 
-            if (tzDirectory == null)
+            if (string.IsNullOrEmpty(tzDirectory))
             {
                 tzDirectory = DefaultTimeZoneDirectory;
             }

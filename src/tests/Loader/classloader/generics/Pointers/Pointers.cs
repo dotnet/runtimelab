@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 using Xunit;
+using TestLibrary;
 
 public unsafe class Pointers
 {
@@ -65,7 +66,6 @@ public unsafe class Pointers
                 func(default);
         }
     }
-
     [Fact]
     public static void Pointer()
     {
@@ -95,7 +95,6 @@ public unsafe class Pointers
             Assert.Equal(s, res2);
         }
     }
-
     [Fact]
     public static void PointerArray()
     {
@@ -143,7 +142,6 @@ public unsafe class Pointers
             Assert.True(structSpan.SequenceEqual(res2));
         }
     }
-
     [Fact]
     public static void FunctionPointer()
     {
@@ -174,7 +172,6 @@ public unsafe class Pointers
         }
 
     }
-
     [Fact]
     public static void FunctionPointerArray()
     {

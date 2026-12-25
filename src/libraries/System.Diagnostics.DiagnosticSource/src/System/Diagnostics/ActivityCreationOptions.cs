@@ -119,7 +119,11 @@ namespace System.Diagnostics
                 if (_samplerTags == null)
                 {
                     // Because the struct is readonly, we cannot directly assign _samplerTags. We have to workaround it by calling Unsafe.AsRef
-                    Unsafe.AsRef(in _samplerTags) = new ActivityTagsCollection();
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Unsafe.AsRef(in _samplerTags) = new ActivityTagsCollection();
+                    }
                 }
 
                 return _samplerTags!;
@@ -133,10 +137,25 @@ namespace System.Diagnostics
                 if (Parent is ActivityContext && IdFormat == ActivityIdFormat.W3C && _context == default)
                 {
                     Func<ActivityTraceId>? traceIdGenerator = Activity.TraceIdGenerator;
-                    ActivityTraceId id = traceIdGenerator == null ? ActivityTraceId.CreateRandom() : traceIdGenerator();
+                    ActivityTraceId id;
+                    ActivityTraceFlags activityTraceFlags = ActivityTraceFlags.None;
+
+                    if (traceIdGenerator is null)
+                    {
+                        id = ActivityTraceId.CreateRandom();
+                        activityTraceFlags = ActivityTraceFlags.RandomTraceId;
+                    }
+                    else
+                    {
+                        id = traceIdGenerator();
+                    }
 
                     // Because the struct is readonly, we cannot directly assign _context. We have to workaround it by calling Unsafe.AsRef
-                    Unsafe.AsRef(in _context) = new ActivityContext(id, default, ActivityTraceFlags.None);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Unsafe.AsRef(in _context) = new ActivityContext(id, default, activityTraceFlags);
+                    }
                 }
 
                 return _context.TraceId;
@@ -156,7 +175,14 @@ namespace System.Diagnostics
         }
 
         // SetTraceState is to set the _traceState without the need of copying the whole structure.
-        internal void SetTraceState(string? traceState) => Unsafe.AsRef(in _traceState) = traceState;
+        internal void SetTraceState(string? traceState)
+        {
+            // SAFETY: To be audited
+            unsafe
+            {
+                Unsafe.AsRef(in _traceState) = traceState;
+            }
+        }
 
         /// <summary>
         /// Retrieve Id format of to use for the Activity we may create.

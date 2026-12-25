@@ -18,14 +18,14 @@ namespace System.Runtime.InteropServices.JavaScript
 #if !DEBUG
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
 #endif
-        public unsafe void ToManaged(out long value)
+        public void ToManaged(out long value)
         {
-            if (slot.Type == MarshalerType.None)
+            if (slot.Kind == MarshalerKind.None)
             {
                 value = default;
                 return;
             }
-            value = (long)slot.DoubleValue;
+            value = (long)slot.Value.DoubleValue;
         }
 
         /// <summary>
@@ -43,8 +43,8 @@ namespace System.Runtime.InteropServices.JavaScript
                 throw new OverflowException(SR.Format(SR.ValueOutOf52BitRange, value, I52_MIN_VALUE, I52_MAX_VALUE));
             }
 
-            slot.Type = MarshalerType.Int52;
-            slot.DoubleValue = value;
+            slot.Kind = MarshalerKind.Int52;
+            slot.Value.DoubleValue = value;
         }
 
         /// <summary>
@@ -55,14 +55,14 @@ namespace System.Runtime.InteropServices.JavaScript
 #if !DEBUG
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
 #endif
-        public unsafe void ToManaged(out long? value)
+        public void ToManaged(out long? value)
         {
-            if (slot.Type == MarshalerType.None)
+            if (slot.Kind == MarshalerKind.None)
             {
                 value = null;
                 return;
             }
-            value = (long)slot.DoubleValue;
+            value = (long)slot.Value.DoubleValue;
         }
 
         /// <summary>
@@ -81,12 +81,12 @@ namespace System.Runtime.InteropServices.JavaScript
                 {
                     throw new OverflowException(SR.Format(SR.ValueOutOf52BitRange, value, I52_MIN_VALUE, I52_MAX_VALUE));
                 }
-                slot.Type = MarshalerType.Int52;
-                slot.DoubleValue = value.Value;
+                slot.Kind = MarshalerKind.Int52;
+                slot.Value.DoubleValue = value.Value;
             }
             else
             {
-                slot.Type = MarshalerType.None;
+                slot.Kind = MarshalerKind.None;
             }
         }
     }

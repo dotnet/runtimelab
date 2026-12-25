@@ -161,20 +161,12 @@ namespace System
                             // (with a ':' used in front of flags to help differentiate from binary operations, as flags can
                             // include '-' and '+').  While above we've special-cased common usage (e.g. %d, %s),
                             // for more complicated expressions we delegate to printf.
-                            int printfEnd = pos;
-                            for (; printfEnd < format.Length; printfEnd++) // find the end of the printf format string
-                            {
-                                char ec = format[printfEnd];
-                                if (ec == 'd' || ec == 'o' || ec == 'x' || ec == 'X' || ec == 's')
-                                {
-                                    break;
-                                }
-                            }
-                            if (printfEnd >= format.Length)
+                            int printfEnd = format.AsSpan(pos).IndexOfAny("doxXs"); // find the end of the printf format string
+                            if (printfEnd < 0)
                             {
                                 throw new InvalidOperationException(SR.IO_TermInfoInvalid);
                             }
-                            string printfFormat = format.Substring(pos - 1, printfEnd - pos + 2); // extract the format string
+                            string printfFormat = format.Substring(pos - 1, printfEnd + 2); // extract the format string
                             if (printfFormat.Length > 1 && printfFormat[1] == ':')
                             {
                                 printfFormat = printfFormat.Remove(1, 1);
@@ -356,15 +348,20 @@ namespace System
             /// <param name="format">The printf-style format string.</param>
             /// <param name="arg">The argument to format.  This must be an Int32 or a String.</param>
             /// <returns>The formatted string.</returns>
-            private static unsafe string FormatPrintF(string format, object arg)
+            private static string FormatPrintF(string format, object arg)
             {
                 Debug.Assert(arg is string || arg is int);
 
                 // Determine how much space is needed to store the formatted string.
                 string? stringArg = arg as string;
-                int neededLength = stringArg != null ?
-                    Interop.Sys.SNPrintF(null, 0, format, stringArg) :
-                    Interop.Sys.SNPrintF(null, 0, format, (int)arg);
+                int neededLength;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    neededLength = stringArg != null ?
+                        Interop.Sys.SNPrintF(null, 0, format, stringArg) :
+                        Interop.Sys.SNPrintF(null, 0, format, (int)arg);
+                }
                 if (neededLength == 0)
                 {
                     return string.Empty;
@@ -378,9 +375,14 @@ namespace System
                 byte[] bytes = new byte[neededLength + 1]; // extra byte for the null terminator
                 fixed (byte* ptr = &bytes[0])
                 {
-                    int length = stringArg != null ?
-                        Interop.Sys.SNPrintF(ptr, bytes.Length, format, stringArg) :
-                        Interop.Sys.SNPrintF(ptr, bytes.Length, format, (int)arg);
+                    int length;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        length = stringArg != null ?
+                            Interop.Sys.SNPrintF(ptr, bytes.Length, format, stringArg) :
+                            Interop.Sys.SNPrintF(ptr, bytes.Length, format, (int)arg);
+                    }
                     if (length != neededLength)
                     {
                         throw new InvalidOperationException(SR.InvalidOperation_PrintF);

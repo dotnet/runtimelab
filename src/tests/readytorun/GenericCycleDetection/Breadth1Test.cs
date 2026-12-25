@@ -4,6 +4,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using Xunit;
+using TestLibrary;
 
 public class Program
 {
@@ -191,7 +192,7 @@ public class Program
             };
         }
     }
-    
+
     [Fact]
     public static void BreadthTest()
     {

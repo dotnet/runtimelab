@@ -803,7 +803,10 @@ interp_compute_eh_vars (TransformData *td)
 				c->flags == MONO_EXCEPTION_CLAUSE_FILTER) {
 			InterpBasicBlock *bb = td->offset_to_bb [c->try_offset];
 			int try_end = c->try_offset + c->try_len;
-			g_assert (bb);
+			// If the bblock is detected as dead while traversing the IL code, the mapping for
+			// it is cleared. We can skip it.
+			if (!bb)
+				continue;
 			while (bb->il_offset != -1 && bb->il_offset < try_end) {
 				for (InterpInst *ins = bb->first_ins; ins != NULL; ins = ins->next) {
 					if (mono_interp_op_dregs [ins->opcode])
@@ -1058,7 +1061,7 @@ interp_compute_pruned_ssa_liveness (TransformData *td)
 			mono_bitset_foreach_bit (bb->live_in_set, i, td->renamable_vars_size) {
 				g_print (" %d", td->renamable_vars [i].var_index);
 			}
-			g_print (" }\n\tLIVE_OUT = {", bb->index);
+			g_print (" }\n\tLIVE_OUT = {");
 			mono_bitset_foreach_bit (bb->live_out_set, i, td->renamable_vars_size) {
 				g_print (" %d", td->renamable_vars [i].var_index);
 			}
@@ -1167,6 +1170,24 @@ insert_phi_nodes (TransformData *td)
 	}
 }
 
+static InterpInst*
+insert_tiering_def (TransformData *td, InterpBasicBlock *bb, InterpInst *prev_ins, int var_index)
+{
+	td->renamable_vars [td->vars [var_index].ext_index].ssa_fixed = TRUE;
+
+	InterpInst *def = interp_insert_ins_bb (td, bb, prev_ins, MINT_DEF_TIER_VAR);
+	def->sregs [0] = var_index;
+	def->dreg = var_index;
+	InterpVar *var_data = &td->vars [var_index];
+	if (!g_slist_find (var_data->declare_bbs, bb))
+		var_data->declare_bbs = g_slist_prepend (var_data->declare_bbs, bb);
+	if (td->verbose_level) {
+		g_print ("insert patchpoint var define in BB%d:\n\t", bb->index);
+		interp_dump_ins (def, td->data_items);
+	}
+	return def;
+}
+
 // Additional fixed vars, in addition to vars that are args to phi nodes
 static void
 insert_tiering_defs (TransformData *td)
@@ -1180,8 +1201,6 @@ insert_tiering_defs (TransformData *td)
 		for (unsigned int k = 0; k < td->renamable_vars_size; k++) {
 			int var_index = td->renamable_vars [k].var_index;
 			if (td->vars [var_index].il_global && mono_bitset_test_fast (bb->live_in_set, k)) {
-				td->renamable_vars [k].ssa_fixed = TRUE;
-
 				// Patchpoints introduce some complications since some variables have to be
 				// accessed from same offset between unoptimized and optimized methods.
 				//
@@ -1207,17 +1226,27 @@ insert_tiering_defs (TransformData *td)
 				// IL_VAR, the original one from BB0 and the one from patchpoint bblock from BB1. This
 				// will force a phi definition in BB2 and we will once again be force to access IL_VAR
 				// from the original offset that is equal to the one in unoptimized method.
-				InterpInst *def = interp_insert_ins_bb (td, bb, NULL, MINT_DEF_TIER_VAR);
-				def->sregs [0] = var_index;
-				def->dreg = var_index;
-				InterpVar *var_data = &td->vars [var_index];
-				// Record the new declaration for this var. Phi nodes insertion phase will account for this
-				if (!g_slist_find (var_data->declare_bbs, bb))
-					var_data->declare_bbs = g_slist_prepend (var_data->declare_bbs, bb);
-				if (td->verbose_level) {
-					g_print ("insert patchpoint var define in BB%d:\n\t", bb->index);
-					interp_dump_ins (def, td->data_items);
-				}
+				insert_tiering_def (td, bb, NULL, var_index);
+			}
+		}
+	}
+
+	// OSR in a finally handler can resume at its caller's continuation. EH blocks
+	// are outside the SSA CFG, so preserve the IL locals live across this return.
+	for (int i = 0; i < td->bblocks_count_no_eh; i++) {
+		InterpBasicBlock *bb = td->bblocks [i];
+		for (InterpInst *ins = bb->first_ins; ins != NULL; ins = ins->next) {
+			if (ins->opcode != MINT_TIER_PATCHPOINT_DATA)
+				continue;
+			InterpInst *call = ins->prev;
+			g_assert (call && call->opcode == MINT_CALL_HANDLER);
+			if (!td->clause_has_patchpoint [call->data [2]])
+				continue;
+			unsigned int k;
+			mono_bitset_foreach_bit (bb->live_out_set, k, td->renamable_vars_size) {
+				int var_index = td->renamable_vars [k].var_index;
+				if (td->vars [var_index].il_global)
+					ins = insert_tiering_def (td, bb, ins, var_index);
 			}
 		}
 	}
@@ -3124,6 +3153,7 @@ retry_instruction:
 						ins->data [2] = GINT_TO_UINT16 (ldsize);
 
 						interp_clear_ins (ins->prev);
+						td->var_values [ins->dreg].def = ins;
 					}
 					if (td->verbose_level) {
 						g_print ("Replace ldloca/ldobj_vt pair :\n\t");
@@ -3204,6 +3234,7 @@ retry_instruction:
 						ins->data [2] = vtsize;
 
 						interp_clear_ins (ins->prev);
+						td->var_values [ins->dreg].def = ins;
 
 						// MINT_MOV_DST_OFF doesn't work if dreg is allocated at the same location as the
 						// field value to be stored, because its behavior is not atomic in nature. We first
@@ -3400,9 +3431,11 @@ interp_super_instructions (TransformData *td)
 		current_liveness.bb_dfs_index = bb->dfs_index;
 		current_liveness.ins_index = 0;
 		for (InterpInst *ins = bb->first_ins; ins != NULL; ins = ins->next) {
-			int opcode = ins->opcode;
+			int opcode;
 			if (bb->dfs_index >= td->bblocks_count_no_eh || bb->dfs_index == -1 || (ins->flags & INTERP_INST_FLAG_LIVENESS_MARKER))
 				current_liveness.ins_index++;
+retry_ins:
+			opcode = ins->opcode;
 			if (MINT_IS_NOP (opcode))
 				continue;
 
@@ -3801,9 +3834,7 @@ interp_super_instructions (TransformData *td)
 								g_print ("superins: ");
 								interp_dump_ins (ins, td->data_items);
 							}
-							// The newly added opcode could be part of further superinstructions. Retry
-							ins = ins->prev;
-							continue;
+							goto retry_ins;
 						}
 					}
 				}
@@ -3844,9 +3875,12 @@ interp_super_instructions (TransformData *td)
 					if (def->opcode != MINT_DEF_ARG && def->opcode != MINT_PHI && def->opcode != MINT_DEF_TIER_VAR &&
 							!(def->flags & INTERP_INST_FLAG_PROTECTED_NEWOBJ)) {
 						int dreg = ins->dreg;
+						if (var_has_indirects (td, dreg)) {
+							// Don't bother with indirect locals
+						}
 						// if var is not ssa or it is a renamed fixed, then we can't replace the dreg
 						// since there can be conflicting liveness, unless the instructions are adjacent
-						if ((var_is_ssa_form (td, dreg) && !td->vars [dreg].renamed_ssa_fixed) ||
+						else if ((var_is_ssa_form (td, dreg) && !td->vars [dreg].renamed_ssa_fixed) ||
 								interp_prev_ins (ins) == def) {
 							def->dreg = dreg;
 

@@ -17,6 +17,8 @@
 
 The runtime repo can be worked with on Windows, Linux, macOS, and FreeBSD. Each platform has its own specific requirements to work properly, and not all architectures are supported for dev work. That said, the builds can target a wider range of platforms beyond the ones mentioned earlier. You can see it as there are always two platforms at play whenever you are working with builds in the runtime repo:
 
+For WebAssembly-specific development workflows, see [WebAssembly Documentation](wasm-documentation.md).
+
 - **The Build Platform:** This is the platform of the machine where you cloned the runtime repo and therefore where all your build tools are running on. The following table shows the OS and architecture combinations that we currently support, as well as links to each OS's requirements doc. If you are using WSL directly (i.e. not Docker), then follow the Linux requirements doc.
 
 | Chip  | Windows  | Linux    | macOS    | FreeBSD  |
@@ -35,7 +37,7 @@ Additionally, keep in mind that cloning the full history of this repo takes roug
 
 The runtime repo consists of three major components:
 
-- The Runtimes (CoreCLR and Mono)
+- The Runtimes (CoreCLR and NativeAOT)
 - The Libraries
 - The Hosts and Installers
 
@@ -59,9 +61,7 @@ To work with the runtime repo, there are three supported configurations (one is 
 
 ### Build Components
 
-- **Runtime**: The execution engine for managed code. There are two different implementations, both written in C or C++:
-  - *CoreCLR*: The comprehensive execution engine originally born from .NET Framework. Its source code lives under the [src/coreclr](/src/coreclr) subtree.
-  - *Mono*: A slimmer runtime than CoreCLR, originally born open-source to bring .NET and C# support to non-Windows platforms. Due to its lightweight nature, it is less affected in terms of speed when working with the *Debug* configuration. Its source code lives under the [src/mono](/src/mono) subtree.
+- **Runtime**: The execution engines for managed code. CoreCLR provides the JIT-based runtime, while NativeAOT provides an ahead-of-time-compiled runtime. Their source code lives under the [src/coreclr](/src/coreclr) subtree.
 
 - **CoreLib** *(also known as System.Private.CoreLib)*: The lowest level managed library. It is directly related to the runtime, which means it must be built in the matching configuration (e.g. Building a *Debug* runtime means *CoreLib* must also be in *Debug*). The `clr` subset includes both, the *Runtime* and the *CoreLib* components, so you usually don't have to worry about that. There are, however, some special cases where you might need to build the components separately. The runtime agnostic code for this library can be found at [src/libraries/System.Private.CoreLib/src](/src/libraries/System.Private.CoreLib/src/README.md).
 
@@ -87,7 +87,6 @@ The main subset values are:
 - `Libs`: All the libraries components, excluding their tests. This includes the libraries' native parts, refs, source assemblies, and their packages and test infrastructure.
 - `Packs`: The shared framework packs, archives, bundles, installers, and the framework pack tests.
 - `Host`: The .NET hosts, packages, hosting libraries, and their tests.
-- `Mono`: The Mono runtime and its CoreLib.
 
 Some subsets are subsequently divided into smaller pieces, giving you more flexibility as to what to build/rebuild depending on what you're working on. For a full list of all the supported subsets, run the build script, passing `help` as the argument to the `subset` flag.
 
@@ -123,7 +122,6 @@ Now that you've got the general idea on how to get started, it is important to m
 
 - [CoreCLR](/docs/workflow/building/coreclr/README.md)
 - [Libraries](/docs/workflow/building/libraries/README.md)
-- [Mono](/docs/workflow/building/mono/README.md)
 
 **NOTE:** *NativeAOT* is part of CoreCLR, but it has its own specifics when it comes to building. We have a separate doc dedicated to it [over here](/docs/workflow/building/coreclr/nativeaot.md).
 
@@ -140,7 +138,6 @@ Building the components of the repo is just part of the experience. The runtime 
 - [CoreCLR](/docs/workflow/testing/coreclr/testing.md)
   - [NativeAOT](/docs/workflow/building/coreclr/nativeaot.md#running-tests)
 - [Libraries](/docs/workflow/testing/libraries/testing.md)
-- [Mono](/docs/workflow/testing/mono/testing.md)
 
 ### Performance Analysis
 

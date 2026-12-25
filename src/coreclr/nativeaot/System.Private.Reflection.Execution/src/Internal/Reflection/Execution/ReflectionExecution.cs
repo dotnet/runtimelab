@@ -10,7 +10,7 @@
 //
 //        Internal.Reflection.Core.Execution has an abstract model
 //        for an "execution engine" - this contract provides the
-//        concrete implementation of this model for Redhawk.
+//        concrete implementation of this model for NativeAOT.
 //
 //
 //      Implemented by:
@@ -18,7 +18,7 @@
 //        N/A on desktop:
 //
 //      Consumed by:
-//        Redhawk app's directly via an under-the-hood ILTransform.
+//        NativeAOT app's directly via an under-the-hood ILTransform.
 //        System.Private.CoreLib.dll, via a callback (see Internal.System.Runtime.Augment)
 //
 
@@ -51,7 +51,7 @@ namespace Internal.Reflection.Execution
             ExecutionEnvironment = executionEnvironment;
         }
 
-        public static bool TryGetMethodMetadataFromStartAddress(IntPtr methodStartAddress, out MetadataReader reader, out TypeDefinitionHandle typeHandle, out MethodHandle methodHandle)
+        public static bool TryGetMethodMetadataFromAddress(IntPtr address, bool isFunctionPointer, out MetadataReader reader, out TypeDefinitionHandle typeHandle, out MethodHandle methodHandle)
         {
             reader = null;
             typeHandle = default(TypeDefinitionHandle);
@@ -62,7 +62,7 @@ namespace Internal.Reflection.Execution
                 return false;
 
             RuntimeTypeHandle declaringTypeHandle = default(RuntimeTypeHandle);
-            if (!ExecutionEnvironment.TryGetMethodForStartAddress(methodStartAddress,
+            if (!ExecutionEnvironment.TryGetMethodForAddress(address, isFunctionPointer,
                 ref declaringTypeHandle, out QMethodDefinition qMethodDefinition))
                 return false;
 
@@ -84,7 +84,7 @@ namespace Internal.Reflection.Execution
         public static MethodBase GetMethodBaseFromStartAddressIfAvailable(IntPtr methodStartAddress)
         {
             RuntimeTypeHandle declaringTypeHandle = default(RuntimeTypeHandle);
-            if (!ExecutionEnvironment.TryGetMethodForStartAddress(methodStartAddress,
+            if (!ExecutionEnvironment.TryGetMethodForAddress(methodStartAddress, isFunctionPointer: false,
                 ref declaringTypeHandle, out QMethodDefinition qMethodDefinition))
             {
                 return null;
@@ -92,6 +92,17 @@ namespace Internal.Reflection.Execution
 
             // We don't use the type argument handles as we want the uninstantiated method info
             return ExecutionDomain.GetMethod(declaringTypeHandle, qMethodDefinition, genericMethodTypeArgumentHandles: null);
+        }
+
+        public static MethodBase GetMethodBaseFromOriginalLdftnResult(IntPtr methodStartAddress, RuntimeTypeHandle declaringTypeHandle)
+        {
+            if (!ExecutionEnvironment.TryGetMethodForOriginalLdFtnResult(methodStartAddress,
+                ref declaringTypeHandle, out QMethodDefinition qMethodDefinition, out RuntimeTypeHandle[] genericMethodTypeArgumentHandles))
+            {
+                return null;
+            }
+
+            return ExecutionDomain.GetMethod(declaringTypeHandle, qMethodDefinition, genericMethodTypeArgumentHandles);
         }
 
         internal static ExecutionEnvironmentImplementation ExecutionEnvironment { get; private set; }

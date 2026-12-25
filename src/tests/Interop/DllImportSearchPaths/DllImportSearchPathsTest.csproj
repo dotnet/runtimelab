@@ -4,37 +4,53 @@
     <!-- in its output folder for the purpose of testing assembly loading. -->
     <RequiresProcessIsolation>true</RequiresProcessIsolation>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <SetIlcRPath>false</SetIlcRPath>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="*.cs" />
     <Compile Include="../NativeLibrary/NativeLibraryToLoad/NativeLibraryToLoad.cs" />
-    <CMakeProjectReference Include="../NativeLibrary/NativeLibraryToLoad/CMakeLists.txt" />
+    <NativeProjectReference Include="../NativeLibrary/NativeLibraryToLoad/CMakeLists.txt" />
+    <NativeProjectReference Include="NativeLibraryWithDependency/CMakeLists.txt" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(TestLibraryProjectPath)" />
   </ItemGroup>
 
   <PropertyGroup>
     <LibrarySubdirectory>$(OutputPath)/subdirectory</LibrarySubdirectory>
   </PropertyGroup>
 
-  <Target Name="SetUpSubdirectoryNative" AfterTargets="CopyNativeProjectBinaries">
+  <Target Name="SetUpSubdirectoryNative" AfterTargets="CopyAllNativeProjectReferenceBinaries" Condition="'$(_CopyNativeProjectBinaries)' == 'true'">
     <ItemGroup>
       <NativeLibrariesToMove Include="$(OutDir)/libNativeLibrary.*" />
+      <NativeLibrariesToMove Include="$(OutDir)/libNativeLibraryWithDependency.*" />
       <NativeLibrariesToMove Include="$(OutDir)/NativeLibrary.*" />
+      <NativeLibrariesToMove Include="$(OutDir)/NativeLibraryWithDependency.*" />
     </ItemGroup>
-    <Move SourceFiles="@(NativeLibrariesToMove)" DestinationFiles="@(NativeLibrariesToMove -> '$(LibrarySubdirectory)/%(Filename)%(Extension)')"/>
+    <ItemGroup>
+      <NativeLibrariesToCopy Include="@(NativeLibrariesToMove)" Condition="'%(Filename)' == 'NativeLibrary' or '%(Filename)' == 'libNativeLibrary'" />
+    </ItemGroup>
+    <!-- NativeLibrary has multiple copies so tests can load different ones without using a cached load -->
+    <Copy SourceFiles="@(NativeLibrariesToCopy)" DestinationFiles="@(NativeLibrariesToCopy -> '$(LibrarySubdirectory)/%(Filename)-copy%(Extension)')" />
+    <Copy SourceFiles="@(NativeLibrariesToCopy)" DestinationFiles="@(NativeLibrariesToCopy -> '$(LibrarySubdirectory)/%(Filename)-default-flags%(Extension)')" />
+    <Copy SourceFiles="@(NativeLibrariesToCopy)" DestinationFiles="@(NativeLibrariesToCopy -> '$(LibrarySubdirectory)/%(Filename)-system32%(Extension)')" />
+    <Move SourceFiles="@(NativeLibrariesToMove)" DestinationFiles="@(NativeLibrariesToMove -> '$(LibrarySubdirectory)/%(Filename)%(Extension)')" />
   </Target>
 
-  <Target Name="SetUpSubdirectoryManaged" AfterTargets="Build">
+  <Target Name="SetUpSubdirectoryManaged" AfterTargets="Build" Condition="'$(_WillCLRTestProjectBuild)' == 'true'">
     <ItemGroup>
       <AssembliesToCopy Include="$(OutDir)/$(TargetName).dll" />
     </ItemGroup>
     <Copy SourceFiles="@(AssembliesToCopy)" DestinationFiles="@(AssembliesToCopy -> '$(LibrarySubdirectory)/%(Filename)%(Extension)')"/>
   </Target>
 
-  <Target Name="SetUpAOTDirectory" Condition="'$(TestBuildMode)' == 'nativeaot'" AfterTargets="Build">
+  <Target Name="SetUpAOTDirectory" Condition="'$(TestBuildMode)' == 'nativeaot' and '$(_WillCLRTestProjectBuild)' == 'true'" AfterTargets="Build">
     <ItemGroup>
-      <NativeLibrariesToCopy Include="$(LibrarySubdirectory)/libNativeLibrary.*" />
-      <NativeLibrariesToCopy Include="$(LibrarySubdirectory)/NativeLibrary.*" />
+      <NativeLibrariesToCopyAOT Include="$(LibrarySubdirectory)/libNativeLibrary.*" />
+      <NativeLibrariesToCopyAOT Include="$(LibrarySubdirectory)/NativeLibrary.*" />
     </ItemGroup>
-    <Copy SourceFiles="@(NativeLibrariesToCopy)" DestinationFiles="@(NativeLibrariesToCopy -> '$(NativeOutputPath)/%(Filename)-in-native%(Extension)')" />
+    <Copy SourceFiles="@(NativeLibrariesToCopyAOT)" DestinationFiles="@(NativeLibrariesToCopyAOT -> '$(NativeOutputPath)/%(Filename)-in-native%(Extension)')" />
+    <Copy SourceFiles="@(NativeLibrariesToCopyAOT)" DestinationFiles="@(NativeLibrariesToCopyAOT -> '$(NativeOutputPath)/%(Filename)-in-native-default-flags%(Extension)')" />
+    <Copy SourceFiles="@(NativeLibrariesToCopyAOT)" DestinationFiles="@(NativeLibrariesToCopyAOT -> '$(NativeOutputPath)/%(Filename)-in-native-system32%(Extension)')" />
   </Target>
 </Project>

@@ -3,11 +3,15 @@
 
 using System.ComponentModel;
 using System.Globalization;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.DirectoryServices.Tests;
 using System.Linq;
 using Xunit;
 using System.Collections.Generic;
+using System.Security.Principal;
+using Microsoft.DotNet.XUnitExtensions;
+using Microsoft.Win32.SafeHandles;
 
 namespace System.DirectoryServices.AccountManagement.Tests
 {
@@ -53,7 +57,7 @@ namespace System.DirectoryServices.AccountManagement.Tests
             Assert.Throws<ArgumentException>(() => new GroupPrincipal(context, null));
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestCurrentUser()
         {
             using (PrincipalContext context = DomainContext)
@@ -64,7 +68,72 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer), nameof(IsDomainJoinedClient))]
+#if !NETFRAMEWORK
+        private const int Logon32LogonNetwork = 3;
+        private const int Logon32LogonNetworkCleartext = 8;
+
+        [ConditionalTheory(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer), nameof(IsDomainJoinedClient))]
+        [InlineData(Logon32LogonNetwork)]
+        [InlineData(Logon32LogonNetworkCleartext)]
+        public void GetAuthorizationGroups_Impersonated(int logonType)
+        {
+            if (logonType == Logon32LogonNetwork)
+            {
+                Type utilsType = typeof(PrincipalContext).Assembly.GetType("System.DirectoryServices.AccountManagement.Utils", throwOnError: true);
+                MethodInfo isMachineDC = utilsType.GetMethod("IsMachineDC", BindingFlags.Static | BindingFlags.NonPublic);
+                if (!(bool)isMachineDC.Invoke(null, new object[] { null }))
+                {
+                    throw new SkipTestException("Network logon coverage requires a local domain controller.");
+                }
+            }
+
+            UserData userData = UserData.GenerateUserData("Authz" + Guid.NewGuid().ToString("N").Substring(0, 10));
+            try
+            {
+                using PrincipalContext context = DomainContext;
+                using UserPrincipal user = CreateUser(context, userData);
+                using (PrincipalSearchResult<Principal> groups = user.GetAuthorizationGroups())
+                {
+                    Assert.NotEmpty(groups);
+                }
+
+                string domain = string.Join(".", user.DistinguishedName.Split(',')
+                    .Where(part => part.StartsWith("DC=", StringComparison.OrdinalIgnoreCase))
+                    .Select(part => part.Substring(3)));
+                string userName = $"{userData.Name}@{domain}";
+                user.UserPrincipalName = userName;
+                user.Save();
+                string sid = user.Sid.Value;
+
+                bool loggedOn = LogonUser(userName, null, userData.Password, logonType, 0, out SafeAccessTokenHandle token);
+                using (token)
+                {
+                    Assert.True(loggedOn, new Win32Exception(Marshal.GetLastPInvokeError()).Message);
+                    WindowsIdentity.RunImpersonated(token, () =>
+                    {
+                        using var impersonatedContext = new PrincipalContext(ContextType.Domain, LdapConfiguration.Configuration.ServerName, userName, userData.Password);
+                        using UserPrincipal impersonatedUser = UserPrincipal.FindByIdentity(impersonatedContext, IdentityType.Sid, sid);
+                        Assert.NotNull(impersonatedUser);
+                        using PrincipalSearchResult<Principal> groups = impersonatedUser.GetAuthorizationGroups();
+                        FieldInfo resultSetField = typeof(PrincipalSearchResult<Principal>).GetField("_resultSet", BindingFlags.Instance | BindingFlags.NonPublic);
+                        Assert.NotNull(resultSetField);
+                        Assert.Equal("AuthZSet", resultSetField.GetValue(groups)?.GetType().Name);
+                        Assert.NotEmpty(groups);
+                    });
+                }
+            }
+            finally
+            {
+                DeleteUser(userData.Name);
+            }
+        }
+
+        // SAFETY: To be audited
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static safe extern bool LogonUser(string userName, string domain, string password, int logonType, int logonProvider, out SafeAccessTokenHandle token);
+#endif
+
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer), nameof(IsDomainJoinedClient))]
         public void TestCurrentUserContext()
         {
             using (PrincipalContext context = DomainContext)
@@ -76,7 +145,7 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestCurrentUserUsingSearchFilter()
         {
             using (PrincipalContext context = DomainContext)
@@ -87,7 +156,7 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestGuestsGroup()
         {
             using (PrincipalContext context = DomainContext)
@@ -99,7 +168,7 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestAddingUser()
         {
             UserData u1 = UserData.GenerateUserData("CoreFxUser1");
@@ -138,7 +207,7 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestAddingGroup()
         {
             GroupData gd1 = GroupData.GenerateGroupData("CoreFXGroup1");
@@ -177,7 +246,7 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestAddingUserToAGroup()
         {
             UserData u1 = UserData.GenerateUserData("CoreFxUser4");
@@ -225,7 +294,7 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestDeleteUserAndGroup()
         {
             UserData u1 = UserData.GenerateUserData("CoreFxUser5");
@@ -267,7 +336,7 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestNegativeCases()
         {
             UserData u1 = UserData.GenerateUserData("CoreFxUser6");
@@ -316,7 +385,7 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestInvalidSaves()
         {
             UserData u1 = UserData.GenerateUserData("CoreFxUser9");
@@ -337,7 +406,7 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestComputerContext()
         {
             using (PrincipalContext context = DomainContext)
@@ -365,14 +434,14 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestComputerNegativeCases()
         {
             using var context = DomainContext;
 
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestUpdateUserAndGroupData()
         {
             UserData u1 = UserData.GenerateUserData("CoreFxUser7");
@@ -407,7 +476,7 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestCredentials()
         {
             UserData u1 = UserData.GenerateUserData("CoreFxUser8");
@@ -432,7 +501,7 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestCustomUserAttributes()
         {
             var userData = CustomUserData.GenerateUserData("CustomCoreFxUser1");
@@ -464,7 +533,7 @@ namespace System.DirectoryServices.AccountManagement.Tests
             }
         }
 
-        [ConditionalFact(nameof(IsActiveDirectoryServer))]
+        [ConditionalFact(typeof(AccountManagementTests), nameof(IsActiveDirectoryServer))]
         public void TestMultiValueCustomAttributes()
         {
             var userData = CustomUserData.GenerateUserData("CustomCoreFxUser2");

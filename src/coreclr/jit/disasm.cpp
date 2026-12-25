@@ -18,6 +18,11 @@
 /*****************************************************************************/
 
 #ifdef USE_COREDISTOOLS
+#ifdef HOST_UNIX
+#include <dlfcn.h>
+#include <minipal/getexepath.h>
+#endif // HOST_UNIX
+
 // The loggers have no way to pass a context variable, so this is a global.
 FILE* g_disAsmFileCorDisTools;
 #endif // USE_COREDISTOOLS
@@ -625,7 +630,7 @@ size_t DisAssembler::disCchRegRelMember(
         case DISX86::trmtaTrap:
         case DISX86::trmtaTrapCc:
 
-            var = disComp->codeGen->siStackVarName((size_t)(pdis->Addr() - disStartAddr), pdis->Cb(), reg, disp);
+            var = m_compiler->codeGen->siStackVarName((size_t)(pdis->Addr() - disStartAddr), pdis->Cb(), reg, disp);
             if (var)
             {
                 swprintf_s(wz, cchMax, W("%hs+%Xh '%hs'"), getRegName(reg), disp, var);
@@ -720,7 +725,7 @@ size_t DisAssembler::disCchRegRelMember(
         case DISARM64::TRMTA::trmtaTrap:
         case DISARM64::TRMTA::trmtaTrapCc:
 
-            var = disComp->codeGen->siStackVarName((size_t)(pdis->Addr() - disStartAddr), pdis->Cb(), reg, disp);
+            var = m_compiler->codeGen->siStackVarName((size_t)(pdis->Addr() - disStartAddr), pdis->Cb(), reg, disp);
             if (var)
             {
                 swprintf_s(wz, cchMax, W("%hs+%Xh '%hs'"), getRegName(reg), disp, var);
@@ -824,7 +829,7 @@ size_t DisAssembler::disCchRegMember(const DIS* pdis, DIS::REGA reg, _In_reads_(
     return 0;
 
 #if 0
-    const char * var = disComp->codeGen->siRegVarName(
+    const char * var = m_compiler->codeGen->siRegVarName(
                                             (size_t)(pdis->Addr() - disStartAddr),
                                             pdis->Cb(),
                                             reg);
@@ -872,7 +877,7 @@ AddrToMethodHandleMap* DisAssembler::GetAddrToMethodHandleMap()
 {
     if (disAddrToMethodHandleMap == nullptr)
     {
-        disAddrToMethodHandleMap = new (disComp->getAllocator()) AddrToMethodHandleMap(disComp->getAllocator());
+        disAddrToMethodHandleMap = new (m_compiler->getAllocator()) AddrToMethodHandleMap(m_compiler->getAllocator());
     }
     return disAddrToMethodHandleMap;
 }
@@ -884,7 +889,8 @@ AddrToMethodHandleMap* DisAssembler::GetHelperAddrToMethodHandleMap()
 {
     if (disHelperAddrToMethodHandleMap == nullptr)
     {
-        disHelperAddrToMethodHandleMap = new (disComp->getAllocator()) AddrToMethodHandleMap(disComp->getAllocator());
+        disHelperAddrToMethodHandleMap =
+            new (m_compiler->getAllocator()) AddrToMethodHandleMap(m_compiler->getAllocator());
     }
     return disHelperAddrToMethodHandleMap;
 }
@@ -896,7 +902,7 @@ AddrToAddrMap* DisAssembler::GetRelocationMap()
 {
     if (disRelocationMap == nullptr)
     {
-        disRelocationMap = new (disComp->getAllocator()) AddrToAddrMap(disComp->getAllocator());
+        disRelocationMap = new (m_compiler->getAllocator()) AddrToAddrMap(m_compiler->getAllocator());
     }
     return disRelocationMap;
 }
@@ -1401,13 +1407,13 @@ const char* DisAssembler::disGetMethodFullName(size_t addr)
     // First check the JIT helper table: they're very common.
     if (GetHelperAddrToMethodHandleMap()->Lookup(addr, &res))
     {
-        return disComp->eeGetMethodFullName(res);
+        return m_compiler->eeGetMethodFullName(res);
     }
 
     // Next check the "normal" registered call targets
     if (GetAddrToMethodHandleMap()->Lookup(addr, &res))
     {
-        return disComp->eeGetMethodFullName(res);
+        return m_compiler->eeGetMethodFullName(res);
     }
 
     return nullptr;
@@ -1423,12 +1429,12 @@ const char* DisAssembler::disGetMethodFullName(size_t addr)
 
 void DisAssembler::disSetMethod(size_t addr, CORINFO_METHOD_HANDLE methHnd)
 {
-    if (!disComp->opts.doLateDisasm)
+    if (!m_compiler->opts.doLateDisasm)
     {
         return;
     }
 
-    if (disComp->eeGetHelperNum(methHnd))
+    if (m_compiler->eeGetHelperNum(methHnd))
     {
         DISASM_DUMP("Helper function: %p => %p\n", addr, methHnd);
         GetHelperAddrToMethodHandleMap()->Set(addr, methHnd, AddrToMethodHandleMap::SetKind::Overwrite);
@@ -1450,7 +1456,7 @@ void DisAssembler::disSetMethod(size_t addr, CORINFO_METHOD_HANDLE methHnd)
 
 void DisAssembler::disRecordRelocation(size_t relocAddr, size_t targetAddr)
 {
-    if (!disComp->opts.doLateDisasm)
+    if (!m_compiler->opts.doLateDisasm)
     {
         return;
     }
@@ -1471,7 +1477,7 @@ void DisAssembler::disAsmCode(BYTE*  hotCodePtr,
                               BYTE*  coldCodePtrRW,
                               size_t coldCodeSize)
 {
-    if (!disComp->opts.doLateDisasm)
+    if (!m_compiler->opts.doLateDisasm)
     {
         return;
     }
@@ -1482,21 +1488,17 @@ void DisAssembler::disAsmCode(BYTE*  hotCodePtr,
 
 #ifdef DEBUG
     // Should we make it diffable?
-    disDiffable = disComp->opts.dspDiffable;
+    disDiffable = m_compiler->opts.dspDiffable;
 #else  // !DEBUG
     // NOTE: non-debug builds are always diffable!
     disDiffable = true;
 #endif // !DEBUG
 
 #ifdef DEBUG
-    const WCHAR* fileName = JitConfig.JitLateDisasmTo();
+    const char* fileName = JitConfig.JitLateDisasmTo();
     if (fileName != nullptr)
     {
-        errno_t ec = _wfopen_s(&disAsmFile, fileName, W("a+"));
-        if (ec != 0)
-        {
-            disAsmFile = nullptr;
-        }
+        disAsmFile = fopen_utf8(fileName, "a+");
     }
 #else  // !DEBUG
     // NOTE: non-DEBUG builds always use jitstdout currently!
@@ -1513,7 +1515,7 @@ void DisAssembler::disAsmCode(BYTE*  hotCodePtr,
     assert(hotCodeSize > 0);
     if (coldCodeSize == 0)
     {
-        fprintf(disAsmFile, "************************** %hs:%hs size 0x%04IX **************************\n\n",
+        fprintf(disAsmFile, "************************** %s:%s size 0x%04zX **************************\n\n",
                 disCurClassName, disCurMethodName, hotCodeSize);
 
         fprintf(disAsmFile, "Base address : %ph (RW: %ph)\n", dspAddr(hotCodePtr), dspAddr(hotCodePtrRW));
@@ -1521,7 +1523,7 @@ void DisAssembler::disAsmCode(BYTE*  hotCodePtr,
     else
     {
         fprintf(disAsmFile,
-                "************************** %hs:%hs hot size 0x%04IX cold size 0x%04IX **************************\n\n",
+                "************************** %s:%s hot size 0x%04zX cold size 0x%04zX **************************\n\n",
                 disCurClassName, disCurMethodName, hotCodeSize, coldCodeSize);
 
         fprintf(disAsmFile, "Hot  address : %ph (RW: %ph)\n", dspAddr(hotCodePtr), dspAddr(hotCodePtrRW));
@@ -1536,7 +1538,7 @@ void DisAssembler::disAsmCode(BYTE*  hotCodePtr,
 
     disTotalCodeSize = disHotCodeSize + disColdCodeSize;
 
-    disLabels = new (disComp, CMK_DebugOnly) BYTE[disTotalCodeSize]();
+    disLabels = new (m_compiler, CMK_DebugOnly) BYTE[disTotalCodeSize]();
 
     DisasmBuffer(disAsmFile, /* printIt */ true);
 
@@ -1558,7 +1560,7 @@ void DisAssembler::disAsmCode(BYTE*  hotCodePtr,
 
 void DisAssembler::disOpenForLateDisAsm(const char* curMethodName, const char* curClassName, PCCOR_SIGNATURE sig)
 {
-    if (!disComp->opts.doLateDisasm)
+    if (!m_compiler->opts.doLateDisasm)
     {
         return;
     }
@@ -1619,64 +1621,69 @@ bool DisAssembler::InitCoredistoolsLibrary()
     s_disCoreDisToolsLibraryInitialized    = true;  // we only initialize once, even if it fails.
     s_disCoreDisToolsLibraryLoadSuccessful = false; // assume the worst
 
-    const WCHAR* coreDisToolsLibraryNameW = MAKEDLLNAME_W("coredistools");
-    const CHAR*  coreDisToolsLibraryNameA = MAKEDLLNAME_A("coredistools");
-
-    HMODULE hCoreDisToolsLib = NULL;
-
-#ifdef TARGET_UNIX
-    // Unix will require the full path to coredistools. Assume that the
-    // location is next to the full path to the JIT.
-
-    WCHAR coreCLRLoadedPath[MAX_LONGPATH];
-    int   returnVal = ::GetModuleFileNameW(NULL, coreCLRLoadedPath, MAX_LONGPATH);
-
-    WCHAR* ptr;
-    WCHAR* coreDisToolsLibrary;
-
-    if (returnVal == 0)
+#ifdef HOST_UNIX
+    // Unix requires the full path to coredistools. Assume that the
+    // location is next to the host executable.
+    char path[MAX_LONGPATH];
     {
-        printf("GetModuleFileNameW failed (0x%08x)", ::GetLastError());
+        char* exePath = minipal_getexepath();
+        if (exePath == nullptr)
+        {
+            printf("minipal_getexepath failed");
+            goto FinishedInitializing;
+        }
+
+        const char* lastSlash = strrchr(exePath, '/');
+        int         dirLength = (lastSlash != nullptr) ? (int)(lastSlash + 1 - exePath) : 0;
+        snprintf(path, sizeof(path), "%.*s%s", dirLength, exePath, MAKEDLLNAME_A("coredistools"));
+        free(exePath);
+    }
+
+    // We never call dlclose because we don't unload it until the JIT itself is unloaded.
+    void* hCoreDisToolsLib;
+    hCoreDisToolsLib = dlopen(path, RTLD_LAZY);
+    if (hCoreDisToolsLib == nullptr)
+    {
+        printf("dlopen(%s) failed: %s", path, dlerror());
         goto FinishedInitializing;
     }
 
-    ptr = (WCHAR*)u16_strrchr(coreCLRLoadedPath, '/');
-
-    // Move past the / character.
-    ptr = ptr + 1;
-
-    ::wcscpy_s(ptr, &coreCLRLoadedPath[MAX_LONGPATH] - ptr, coreDisToolsLibraryNameW);
-    coreDisToolsLibrary = coreCLRLoadedPath;
-#else  // TARGET_UNIX
-    const WCHAR* coreDisToolsLibrary = coreDisToolsLibraryNameW;
-#endif // !TARGET_UNIX
-
+#define GET_COREDISTOOLS_EXPORT(name)         dlsym(hCoreDisToolsLib, name)
+#define PRINT_COREDISTOOLS_EXPORT_ERROR(name) printf("dlsym '%s' failed: %s", name, dlerror())
+#else // HOST_UNIX
     // We never call FreeLibrary because we don't unload it until the JIT itself is unloaded.
-    hCoreDisToolsLib = ::LoadLibraryExW(coreDisToolsLibrary, NULL, 0);
+    HMODULE hCoreDisToolsLib = ::LoadLibraryExW(MAKEDLLNAME_W("coredistools"), NULL, 0);
     if (hCoreDisToolsLib == 0)
     {
-        printf("LoadLibrary(%s) failed (0x%08x)", coreDisToolsLibraryNameA, ::GetLastError());
+        printf("LoadLibrary(%s) failed (0x%08x)", MAKEDLLNAME_A("coredistools"), ::GetLastError());
         goto FinishedInitializing;
     }
 
-    s_PtrNewDisasm = (NewDisasm_t*)::GetProcAddress(hCoreDisToolsLib, "NewDisasm");
+#define GET_COREDISTOOLS_EXPORT(name)         ::GetProcAddress(hCoreDisToolsLib, name)
+#define PRINT_COREDISTOOLS_EXPORT_ERROR(name) printf("GetProcAddress '%s' failed (0x%08x)", name, ::GetLastError())
+#endif // HOST_UNIX
+
+    s_PtrNewDisasm = (NewDisasm_t*)GET_COREDISTOOLS_EXPORT("NewDisasm");
     if (s_PtrNewDisasm == nullptr)
     {
-        printf("GetProcAddress 'NewDisasm' failed (0x%08x)", ::GetLastError());
+        PRINT_COREDISTOOLS_EXPORT_ERROR("NewDisasm");
         goto FinishedInitializing;
     }
-    s_PtrDumpInstruction = (DumpInstruction_t*)::GetProcAddress(hCoreDisToolsLib, "DumpInstruction");
+    s_PtrDumpInstruction = (DumpInstruction_t*)GET_COREDISTOOLS_EXPORT("DumpInstruction");
     if (s_PtrDumpInstruction == nullptr)
     {
-        printf("GetProcAddress 'DumpInstruction' failed (0x%08x)", ::GetLastError());
+        PRINT_COREDISTOOLS_EXPORT_ERROR("DumpInstruction");
         goto FinishedInitializing;
     }
-    s_PtrFinishDisasm = (FinishDisasm_t*)::GetProcAddress(hCoreDisToolsLib, "FinishDisasm");
+    s_PtrFinishDisasm = (FinishDisasm_t*)GET_COREDISTOOLS_EXPORT("FinishDisasm");
     if (s_PtrFinishDisasm == nullptr)
     {
-        printf("GetProcAddress 'FinishDisasm' failed (0x%08x)", ::GetLastError());
+        PRINT_COREDISTOOLS_EXPORT_ERROR("FinishDisasm");
         goto FinishedInitializing;
     }
+
+#undef GET_COREDISTOOLS_EXPORT
+#undef PRINT_COREDISTOOLS_EXPORT_ERROR
 
     s_disCoreDisToolsLibraryLoadSuccessful = true; // We made it!
 
@@ -1708,6 +1715,10 @@ bool DisAssembler::InitCoredistoolsDisasm()
     coreDisTargetArchitecture = Target_X86;
 #elif defined(TARGET_AMD64)
     coreDisTargetArchitecture = Target_X64;
+#elif defined(TARGET_LOONGARCH64)
+    coreDisTargetArchitecture = Target_LoongArch64;
+#elif defined(TARGET_RISCV64)
+    coreDisTargetArchitecture = Target_RiscV64;
 #else
 #error Unsupported target for LATE_DISASM with USE_COREDISTOOLS
 #endif
@@ -1788,7 +1799,7 @@ void DisAssembler::DisasmBuffer(FILE* pfile, bool printit)
 void DisAssembler::disInit(Compiler* pComp)
 {
     assert(pComp);
-    disComp                        = pComp;
+    m_compiler                     = pComp;
     disHasName                     = false;
     disLabels                      = nullptr;
     disAddrToMethodHandleMap       = nullptr;

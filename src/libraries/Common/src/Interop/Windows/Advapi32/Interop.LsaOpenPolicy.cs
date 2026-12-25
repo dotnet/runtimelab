@@ -27,15 +27,16 @@ internal static partial class Interop
             POLICY_NOTIFICATION = 0x00001000,
         }
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.Advapi32, EntryPoint = "LsaOpenPolicy", SetLastError = true)]
-        private static partial uint LsaOpenPolicy(
+        private static unsafe partial uint LsaOpenPolicy(
             ref UNICODE_STRING SystemName,
             ref OBJECT_ATTRIBUTES ObjectAttributes,
             int AccessMask,
             out SafeLsaPolicyHandle PolicyHandle
         );
 
-        internal static unsafe uint LsaOpenPolicy(
+        internal static uint LsaOpenPolicy(
             string? SystemName,
             ref OBJECT_ATTRIBUTES Attributes,
             int AccessMask,
@@ -49,12 +50,20 @@ internal static partial class Interop
                     systemNameUnicode.Length = checked((ushort)(SystemName.Length * sizeof(char)));
                     systemNameUnicode.MaximumLength = checked((ushort)(SystemName.Length * sizeof(char)));
                     systemNameUnicode.Buffer = (IntPtr)c;
-                    return LsaOpenPolicy(ref systemNameUnicode, ref Attributes, AccessMask, out PolicyHandle);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        return LsaOpenPolicy(ref systemNameUnicode, ref Attributes, AccessMask, out PolicyHandle);
+                    }
                 }
             }
             else
             {
-                return LsaOpenPolicy(ref systemNameUnicode, ref Attributes, AccessMask, out PolicyHandle);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    return LsaOpenPolicy(ref systemNameUnicode, ref Attributes, AccessMask, out PolicyHandle);
+                }
             }
         }
     }

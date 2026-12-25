@@ -76,7 +76,7 @@ namespace System.Reflection.Tests
         [InlineData(typeof(TI_SubClass), nameof(TI_SubClass.s_field), true, typeof(string), false)]
         [InlineData(typeof(TI_SubClass), nameof(TI_SubClass.s_readonlyField), true, typeof(string), false)]
         [InlineData(typeof(TI_SubClass), nameof(TI_SubClass.s_volatileField), true, typeof(string), false)]
-        public void DeclaredFields(Type type, string name, bool exists, Type fieldType, bool isPrivate)
+        public void DeclaredFields(Type type, string name, bool exists, Type? fieldType, bool isPrivate)
         {
             IEnumerable<string> fields = type.GetTypeInfo().DeclaredFields.Select(fieldInfo => fieldInfo.Name);
             FieldInfo declaredFieldInfo = type.GetTypeInfo().GetDeclaredField(name);
@@ -395,7 +395,7 @@ namespace System.Reflection.Tests
         [InlineData(10, nameof(IntEnum.Enum10))]
         [InlineData(45, nameof(IntEnum.Enum45))]
         [InlineData(8, null)]
-        public void GetEnumName(object value, string expected)
+        public void GetEnumName(object value, string? expected)
         {
             Assert.Equal(expected, typeof(IntEnum).GetTypeInfo().GetEnumName(value));
         }
@@ -551,6 +551,9 @@ namespace System.Reflection.Tests
         [InlineData(typeof(TI_NonGenericInterface1), typeof(TI_ClassWithInterface1), true)]
         [InlineData(typeof(object), typeof(TI_ClassWithInterface1), true)]
         [InlineData(typeof(int?), typeof(int), true)]
+        [InlineData(typeof(Nullable<>), typeof(int), false)]
+        [InlineData(typeof(Nullable<>), typeof(int?), false)]
+        [InlineData(typeof(Nullable<>), typeof(Nullable<>), true)]
         [InlineData(typeof(List<int>), typeof(List<>), false)]
         [InlineData(typeof(IDisposable), typeof(Stream), true)]
         [InlineData(typeof(IList), typeof(ArrayList), true)]
@@ -595,7 +598,7 @@ namespace System.Reflection.Tests
         [InlineData(typeof(uint[]), typeof(int[]), true)]
         [InlineData(typeof(IList<int>), typeof(int[]), true)]
         [InlineData(typeof(IList<uint>), typeof(int[]), true)]
-        public void IsAssignable(Type type, Type c, bool expected)
+        public void IsAssignable(Type type, Type? c, bool expected)
         {
             Assert.Equal(expected, type.GetTypeInfo().IsAssignableFrom(c));
             Assert.Equal(expected, type.GetTypeInfo().IsAssignableFrom(c?.GetTypeInfo()));
@@ -611,7 +614,6 @@ namespace System.Reflection.Tests
         static volatile object s_boxedInt32;
 
         [Fact]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/67568", typeof(PlatformDetection), nameof(PlatformDetection.IsNativeAot))]
         public void IsAssignableNullable()
         {
             Type nubInt = typeof(Nullable<int>);
@@ -940,12 +942,12 @@ namespace System.Reflection.Tests
         [Theory]
         [InlineData(typeof(MembersClass), new Type[] { typeof(TI_NonGenericInterface1), typeof(TI_NonGenericInterface2) })]
         [InlineData(typeof(TI_NonGenericInterface2), new Type[0])]
+        [InlineData(typeof(IntEnum), new Type[] { typeof(IComparable), typeof(ISpanFormattable), typeof(IFormattable), typeof(IConvertible) })]
         public void GetInterfaces(Type type, Type[] expected)
         {
             Assert.Equal(expected.OrderBy(t => t.Name), type.GetTypeInfo().GetInterfaces().OrderBy(t => t.Name));
         }
 
-        [SkipOnMono("Mono returns a RuntimeType[] rather than a Type[]. https://github.com/dotnet/runtime/pull/96589")]
         [Fact]
         public void GetInterfaces_InvariantArrayType()
         {
@@ -1113,7 +1115,7 @@ namespace System.Reflection.Tests
         [InlineData(typeof(TI_BaseClass), null)]
         [InlineData(typeof(string[]), typeof(string))]
         [InlineData(typeof(int[]), typeof(int))]
-        public void GetElementType(Type type, Type expected)
+        public void GetElementType(Type type, Type? expected)
         {
             Assert.Equal(expected, type.GetTypeInfo().GetElementType());
         }
@@ -1317,6 +1319,14 @@ namespace System.Reflection.Tests
         }
 
         [Fact]
+        public static void FullName_FunctionPointers_ReturnsExpected()
+        {
+            Assert.Null(typeof(delegate*<void>).FullName);
+            Assert.Null(typeof(delegate*<void>*).FullName);
+            Assert.Null(typeof(delegate*<void>**).FullName);
+        }
+
+        [Fact]
         public void Guid()
         {
             Assert.Equal(new Guid("FD80F123-BEDD-4492-B50A-5D46AE94DD4E"), typeof(TypeInfoTests).GetTypeInfo().GUID);
@@ -1479,6 +1489,12 @@ namespace System.Reflection.Tests
         [InlineData(typeof(TI_NonGenericInterface1), "System.Reflection.Tests")]
         [InlineData(typeof(PublicEnum), "System.Reflection.Tests")]
         [InlineData(typeof(TI_BaseClass.PublicNestedClass1), "System.Reflection.Tests")]
+        [InlineData(typeof(MultipleNestedClass.Nest1), "System.Reflection.Tests")]
+        [InlineData(typeof(MultipleNestedClass.Nest1.Nest2.Nest3), "System.Reflection.Tests")]
+        [InlineData(typeof(MultipleNestedClass.Nest1.Generic<>), "System.Reflection.Tests")]
+        [InlineData(typeof(MultipleNestedClass.Nest1.Generic<int>), "System.Reflection.Tests")]
+        [InlineData(typeof(TI_GlobalNamespaceType<>.Nested.NestedAgain), null)]
+        [InlineData(typeof(TI_GlobalNamespaceType<int>.Nested.NestedAgain), null)]
         [InlineData(typeof(int), "System")]
         [InlineData(typeof(TI_BaseClass[]), "System.Reflection.Tests")]
         [InlineData(typeof(TI_BaseClass.PublicNestedClass1[]), "System.Reflection.Tests")]
@@ -1487,6 +1503,20 @@ namespace System.Reflection.Tests
         public void Namespace(Type type, string expected)
         {
             Assert.Equal(expected, type.GetTypeInfo().Namespace);
+        }
+
+        [Fact]
+        public void NestedAttributeTypeDoesNotMatchWellKnownAttribute()
+        {
+            Assert.NotEqual(new Guid("00000000-0000-0000-0000-000000000001"), typeof(TI_NestedGuidAttribute).GUID);
+        }
+
+        [Fact]
+        public static void Namespace_FunctionPointers_ReturnsNull()
+        {
+            Assert.Null(typeof(delegate*<void>).Namespace);
+            Assert.Null(typeof(delegate*<void>*).Namespace);
+            Assert.Null(typeof(delegate*<void>**).Namespace);
         }
 
         [Theory]
@@ -1683,7 +1713,6 @@ namespace System.Reflection.Tests
         }
 
         [Theory, MemberData(nameof(GetMemberWithSameMetadataDefinitionAsData))]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/69244", typeof(PlatformDetection), nameof(PlatformDetection.IsNativeAot))]
         public void GetMemberWithSameMetadataDefinitionAs(Type openGenericType, Type closedGenericType, bool checkDeclaringType)
         {
             BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance | BindingFlags.DeclaredOnly;
@@ -1706,6 +1735,92 @@ namespace System.Reflection.Tests
 
             Assert.Throws<ArgumentNullException>(() => openGenericType.GetMemberWithSameMetadataDefinitionAs(null));
             Assert.Throws<ArgumentException>(() => openGenericType.GetMemberWithSameMetadataDefinitionAs(typeof(string).GetMethod("get_Length")));
+        }
+
+        public static IEnumerable<object[]> GetInterfacesWithSameMetadataDefinitionAsData()
+        {
+            Type[] genericInterfaces = { typeof(TI_GenericInterface<int>), typeof(TI_GenericInterface<string>), typeof(TI_GenericInterface<long[]>) };
+
+            // A generic interface type definition matches all instantiations, including ones inherited
+            // from a base class or through another interface.
+            yield return new object[] { typeof(TI_ClassWithGenericInterfaces), typeof(TI_GenericInterface<>), genericInterfaces };
+
+            // Any instantiation of a generic interface matches the same interfaces as its generic type definition.
+            yield return new object[] { typeof(TI_ClassWithGenericInterfaces), typeof(TI_GenericInterface<int>), genericInterfaces };
+            yield return new object[] { typeof(TI_ClassWithGenericInterfaces), typeof(TI_GenericInterface<Guid>), genericInterfaces };
+            yield return new object[] { typeof(List<int>), typeof(IList<string>), new[] { typeof(IList<int>) } };
+            yield return new object[] { typeof(List<int>), typeof(List<>).GetInterface("IList`1"), new[] { typeof(IList<int>) } };
+
+            // Other interfaces implemented by the type.
+            yield return new object[] { typeof(TI_ClassWithGenericInterfaces), typeof(TI_DerivedGenericInterface<>), new[] { typeof(TI_DerivedGenericInterface<long>) } };
+            yield return new object[] { typeof(TI_ClassWithGenericInterfaces), typeof(TI_NonGenericInterface1), new[] { typeof(TI_NonGenericInterface1) } };
+
+            // No match.
+            yield return new object[] { typeof(TI_ClassWithGenericInterfaces), typeof(IDisposable), Type.EmptyTypes };
+            yield return new object[] { typeof(object), typeof(TI_GenericInterface<>), Type.EmptyTypes };
+
+            // A type that isn't an interface never matches.
+            yield return new object[] { typeof(TI_ClassWithGenericInterfaces), typeof(string), Type.EmptyTypes };
+            yield return new object[] { typeof(TI_ClassWithGenericInterfaces), typeof(List<>), Type.EmptyTypes };
+            yield return new object[] { typeof(List<int>), typeof(List<int>), Type.EmptyTypes };
+            yield return new object[] { typeof(List<int>), typeof(List<>).GetGenericArguments()[0], Type.EmptyTypes };
+
+            // An interface doesn't match itself, only the interfaces it inherits.
+            yield return new object[] { typeof(TI_DerivedGenericInterface<long>), typeof(TI_GenericInterface<>), new[] { typeof(TI_GenericInterface<long[]>) } };
+            yield return new object[] { typeof(TI_DerivedGenericInterface<long>), typeof(TI_DerivedGenericInterface<>), Type.EmptyTypes };
+
+            // Framework types.
+            yield return new object[] { typeof(int), typeof(IEquatable<>), new[] { typeof(IEquatable<int>) } };
+            yield return new object[] { typeof(List<string>), typeof(IList<>), new[] { typeof(IList<string>) } };
+            yield return new object[] { typeof(int[]), typeof(IReadOnlyList<>), new[] { typeof(IReadOnlyList<int>) } };
+        }
+
+        [Theory, MemberData(nameof(GetInterfacesWithSameMetadataDefinitionAsData))]
+        public void GetInterfacesWithSameMetadataDefinitionAs(Type type, Type interfaceType, Type[] expected)
+        {
+            Type[] actual = type.GetInterfacesWithSameMetadataDefinitionAs(interfaceType);
+            Assert.Equal(expected.OrderBy(t => t.ToString()), actual.OrderBy(t => t.ToString()));
+        }
+
+        [Theory, MemberData(nameof(GetInterfacesWithSameMetadataDefinitionAsData))]
+        public void GetInterfacesWithSameMetadataDefinitionAs_TypeDelegator(Type type, Type interfaceType, Type[] expected)
+        {
+            // TypeDelegator doesn't override GetInterfacesWithSameMetadataDefinitionAs, so this uses the base Type
+            // implementation, which runtime types may specialize.
+            Type[] actual = new TypeDelegator(type).GetInterfacesWithSameMetadataDefinitionAs(interfaceType);
+            Assert.Equal(expected.OrderBy(t => t.ToString()), actual.OrderBy(t => t.ToString()));
+        }
+
+        [Fact]
+        public void GetInterfacesWithSameMetadataDefinitionAs_NonRuntimeInterfaceType()
+        {
+            // An interface type from another Type implementation never matches the interfaces of a runtime type.
+            Assert.Empty(typeof(List<int>).GetInterfacesWithSameMetadataDefinitionAs(new TypeDelegator(typeof(IEnumerable<>))));
+            Assert.Empty(typeof(TI_ClassWithGenericInterfaces).GetInterfacesWithSameMetadataDefinitionAs(new TypeDelegator(typeof(TI_NonGenericInterface1))));
+
+            // Also when it's a constructed generic interface, or isn't an interface.
+            Assert.Empty(typeof(List<int>).GetInterfacesWithSameMetadataDefinitionAs(new TypeDelegator(typeof(IList<int>))));
+            Assert.Empty(typeof(List<int>).GetInterfacesWithSameMetadataDefinitionAs(new TypeDelegator(typeof(string))));
+        }
+
+        [Fact]
+        public void GetInterfacesWithSameMetadataDefinitionAs_GenericTypeDefinition()
+        {
+            foreach (Type interfaceType in new[] { typeof(IList<>), typeof(IList<int>) })
+            {
+                Type[] actual = typeof(List<>).GetInterfacesWithSameMetadataDefinitionAs(interfaceType);
+
+                Type implemented = Assert.Single(actual);
+                Assert.Equal(typeof(IList<>), implemented.GetGenericTypeDefinition());
+                Assert.Equal(typeof(List<>).GetGenericArguments()[0], implemented.GetGenericArguments()[0]);
+            }
+        }
+
+        [Fact]
+        public void GetInterfacesWithSameMetadataDefinitionAs_Null()
+        {
+            AssertExtensions.Throws<ArgumentNullException>("interfaceType", () => typeof(TI_ClassWithGenericInterfaces).GetInterfacesWithSameMetadataDefinitionAs(null));
+            AssertExtensions.Throws<ArgumentNullException>("interfaceType", () => new TypeDelegator(typeof(TI_ClassWithGenericInterfaces)).GetInterfacesWithSameMetadataDefinitionAs(null));
         }
 
 #pragma warning disable 0067, 0169
@@ -1732,6 +1847,8 @@ namespace System.Reflection.Tests
                 {
                     public class Nest3 { }
                 }
+
+                public class Generic<T> { }
             }
         }
 
@@ -1956,6 +2073,11 @@ namespace System.Reflection.Tests
     public interface TI_NonGenericInterface1 { }
     public class TI_ClassWithInterface1 : TI_NonGenericInterface1 { }
 
+    public interface TI_GenericInterface<T> { }
+    public interface TI_DerivedGenericInterface<T> : TI_GenericInterface<T[]> { }
+    public class TI_BaseClassWithGenericInterface : TI_GenericInterface<string> { }
+    public class TI_ClassWithGenericInterfaces : TI_BaseClassWithGenericInterface, TI_GenericInterface<int>, TI_DerivedGenericInterface<long>, TI_NonGenericInterface1 { }
+
     namespace InnerNamespace
     {
         public abstract class AbstractBaseClass { }
@@ -2030,4 +2152,29 @@ namespace System.Reflection.Tests
         public static ref T ByRefTypeParam() => throw new Exception();
         public static List<T> ListTypeParam() => throw new Exception();
     }
+}
+
+public class TI_GlobalNamespaceType<T>
+{
+    public class Nested
+    {
+        public class NestedAgain { }
+    }
+}
+
+namespace System.Runtime.InteropServices
+{
+    public static class AttributeContainer
+    {
+        public sealed class GuidAttribute : Attribute
+        {
+            public GuidAttribute(string value) { }
+        }
+    }
+}
+
+namespace System.Reflection.Tests
+{
+    [System.Runtime.InteropServices.AttributeContainer.Guid("00000000-0000-0000-0000-000000000001")]
+    public class TI_NestedGuidAttribute { }
 }

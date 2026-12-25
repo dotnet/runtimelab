@@ -6,10 +6,11 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
 using Xunit;
+using TestLibrary;
 
 public class Program
 {
-    [Fact]
+    [ConditionalFact(typeof(Utilities), nameof(Utilities.IsReflectionEmitSupported))]
     public static int TestEntryPoint()
     {
         var ab = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Mine"), AssemblyBuilderAccess.Run);

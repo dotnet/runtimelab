@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Text;
@@ -122,7 +123,7 @@ namespace ILCompiler.Reflection.ReadyToRun
                         return EmitTypeReferenceName((TypeReferenceHandle)handle, namespaceQualified, signaturePrefix);
 
                     case HandleKind.TypeSpecification:
-                        return EmitTypeSpecificationName((TypeSpecificationHandle)handle, namespaceQualified, signaturePrefix);
+                        return EmitTypeSpecificationName((TypeSpecificationHandle)handle);
 
                     case HandleKind.TypeDefinition:
                         return EmitTypeDefinitionName((TypeDefinitionHandle)handle, namespaceQualified, signaturePrefix);
@@ -183,16 +184,16 @@ namespace ILCompiler.Reflection.ReadyToRun
                     {
                         string fieldSig = memberRef.DecodeFieldSignature<string, DisassemblingGenericContext>(this, genericContext);
                         builder.Append(fieldSig);
-                        builder.Append(" ");
+                        builder.Append(' ');
                         builder.Append(EmitContainingTypeAndMemberName(memberRef, owningTypeOverride, signaturePrefix));
                         break;
                     }
 
                 case MemberReferenceKind.Method:
                     {
-                        MethodSignature<String> methodSig = memberRef.DecodeMethodSignature<string, DisassemblingGenericContext>(this, genericContext);
+                        MethodSignature<string> methodSig = memberRef.DecodeMethodSignature<string, DisassemblingGenericContext>(this, genericContext);
                         builder.Append(methodSig.ReturnType);
-                        builder.Append(" ");
+                        builder.Append(' ');
                         builder.Append(EmitContainingTypeAndMemberName(memberRef, owningTypeOverride, signaturePrefix));
                         builder.Append(EmitMethodSignature(methodSig));
                         break;
@@ -217,13 +218,10 @@ namespace ILCompiler.Reflection.ReadyToRun
             MethodSignature<string> methodSig = methodDef.DecodeSignature<string, DisassemblingGenericContext>(this, genericContext);
             StringBuilder builder = new StringBuilder();
             builder.Append(methodSig.ReturnType);
-            builder.Append(" ");
-            if (owningTypeOverride == null)
-            {
-                owningTypeOverride = EmitHandleName(methodDef.GetDeclaringType(), namespaceQualified: true, owningTypeOverride: null);
-            }
+            builder.Append(' ');
+            owningTypeOverride ??= EmitHandleName(methodDef.GetDeclaringType(), namespaceQualified: true, owningTypeOverride: null);
             builder.Append(owningTypeOverride);
-            builder.Append(".");
+            builder.Append('.');
             builder.Append(signaturePrefix);
             builder.Append(EmitString(methodDef.Name));
             builder.Append(EmitMethodSignature(methodSig));
@@ -234,12 +232,12 @@ namespace ILCompiler.Reflection.ReadyToRun
         /// Emit method generic arguments and parameter list.
         /// </summary>
         /// <param name="methodSignature">Method signature to format</param>
-        private string EmitMethodSignature(MethodSignature<string> methodSignature)
+        private static string EmitMethodSignature(MethodSignature<string> methodSignature)
         {
             StringBuilder builder = new StringBuilder();
             if (methodSignature.GenericParameterCount != 0)
             {
-                builder.Append("<");
+                builder.Append('<');
                 bool firstTypeArg = true;
                 for (int typeArgIndex = 0; typeArgIndex < methodSignature.GenericParameterCount; typeArgIndex++)
                 {
@@ -254,9 +252,9 @@ namespace ILCompiler.Reflection.ReadyToRun
                     builder.Append("!!");
                     builder.Append(typeArgIndex);
                 }
-                builder.Append(">");
+                builder.Append('>');
             }
-            builder.Append("(");
+            builder.Append('(');
             bool firstMethodArg = true;
             foreach (string paramType in methodSignature.ParameterTypes)
             {
@@ -270,7 +268,7 @@ namespace ILCompiler.Reflection.ReadyToRun
                 }
                 builder.Append(paramType);
             }
-            builder.Append(")");
+            builder.Append(')');
             return builder.ToString();
         }
 
@@ -282,10 +280,7 @@ namespace ILCompiler.Reflection.ReadyToRun
         /// <param name="signaturePrefix">Optional member signature prefix</param>
         private string EmitContainingTypeAndMemberName(MemberReference memberRef, string owningTypeOverride, string signaturePrefix)
         {
-            if (owningTypeOverride == null)
-            {
-                owningTypeOverride = EmitHandleName(memberRef.Parent, namespaceQualified: true, owningTypeOverride: null);
-            }
+            owningTypeOverride ??= EmitHandleName(memberRef.Parent, namespaceQualified: true, owningTypeOverride: null);
             return owningTypeOverride + "." + signaturePrefix + EmitString(memberRef.Name);
         }
 
@@ -355,8 +350,7 @@ namespace ILCompiler.Reflection.ReadyToRun
         /// Emit an arbitrary type specification.
         /// </summary>
         /// <param name="typeSpecHandle">Type specification handle</param>
-        /// <param name="namespaceQualified">When set to true, include namespace information</param>
-        private string EmitTypeSpecificationName(TypeSpecificationHandle typeSpecHandle, bool namespaceQualified, string signaturePrefix)
+        private string EmitTypeSpecificationName(TypeSpecificationHandle typeSpecHandle)
         {
             ValidateHandle(typeSpecHandle, TableIndex.TypeSpec);
             TypeSpecification typeSpec = _metadataReader.GetTypeSpecification(typeSpecHandle);
@@ -939,7 +933,7 @@ namespace ILCompiler.Reflection.ReadyToRun
     /// </summary>
     public class SignatureDecoder : R2RSignatureDecoder<string, string, TextSignatureDecoderContext>
     {
-        private class TextTypeProvider : StringTypeProviderBase<TextSignatureDecoderContext>, IR2RSignatureTypeProvider<string, string, TextSignatureDecoderContext>
+        private sealed class TextTypeProvider : StringTypeProviderBase<TextSignatureDecoderContext>, IR2RSignatureTypeProvider<string, string, TextSignatureDecoderContext>
         {
             private TextTypeProvider()
             {
@@ -991,7 +985,7 @@ namespace ILCompiler.Reflection.ReadyToRun
             {
                 StringBuilder builder = new StringBuilder();
                 builder.Append(uninstantiatedMethod);
-                builder.Append("<");
+                builder.Append('<');
                 for (int typeArgIndex = 0; typeArgIndex < instantiation.Length; typeArgIndex++)
                 {
                     if (typeArgIndex != 0)
@@ -1000,7 +994,7 @@ namespace ILCompiler.Reflection.ReadyToRun
                     }
                     builder.Append(instantiation[typeArgIndex]);
                 }
-                builder.Append(">");
+                builder.Append('>');
                 return builder.ToString();
             }
 
@@ -1019,6 +1013,10 @@ namespace ILCompiler.Reflection.ReadyToRun
                 if ((flags & ReadyToRunMethodSigFlags.READYTORUN_METHOD_SIG_InstantiatingStub) != 0)
                 {
                     builder.Append("[INST] ");
+                }
+                if ((flags & ReadyToRunMethodSigFlags.READYTORUN_METHOD_SIG_AsyncVariant) != 0)
+                {
+                    builder.Append("[ASYNC] ");
                 }
                 builder.Append(method);
                 return builder.ToString();
@@ -1107,7 +1105,7 @@ namespace ILCompiler.Reflection.ReadyToRun
         {
             if (Context.Options.InlineSignatureBinary)
             {
-                if (builder.Length > 0 && Char.IsDigit(builder[builder.Length - 1]))
+                if (builder.Length > 0 && char.IsDigit(builder[builder.Length - 1]))
                 {
                     builder.Append('-');
                 }
@@ -1120,7 +1118,7 @@ namespace ILCompiler.Reflection.ReadyToRun
                     }
                     builder.Append(_image[Offset - count + index].ToString("x2"));
                 }
-                builder.Append("-");
+                builder.Append('-');
             }
         }
 
@@ -1141,7 +1139,7 @@ namespace ILCompiler.Reflection.ReadyToRun
                     builder.Append(offset == startOffset ? " [" : "-");
                     builder.Append(_image[offset].ToString("x2"));
                 }
-                builder.Append("]");
+                builder.Append(']');
             }
         }
 
@@ -1154,7 +1152,6 @@ namespace ILCompiler.Reflection.ReadyToRun
             uint fixupType = ReadByte();
             EmitInlineSignatureBinaryBytes(builder, 1);
             bool moduleOverride = (fixupType & (byte)ReadyToRunFixupKind.ModuleOverride) != 0;
-            SignatureDecoder moduleDecoder = this;
 
             // Check first byte for a module override being encoded. The metadata reader for the module
             // override is configured in the R2RSignatureDecoder constructor.
@@ -1206,6 +1203,13 @@ namespace ILCompiler.Reflection.ReadyToRun
                     builder.Append(" (METHOD_HANDLE)");
                     break;
 
+                case ReadyToRunFixupKind.PgoInstrumentationData:
+                    ParseMethod(builder);
+                    builder.Append(" (PGO_INSTRUMENTATION_DATA schema ");
+                    builder.Append(ReadUInt());
+                    builder.Append(')');
+                    break;
+
                 case ReadyToRunFixupKind.FieldHandle:
                     ParseField(builder);
                     builder.Append(" (FIELD_HANDLE)");
@@ -1215,6 +1219,11 @@ namespace ILCompiler.Reflection.ReadyToRun
                 case ReadyToRunFixupKind.MethodEntry:
                     ParseMethod(builder);
                     builder.Append(" (METHOD_ENTRY)");
+                    break;
+
+                case ReadyToRunFixupKind.MethodEntry_ReadyToRun:
+                    ParseMethod(builder);
+                    builder.Append(" (METHOD_ENTRY_READYTORUN)");
                     break;
 
                 case ReadyToRunFixupKind.MethodEntry_DefToken:
@@ -1349,42 +1358,51 @@ namespace ILCompiler.Reflection.ReadyToRun
 
                 case ReadyToRunFixupKind.Check_TypeLayout:
                 case ReadyToRunFixupKind.Verify_TypeLayout:
+                case ReadyToRunFixupKind.ContinuationLayout:
                     ParseType(builder);
-                    ReadyToRunTypeLayoutFlags layoutFlags = (ReadyToRunTypeLayoutFlags)ReadUInt();
-                    builder.Append($" Flags {layoutFlags}");
-                    int actualSize = (int)ReadUInt();
-                    builder.Append($" Size {actualSize}");
-
-                    if (layoutFlags.HasFlag(ReadyToRunTypeLayoutFlags.READYTORUN_LAYOUT_HFA))
+                    ParseTypeLayout(builder);
+                    builder.Append(fixupType switch
                     {
-                        builder.Append($" HFAType {ReadUInt()}");
-                    }
+                        ReadyToRunFixupKind.Check_TypeLayout => " (CHECK_TYPE_LAYOUT)",
+                        ReadyToRunFixupKind.Verify_TypeLayout => " (VERIFY_TYPE_LAYOUT)",
+                        ReadyToRunFixupKind.ContinuationLayout => " (CONTINUATION_LAYOUT)",
+                        _ => throw new UnreachableException()
+                    });
+                    break;
 
-                    if (layoutFlags.HasFlag(ReadyToRunTypeLayoutFlags.READYTORUN_LAYOUT_Alignment))
+                case ReadyToRunFixupKind.ResumptionStubEntryPoint:
+                    uint stubRVA = BitConverter.ToUInt32(_image, Offset);
+                    SkipBytes(4);
+                    builder.Append($" (RESUMPTION_STUB RVA[0x{stubRVA:X}])");
+                    break;
+
+                case ReadyToRunFixupKind.InjectStringThunks:
+                    builder.Append(" (INJECT_STRING_THUNKS");
+                    while (true)
                     {
-                        if (!layoutFlags.HasFlag(ReadyToRunTypeLayoutFlags.READYTORUN_LAYOUT_Alignment_Native))
-                        {
-                            builder.Append($" Align {ReadUInt()}");
-                        }
-                    }
+                        int strStart = Offset;
+                        while (_image[Offset] != 0)
+                            SkipBytes(1);
+                        int strLen = Offset - strStart;
+                        SkipBytes(1); // skip null terminator
 
-                    if (layoutFlags.HasFlag(ReadyToRunTypeLayoutFlags.READYTORUN_LAYOUT_GCLayout))
-                    {
-                        if (!layoutFlags.HasFlag(ReadyToRunTypeLayoutFlags.READYTORUN_LAYOUT_GCLayout_Empty))
-                        {
-                            int cbGCRefMap = (actualSize / _contextReader.TargetPointerSize + 7) / 8;
-                            builder.Append(" GCLayout ");
-                            for (int i = 0; i < cbGCRefMap; i++)
-                            {
-                                builder.Append(ReadByte().ToString("X"));
-                            }
-                        }
-                    }
+                        if (strLen == 0)
+                            break;
 
-                    if (fixupType == ReadyToRunFixupKind.Check_TypeLayout)
-                        builder.Append(" (CHECK_TYPE_LAYOUT)");
-                    else
-                        builder.Append(" (VERIFY_TYPE_LAYOUT)");
+                        string lookupString = System.Text.Encoding.UTF8.GetString(_image, strStart, strLen);
+                        uint thunkRVA = BitConverter.ToUInt32(_image, Offset);
+                        SkipBytes(4);
+                        builder.Append($" \"{lookupString}\"->RVA[0x{thunkRVA:X}]");
+                    }
+                    builder.Append(')');
+                    break;
+
+                case ReadyToRunFixupKind.StoreMultiCallableAddrOfCode:
+                    uint targetCodeRVA = BitConverter.ToUInt32(_image, Offset);
+                    SkipBytes(4);
+                    uint storeLocationRVA = BitConverter.ToUInt32(_image, Offset);
+                    SkipBytes(4);
+                    builder.Append($" (STORE_MULTI_CALLABLE_ADDR_OF_CODE Target:RVA[0x{targetCodeRVA:X}] Location:RVA[0x{storeLocationRVA:X}])");
                     break;
 
                 case ReadyToRunFixupKind.Check_VirtualFunctionOverride:
@@ -1403,7 +1421,7 @@ namespace ILCompiler.Reflection.ReadyToRun
                         builder.Append("Not Overridden");
                     }
 
-                    if (fixupType == ReadyToRunFixupKind.Check_TypeLayout)
+                    if (fixupType == ReadyToRunFixupKind.Check_VirtualFunctionOverride)
                         builder.Append(" (CHECK_VIRTUAL_FUNCTION_OVERRIDE)");
                     else
                         builder.Append(" (VERIFY_VIRTUAL_FUNCTION_OVERRIDE)");
@@ -1442,7 +1460,18 @@ namespace ILCompiler.Reflection.ReadyToRun
                     break;
 
                 case ReadyToRunFixupKind.DeclaringTypeHandle:
-                    ParseType(builder);
+                    if (_contextReader.DeclaringTypeHandleFixupUsesMethodSignature)
+                    {
+                        ParseMethod(builder);
+                    }
+                    else
+                    {
+                        // Images predating R2R version 27 encode the declaring type followed by the type
+                        // named by the token.
+                        ParseType(builder);
+                        builder.Append(" of ");
+                        ParseType(builder);
+                    }
                     builder.Append(" (DECLARING_TYPE_HANDLE)");
                     break;
 
@@ -1509,6 +1538,48 @@ namespace ILCompiler.Reflection.ReadyToRun
         private void ParseMethod(StringBuilder builder)
         {
             builder.Append(ParseMethod());
+        }
+
+        private void ParseTypeLayout(StringBuilder builder)
+        {
+            ReadyToRunTypeLayoutFlags layoutFlags = (ReadyToRunTypeLayoutFlags)ReadUInt();
+            builder.Append($" Flags {layoutFlags}");
+            int actualSize = (int)ReadUInt();
+            builder.Append($" Size {actualSize}");
+
+            if (layoutFlags.HasFlag(ReadyToRunTypeLayoutFlags.READYTORUN_LAYOUT_HFA))
+            {
+                builder.Append($" HFAType {ReadUInt()}");
+            }
+
+            if (layoutFlags.HasFlag(ReadyToRunTypeLayoutFlags.READYTORUN_LAYOUT_Alignment))
+            {
+                if (!layoutFlags.HasFlag(ReadyToRunTypeLayoutFlags.READYTORUN_LAYOUT_Alignment_Native))
+                {
+                    builder.Append($" Align {ReadUInt()}");
+                }
+                else
+                {
+                    builder.Append(" Align native");
+                }
+            }
+
+            if (layoutFlags.HasFlag(ReadyToRunTypeLayoutFlags.READYTORUN_LAYOUT_GCLayout))
+            {
+                if (!layoutFlags.HasFlag(ReadyToRunTypeLayoutFlags.READYTORUN_LAYOUT_GCLayout_Empty))
+                {
+                    int cbGCRefMap = (actualSize / _contextReader.TargetPointerSize + 7) / 8;
+                    builder.Append(" GCLayout 0x");
+                    for (int i = 0; i < cbGCRefMap; i++)
+                    {
+                        builder.Append(ReadByte().ToString("X"));
+                    }
+                }
+                else
+                {
+                    builder.Append(" GCLayout 0x00 (Empty)");
+                }
+            }
         }
 
         /// <summary>
@@ -1639,6 +1710,10 @@ namespace ILCompiler.Reflection.ReadyToRun
                     builder.Append("RETHROW");
                     break;
 
+                case ReadyToRunHelper.ThrowExact:
+                    builder.Append("THROW_EXACT");
+                    break;
+
                 case ReadyToRunHelper.Overflow:
                     builder.Append("OVERFLOW");
                     break;
@@ -1659,6 +1734,22 @@ namespace ILCompiler.Reflection.ReadyToRun
                     builder.Append("THROW_DIV_ZERO");
                     break;
 
+                case ReadyToRunHelper.ThrowArgument:
+                    builder.Append("THROW_ARGUMENT");
+                    break;
+
+                case ReadyToRunHelper.ThrowArgumentOutOfRange:
+                    builder.Append("THROW_ARGUMENT_OUT_OF_RANGE");
+                    break;
+
+                case ReadyToRunHelper.ThrowPlatformNotSupported:
+                    builder.Append("THROW_PLATFORM_NOT_SUPPORTED");
+                    break;
+
+                case ReadyToRunHelper.ThrowNotImplemented:
+                    builder.Append("THROW_NOT_IMPLEMENTED");
+                    break;
+
                 // Write barriers
                 case ReadyToRunHelper.WriteBarrier:
                     builder.Append("WRITE_BARRIER");
@@ -1674,6 +1765,10 @@ namespace ILCompiler.Reflection.ReadyToRun
 
                 case ReadyToRunHelper.BulkWriteBarrier:
                     builder.Append("BULK_WRITE_BARRIER");
+                    break;
+
+                case ReadyToRunHelper.BulkWriteBarrierSmall:
+                    builder.Append("BULK_WRITE_BARRIER_SMALL");
                     break;
 
                 // Array helpers
@@ -1710,8 +1805,25 @@ namespace ILCompiler.Reflection.ReadyToRun
                     builder.Append("PINVOKE_END");
                     break;
 
+                case ReadyToRunHelper.ResumeAfterCatch:
+                    builder.Append("RESUME_AFTER_CATCH");
+                    break;
+
                 case ReadyToRunHelper.GCPoll:
                     builder.Append("GCPOLL");
+                    break;
+
+                case ReadyToRunHelper.WasmProfSamplepoint:
+                    builder.Append("WASM_PROF_SAMPLEPOINT");
+                    break;
+                case ReadyToRunHelper.ValueProfile64:
+                    builder.Append("VALUE_PROFILE64");
+                    break;
+                case ReadyToRunHelper.ClassProfile64:
+                    builder.Append("CLASS_PROFILE64");
+                    break;
+                case ReadyToRunHelper.DelegateProfile64:
+                    builder.Append("DELEGATE_PROFILE64");
                     break;
 
                 case ReadyToRunHelper.GetCurrentManagedThreadId:
@@ -1897,10 +2009,6 @@ namespace ILCompiler.Reflection.ReadyToRun
                     break;
 
                 // Floating point conversions
-                case ReadyToRunHelper.Dbl2Int:
-                    builder.Append("DBL2INT");
-                    break;
-
                 case ReadyToRunHelper.Dbl2IntOvf:
                     builder.Append("DBL2INTOVF");
                     break;
@@ -1913,10 +2021,6 @@ namespace ILCompiler.Reflection.ReadyToRun
                     builder.Append("DBL2LNGOVF");
                     break;
 
-                case ReadyToRunHelper.Dbl2UInt:
-                    builder.Append("DBL2UINT");
-                    break;
-
                 case ReadyToRunHelper.Dbl2UIntOvf:
                     builder.Append("DBL2UINTOVF");
                     break;
@@ -1927,6 +2031,14 @@ namespace ILCompiler.Reflection.ReadyToRun
 
                 case ReadyToRunHelper.Dbl2ULngOvf:
                     builder.Append("DBL2ULNGOVF");
+                    break;
+
+                case ReadyToRunHelper.Lng2Flt:
+                    builder.Append("LNG2FLT");
+                    break;
+
+                case ReadyToRunHelper.ULng2Flt:
+                    builder.Append("ULNG2FLT");
                     break;
 
                 // Floating point ops
@@ -2002,8 +2114,28 @@ namespace ILCompiler.Reflection.ReadyToRun
                     builder.Append("STACK_PROBE");
                     break;
 
+                case ReadyToRunHelper.AllocContinuation:
+                    builder.Append("ALLOC_CONTINUATION");
+                    break;
+                case ReadyToRunHelper.AllocContinuationMethod:
+                    builder.Append("ALLOC_CONTINUATION_METHOD");
+                    break;
+                case ReadyToRunHelper.AllocContinuationClass:
+                    builder.Append("ALLOC_CONTINUATION_CLASS");
+                    break;
+
+                case ReadyToRunHelper.InitClass:
+                    builder.Append("INIT_CLASS");
+                    break;
+                case ReadyToRunHelper.InitInstClass:
+                    builder.Append("INIT_INST_CLASS");
+                    break;
+                case ReadyToRunHelper.R2RToInterpreter:
+                    builder.Append("R2R_TO_INTERPRETER");
+                    break;
+
                 default:
-                    throw new BadImageFormatException();
+                    throw new BadImageFormatException(helperType.ToString());
             }
         }
 

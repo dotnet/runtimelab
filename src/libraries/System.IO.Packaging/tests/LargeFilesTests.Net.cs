@@ -15,7 +15,7 @@ public partial class LargeFilesTests
         Random.Shared.NextBytes(buffer);
     }
 
-    [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsSpeedOptimized), nameof(PlatformDetection.Is64BitProcess))] // don't run it on slower runtimes
+    [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsNotMobile), nameof(PlatformDetection.Is64BitProcess))] // don't run it on slower runtimes
     [InlineData(false)]
     [InlineData(true)]
     [OuterLoop("It requires 5~6 GB of free disk space and a lot of CPU time for compressed tests")]
@@ -24,8 +24,15 @@ public partial class LargeFilesTests
         // issue #94899
 
         CompressionOption compressionOption = isCompressed ? CompressionOption.Normal : CompressionOption.NotCompressed;
-        byte[] smallBuffer = GC.AllocateUninitializedArray<byte>(1000);
-        byte[] largeBuffer = GC.AllocateUninitializedArray<byte>(1_000_000_000); // ~1 GB
+        byte[] smallBuffer;
+        byte[] largeBuffer;
+        // SAFETY: To be audited
+        unsafe
+        {
+            smallBuffer = GC.AllocateUninitializedArray<byte>(1000);
+            largeBuffer = GC.AllocateUninitializedArray<byte>(1_000_000_000); // ~1 GB
+        }
+
         string zipArchivePath = Path.Combine(Path.GetTempPath(), "over4GB.zip");
         Uri largePartUri = PackUriHelper.CreatePartUri(new Uri("large.bin", UriKind.Relative));
         Uri smallPartUri = PackUriHelper.CreatePartUri(new Uri("small.bin", UriKind.Relative));

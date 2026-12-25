@@ -1,4 +1,4 @@
-// Licensed to the .NET Foundation under one or more agreements.
+﻿// Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Collections.Generic;
@@ -19,6 +19,7 @@ namespace System.Globalization
         /// </summary>
         /// <param name="name">The locale name that ICU returns.</param>
         /// <param name="extension">The extension part in the original culture name.</param>
+        /// <param name="originalName">The original input culture name.</param>
         /// <param name="collationStart">The index of the collation in the name.</param>
         /// <remarks>
         /// BCP 47 specifications allow for extensions in the locale name, following the format language-script-region-extensions-collation. However,
@@ -29,7 +30,7 @@ namespace System.Globalization
         /// between names with extensions and those without. For example, we may have a name like en-US and en-US-u-xx. Although .NET doesn't support the extension xx,
         /// we still include it in the name to distinguish it from the name without the extension.
         /// </remarks>
-        private static string NormalizeCultureName(string name, ReadOnlySpan<char> extension, out int collationStart)
+        private static unsafe string NormalizeCultureName(string name, ReadOnlySpan<char> extension, string originalName, out int collationStart)
         {
             Debug.Assert(name is not null);
             Debug.Assert(name.Length <= ICU_ULOC_FULLNAME_CAPACITY);
@@ -38,6 +39,16 @@ namespace System.Globalization
             bool changed = false;
             Span<char> buffer = stackalloc char[ICU_ULOC_FULLNAME_CAPACITY];
             int bufferIndex = 0;
+
+            // Using `Undetermined` language (e.g. `und-US`), the returned name from ICU getName is `_US`. We return back the original language `und`
+            if (name.Length > 1 && (name[0] == '-' || name[0] == '_') && originalName.StartsWith("und", StringComparison.OrdinalIgnoreCase))
+            {
+                buffer[bufferIndex++] = 'u';
+                buffer[bufferIndex++] = 'n';
+                buffer[bufferIndex++] = 'd';
+
+                changed = true;
+            }
 
             for (int i = 0; i < name.Length && bufferIndex < ICU_ULOC_FULLNAME_CAPACITY; i++)
             {
@@ -113,6 +124,16 @@ namespace System.Globalization
                 return false;
             }
 
+            // "root" is the CLDR moniker for the root/invariant locale and is not a valid culture name.
+            // Reject it up front so the behavior is consistent across ICU builds: desktop ICU normalizes
+            // "root" to an empty name while some mobile ICU builds return it unchanged. This matches NLS,
+            // which does not recognize "root" either. The invariant culture ("" and "und") is handled by
+            // the short-circuits in GetCultureData before reaching this method.
+            if (realNameBuffer.Equals("root", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
             // Replace _ (alternate sort) with @collation= for ICU
             if (index > 0)
             {
@@ -141,7 +162,15 @@ namespace System.Globalization
 
             Debug.Assert(_sWindowsName != null);
 
-            _sRealName = NormalizeCultureName(_sWindowsName, indexOfExtensions > 0 ? _sRealName.AsSpan(indexOfExtensions) : ReadOnlySpan<char>.Empty, out int collationStart);
+            // Defense in depth: if an ICU build normalizes some other name to an empty locale name, reject it
+            // rather than producing a culture whose Name is "" (which is not the Invariant singleton and raises
+            // NullReferenceException on internals and poisons the invariant culture's cache slot).
+            if (_sWindowsName.Length == 0)
+            {
+                return false;
+            }
+
+            _sRealName = NormalizeCultureName(_sWindowsName, indexOfExtensions > 0 ? _sRealName.AsSpan(indexOfExtensions) : ReadOnlySpan<char>.Empty, _sRealName, out int collationStart);
 
             _iLanguage = LCID;
             if (_iLanguage == 0)
@@ -192,8 +221,9 @@ namespace System.Globalization
                     return false; // fail
                 }
 
-                // Success - use the locale name returned which may be different than realNameBuffer (casing)
-                windowsName = new string(buffer); // the name passed to subsequent ICU calls
+                string localeName = new string(buffer);
+                // ICU's empty territory slot produces names like "uz--LATIN"; normalize them before CultureInfo validates them.
+                windowsName = NormalizeCultureName(localeName, ReadOnlySpan<char>.Empty, localeName, out _);
                 return true;
             }
         }
@@ -206,7 +236,7 @@ namespace System.Globalization
 #if TARGET_BROWSER && !FEATURE_WASM_MANAGED_THREADS
             if (type == LocaleStringData.NativeDisplayName)
             {
-                return JSGetNativeDisplayName(_sWindowsName, uiCultureName ?? _sWindowsName);
+                return JSGetNativeDisplayName(uiCultureName ?? _sWindowsName, _sWindowsName);
             }
 #endif
             return IcuGetLocaleInfo(_sWindowsName, type, uiCultureName);
@@ -327,7 +357,7 @@ namespace System.Globalization
         private string IcuGetLanguageDisplayName(string cultureName)
         {
 #if TARGET_BROWSER
-            return JSGetNativeDisplayName(CultureInfo.CurrentUICulture.Name, cultureName);
+            return JSGetNativeDisplayName(cultureName, CultureInfo.CurrentUICulture.Name);
 #else
             return IcuGetLocaleInfo(cultureName, LocaleStringData.LocalizedDisplayName, CultureInfo.CurrentUICulture.Name);
 #endif
@@ -351,7 +381,7 @@ namespace System.Globalization
             }
         }
 
-        private static string ConvertIcuTimeFormatString(ReadOnlySpan<char> icuFormatString)
+        private static unsafe string ConvertIcuTimeFormatString(ReadOnlySpan<char> icuFormatString)
         {
             Debug.Assert(icuFormatString.Length < ICU_ULOC_FULLNAME_CAPACITY);
             Span<char> result = stackalloc char[ICU_ULOC_FULLNAME_CAPACITY];
@@ -511,7 +541,7 @@ namespace System.Globalization
 
             if ((types & (CultureTypes.NeutralCultures | CultureTypes.SpecificCultures)) == 0)
             {
-                return Array.Empty<CultureInfo>();
+                return [];
             }
 
             int bufferLength;
@@ -528,7 +558,7 @@ namespace System.Globalization
 
             if (bufferLength <= 0)
             {
-                return Array.Empty<CultureInfo>();
+                return [];
             }
 
             char[] chars = new char[bufferLength];
@@ -546,7 +576,7 @@ namespace System.Globalization
 
             if (bufferLength <= 0)
             {
-                return Array.Empty<CultureInfo>();
+                return [];
             }
 
             bool enumNeutrals   = (types & CultureTypes.NeutralCultures) != 0;

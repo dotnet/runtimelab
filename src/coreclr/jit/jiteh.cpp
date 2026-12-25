@@ -241,18 +241,7 @@ bool EHblkDsc::ebdIsSameTry(BasicBlock* ebdTryBeg, BasicBlock* ebdTryLast)
 
 void EHblkDsc::DispEntry(unsigned XTnum)
 {
-    printf(" %2u  ::", XTnum);
-
-#if defined(FEATURE_EH_WINDOWS_X86)
-    if (ebdHandlerNestingLevel == 0)
-    {
-        printf("      ");
-    }
-    else
-    {
-        printf("  %2u  ", ebdHandlerNestingLevel);
-    }
-#endif // FEATURE_EH_WINDOWS_X86
+    printf(" %2u     %2u  ::", ebdID, XTnum);
 
     if (ebdEnclosingTryIndex == NO_ENCLOSING_INDEX)
     {
@@ -296,11 +285,11 @@ void EHblkDsc::DispEntry(unsigned XTnum)
     ////////////// Handler region
     //////////////
 
-    if (ebdHndBeg->bbCatchTyp == BBCT_FINALLY)
+    if (ebdHndBeg->CatchTypeIs(BBCT_FINALLY))
     {
         printf("Finally");
     }
-    else if (ebdHndBeg->bbCatchTyp == BBCT_FAULT)
+    else if (ebdHndBeg->CatchTypeIs(BBCT_FAULT))
     {
         printf("Fault  ");
     }
@@ -352,6 +341,28 @@ bool Compiler::bbInFilterILRange(BasicBlock* blk)
     }
 
     return HBtab->InFilterRegionILRange(blk);
+}
+
+//------------------------------------------------------------------------
+// bbInCatchHandlerBBRange:
+//     Check if this block is part of a catch handler.
+//
+// Arguments:
+//    blk - The block
+//
+// Return Value:
+//    True if the block is part of a catch handler clause. Otherwise false.
+//
+bool Compiler::bbInCatchHandlerBBRange(BasicBlock* blk)
+{
+    EHblkDsc* HBtab = ehGetBlockHndDsc(blk);
+
+    if (HBtab == nullptr)
+    {
+        return false;
+    }
+
+    return HBtab->HasCatchHandler() && HBtab->InHndRegionBBRange(blk);
 }
 
 //------------------------------------------------------------------------
@@ -593,6 +604,32 @@ unsigned short Compiler::bbFindInnermostCommonTryRegion(BasicBlock* bbOne, Basic
     return 0;
 }
 
+/******************************************************************************************
+ * Given a one-biased region index (which may be 0, indicating method region) and a block,
+ * return one-biased index for the inner-most enclosing try region that contains the block and the region.
+ * Return 0 if it does not find any try region (which means the inner-most region
+ * is the method itself).
+ */
+
+unsigned short Compiler::bbFindInnermostCommonTryRegion(unsigned index, BasicBlock* bbTwo)
+{
+    assert(index <= compHndBBtabCount);
+
+    if (index == 0)
+        return 0;
+
+    for (unsigned XTnum = index - 1; XTnum < compHndBBtabCount; XTnum++)
+    {
+        if (bbInTryRegions(XTnum, bbTwo))
+        {
+            noway_assert(XTnum < MAX_XCPTN_INDEX);
+            return (unsigned short)(XTnum + 1); // Return the tryIndex
+        }
+    }
+
+    return 0;
+}
+
 // bbIsTryBeg() returns true if this block is the start of any try region.
 //              This is computed by examining the current values in the
 //              EH table rather than just looking at the block's bbFlags.
@@ -618,21 +655,19 @@ bool Compiler::bbIsHandlerBeg(const BasicBlock* block)
     return (ehDsc != nullptr) && ((block == ehDsc->ebdHndBeg) || (ehDsc->HasFilter() && (block == ehDsc->ebdFilter)));
 }
 
+// bbIsFuncletBeg() returns true if "block" is the start of a handler or filter region,
+// and if the handler/filter is a funclet.
+//
+bool Compiler::bbIsFuncletBeg(const BasicBlock* block)
+{
+    assert(fgFuncletsCreated);
+    return bbIsHandlerBeg(block);
+}
+
 bool Compiler::ehHasCallableHandlers()
 {
-    if (UsesFunclets())
-    {
-        // Any EH in the function?
-        return compHndBBtabCount > 0;
-    }
-    else
-    {
-#if defined(FEATURE_EH_WINDOWS_X86)
-        return ehNeedsShadowSPslots();
-#else
-        return false;
-#endif // FEATURE_EH_WINDOWS_X86
-    }
+    // Any EH in the function?
+    return compHndBBtabCount > 0;
 }
 
 /******************************************************************************************
@@ -777,14 +812,24 @@ unsigned Compiler::ehGetMostNestedRegionIndex(BasicBlock* block, bool* inTryRegi
     return mostNestedRegion;
 }
 
-/*****************************************************************************
- * Returns the try index of the enclosing try, skipping all EH regions with the
- * same try region (that is, all 'mutual protect' regions). If there is no such
- * enclosing try, returns EHblkDsc::NO_ENCLOSING_INDEX.
- */
+//-------------------------------------------------------------
+// ehTrueEnclosingTryIndexIL: find the outermost enclosing try
+//   region that is not a mutual-protect try
+//
+// Arguments:
+//   regionIndex - index of interest
+//
+// Returns:
+//   Index of enclosng non-mutual protect try region, or EHblkDsc::NO_ENCLOSING_INDEX.
+//
+// Notes:
+//   Only safe to use during importation, before we have normalize the
+//   EH in the flow graph. Post importation use, the non-IL version.
+//
 unsigned Compiler::ehTrueEnclosingTryIndexIL(unsigned regionIndex)
 {
     assert(regionIndex != EHblkDsc::NO_ENCLOSING_INDEX);
+    assert(!fgImportDone);
 
     EHblkDsc* ehDscRoot = ehGetDsc(regionIndex);
     EHblkDsc* HBtab     = ehDscRoot;
@@ -800,6 +845,49 @@ unsigned Compiler::ehTrueEnclosingTryIndexIL(unsigned regionIndex)
 
         HBtab = ehGetDsc(regionIndex);
         if (!EHblkDsc::ebdIsSameILTry(ehDscRoot, HBtab))
+        {
+            // Found an enclosing 'try' that has a different 'try' region (is not mutually-protect with the
+            // original region). Return it.
+            break;
+        }
+    }
+
+    return regionIndex;
+}
+
+//-------------------------------------------------------------
+// ehTrueEnclosingTryIndex: find the closest enclosing try
+//   region that is not a mutual-protect try
+//
+// Arguments:
+//   regionIndex - index of interest
+//
+// Returns:
+//   Index of enclosng non-mutual protect try region, or EHblkDsc::NO_ENCLOSING_INDEX.
+//
+// Notes:
+//   Only safe to use after importation, once we have normalized the
+//   EH in the flow graph. For importation,  use the IL version.
+//
+unsigned Compiler::ehTrueEnclosingTryIndex(unsigned regionIndex)
+{
+    assert(regionIndex != EHblkDsc::NO_ENCLOSING_INDEX);
+    assert(fgImportDone);
+
+    EHblkDsc* ehDscRoot = ehGetDsc(regionIndex);
+    EHblkDsc* HBtab     = ehDscRoot;
+
+    for (;;)
+    {
+        regionIndex = HBtab->ebdEnclosingTryIndex;
+        if (regionIndex == EHblkDsc::NO_ENCLOSING_INDEX)
+        {
+            // No enclosing 'try'; we're done
+            break;
+        }
+
+        HBtab = ehGetDsc(regionIndex);
+        if (!EHblkDsc::ebdIsSameTry(ehDscRoot, HBtab))
         {
             // Found an enclosing 'try' that has a different 'try' region (is not mutually-protect with the
             // original region). Return it.
@@ -841,35 +929,12 @@ void Compiler::ehUpdateForDeletedBlock(BasicBlock* block)
 /*****************************************************************************
  * Determine if an empty block can be deleted, and still preserve the EH normalization
  * rules on blocks.
- *
- * We only consider the case where the block to be deleted is the last block of a region,
- * and the region is being contracted such that the previous block will become the new
- * 'last' block. If this previous block is already a 'last' block, then we can't do the
- * delete, as that would cause a single block to be the 'last' block of multiple regions.
  */
 bool Compiler::ehCanDeleteEmptyBlock(BasicBlock* block)
 {
     assert(block->isEmpty());
 
     return true;
-
-#if 0  // This is disabled while the "multiple last block" normalization is disabled
-    if (!fgNormalizeEHDone)
-    {
-        return true;
-    }
-
-    if (ehIsBlockEHLast(block))
-    {
-        BasicBlock* bPrev = block->Prev();
-        if ((bPrev != nullptr) && ehIsBlockEHLast(bPrev))
-        {
-            return false;
-        }
-    }
-
-    return true;
-#endif // 0
 }
 
 /*****************************************************************************
@@ -906,15 +971,7 @@ unsigned Compiler::ehGetCallFinallyRegionIndex(unsigned finallyIndex, bool* inTr
     assert(finallyIndex != EHblkDsc::NO_ENCLOSING_INDEX);
     assert(ehGetDsc(finallyIndex)->HasFinallyHandler());
 
-    if (UsesCallFinallyThunks())
-    {
-        return ehGetDsc(finallyIndex)->ebdGetEnclosingRegionIndex(inTryRegion);
-    }
-    else
-    {
-        *inTryRegion = true;
-        return finallyIndex;
-    }
+    return ehGetDsc(finallyIndex)->ebdGetEnclosingRegionIndex(inTryRegion);
 }
 
 void Compiler::ehGetCallFinallyBlockRange(unsigned finallyIndex, BasicBlock** startBlock, BasicBlock** lastBlock)
@@ -924,37 +981,28 @@ void Compiler::ehGetCallFinallyBlockRange(unsigned finallyIndex, BasicBlock** st
     assert(startBlock != nullptr);
     assert(lastBlock != nullptr);
 
-    if (UsesCallFinallyThunks())
+    bool     inTryRegion;
+    unsigned callFinallyRegionIndex = ehGetCallFinallyRegionIndex(finallyIndex, &inTryRegion);
+
+    if (callFinallyRegionIndex == EHblkDsc::NO_ENCLOSING_INDEX)
     {
-        bool     inTryRegion;
-        unsigned callFinallyRegionIndex = ehGetCallFinallyRegionIndex(finallyIndex, &inTryRegion);
-
-        if (callFinallyRegionIndex == EHblkDsc::NO_ENCLOSING_INDEX)
-        {
-            *startBlock = fgFirstBB;
-            *lastBlock  = fgLastBBInMainFunction();
-        }
-        else
-        {
-            EHblkDsc* ehDsc = ehGetDsc(callFinallyRegionIndex);
-
-            if (inTryRegion)
-            {
-                *startBlock = ehDsc->ebdTryBeg;
-                *lastBlock  = ehDsc->ebdTryLast;
-            }
-            else
-            {
-                *startBlock = ehDsc->ebdHndBeg;
-                *lastBlock  = ehDsc->ebdHndLast;
-            }
-        }
+        *startBlock = fgFirstBB;
+        *lastBlock  = fgLastBBInMainFunction();
     }
     else
     {
-        EHblkDsc* ehDsc = ehGetDsc(finallyIndex);
-        *startBlock     = ehDsc->ebdTryBeg;
-        *lastBlock      = ehDsc->ebdTryLast;
+        EHblkDsc* ehDsc = ehGetDsc(callFinallyRegionIndex);
+
+        if (inTryRegion)
+        {
+            *startBlock = ehDsc->ebdTryBeg;
+            *lastBlock  = ehDsc->ebdTryLast;
+        }
+        else
+        {
+            *startBlock = ehDsc->ebdHndBeg;
+            *lastBlock  = ehDsc->ebdHndLast;
+        }
     }
 }
 
@@ -1011,14 +1059,7 @@ bool Compiler::ehCallFinallyInCorrectRegion(BasicBlock* blockCallFinally, unsign
 
 bool Compiler::ehAnyFunclets()
 {
-    if (UsesFunclets())
-    {
-        return compHndBBtabCount > 0; // if there is any EH, there will be funclets
-    }
-    else
-    {
-        return false;
-    }
+    return compHndBBtabCount > 0; // if there is any EH, there will be funclets
 }
 
 /*****************************************************************************
@@ -1030,24 +1071,17 @@ bool Compiler::ehAnyFunclets()
 
 unsigned Compiler::ehFuncletCount()
 {
-    if (UsesFunclets())
-    {
-        unsigned funcletCnt = 0;
+    unsigned funcletCnt = 0;
 
-        for (EHblkDsc* const HBtab : EHClauses(this))
+    for (EHblkDsc* const HBtab : EHClauses(this))
+    {
+        if (HBtab->HasFilter())
         {
-            if (HBtab->HasFilter())
-            {
-                ++funcletCnt;
-            }
             ++funcletCnt;
         }
-        return funcletCnt;
+        ++funcletCnt;
     }
-    else
-    {
-        return 0;
-    }
+    return funcletCnt;
 }
 
 /*****************************************************************************
@@ -1183,6 +1217,30 @@ EHblkDsc* Compiler::ehInitTryBlockRange(BasicBlock* blk, BasicBlock** tryBeg, Ba
     return tryTab;
 }
 
+//------------------------------------------------------------------------
+// ehFindEHblkDscById: find an eh table entry by its ID
+//
+// Argument:
+//     ID to use in search
+//
+// Returns:
+//     Pointer to the entry, or nullptr
+//
+EHblkDsc* Compiler::ehFindEHblkDscById(unsigned short id)
+{
+    EHblkDsc* result = nullptr;
+    for (EHblkDsc* const xtab : EHClauses(this))
+    {
+        if (xtab->ebdID == id)
+        {
+            result = xtab;
+            break;
+        }
+    }
+
+    return result;
+}
+
 /*****************************************************************************
  *  This method updates the value of ebdTryBeg
  */
@@ -1191,15 +1249,18 @@ void Compiler::fgSetTryBeg(EHblkDsc* handlerTab, BasicBlock* newTryBeg)
 {
     assert(newTryBeg != nullptr);
 
-    // Check if we are going to change the existing value of endTryLast
+    // Check if we are going to change the existing value of ebdTryBeg
     //
     if (handlerTab->ebdTryBeg != newTryBeg)
     {
-        // Update the EH table with the newTryLast block
+        // Update the EH table with the newTryBeg block
         handlerTab->ebdTryBeg = newTryBeg;
 
         JITDUMP("EH#%u: New first block of try: " FMT_BB "\n", ehGetIndex(handlerTab), handlerTab->ebdTryBeg->bbNum);
     }
+
+    // Try entry blocks must not be removed during flow graph optimizations.
+    newTryBeg->SetFlags(BBF_DONT_REMOVE);
 }
 
 /*****************************************************************************
@@ -1251,6 +1312,57 @@ void Compiler::fgSetHndEnd(EHblkDsc* handlerTab, BasicBlock* newHndLast)
         }
 #endif // DEBUG
     }
+}
+
+//-------------------------------------------------------------
+// fgFindTryRegionEnds: Walk the main method body, and set each try region's end block.
+//
+void Compiler::fgFindTryRegionEnds()
+{
+    assert(compHndBBtabCount != 0);
+    unsigned unsetTryEnds = 0;
+
+    // Null out try end pointers to signify the given clause hasn't been visited yet.
+    for (EHblkDsc* const HBtab : EHClauses(this))
+    {
+        // Ignore try regions inside funclet regions.
+        if (!HBtab->ebdTryLast->hasHndIndex())
+        {
+            HBtab->ebdTryLast = nullptr;
+            unsetTryEnds++;
+        }
+    }
+
+    // Updates the try region's (and all of its parent regions') end block to 'block,'
+    // if the try region's end block hasn't been updated yet.
+    auto setTryEnd = [this, &unsetTryEnds](BasicBlock* block) {
+        for (unsigned tryIndex = block->getTryIndex(); tryIndex != EHblkDsc::NO_ENCLOSING_INDEX;
+             tryIndex          = ehGetEnclosingTryIndex(tryIndex))
+        {
+            EHblkDsc* const HBtab = ehGetDsc(tryIndex);
+            if (HBtab->ebdTryLast == nullptr)
+            {
+                assert(unsetTryEnds != 0);
+                HBtab->ebdTryLast = block;
+                unsetTryEnds--;
+            }
+            else
+            {
+                break;
+            }
+        }
+    };
+
+    // Iterate backwards through the main method body, and update each try region's end block.
+    for (BasicBlock* block = fgLastBBInMainFunction(); (unsetTryEnds != 0) && (block != nullptr); block = block->Prev())
+    {
+        if (block->hasTryIndex())
+        {
+            setTryEnd(block);
+        }
+    }
+
+    assert(unsetTryEnds == 0);
 }
 
 /*****************************************************************************
@@ -1335,28 +1447,23 @@ void Compiler::fgSkipRmvdBlocks(EHblkDsc* handlerTab)
  */
 void Compiler::fgAllocEHTable()
 {
-    if (UsesFunclets())
-    {
-        // We need to allocate space for EH clauses that will be used by funclets
-        // as well as one for each EH clause from the IL. Nested EH clauses pulled
-        // out as funclets create one EH clause for each enclosing region. Thus,
-        // the maximum number of clauses we will need might be very large. We allocate
-        // twice the number of EH clauses in the IL, which should be good in practice.
-        // In extreme cases, we might need to abandon this and reallocate. See
-        // fgAddEHTableEntry() for more details.
+    // We need to allocate space for EH clauses that will be used by funclets
+    // as well as one for each EH clause from the IL. Nested EH clauses pulled
+    // out as funclets create one EH clause for each enclosing region. Thus,
+    // the maximum number of clauses we will need might be very large. We allocate
+    // twice the number of EH clauses in the IL, which should be good in practice.
+    // In extreme cases, we might need to abandon this and reallocate. See
+    // fgTryAddEHTableEntries() for more details.
 
 #ifdef DEBUG
-        compHndBBtabAllocCount = info.compXcptnsCount; // force the resizing code to hit more frequently in DEBUG
-#else                                                  // DEBUG
-        compHndBBtabAllocCount = info.compXcptnsCount * 2;
-#endif                                                 // DEBUG
-    }
-    else
-    {
-        compHndBBtabAllocCount = info.compXcptnsCount;
-    }
+    compHndBBtabAllocCount = info.compXcptnsCount; // force the resizing code to hit more frequently in DEBUG
+#else                                              // DEBUG
+    compHndBBtabAllocCount = info.compXcptnsCount * 2;
+#endif                                             // DEBUG
 
     compHndBBtab = new (this, CMK_BasicBlock) EHblkDsc[compHndBBtabAllocCount];
+
+    memset(compHndBBtab, 0, compHndBBtabAllocCount * sizeof(*compHndBBtab));
 
     compHndBBtabCount = info.compXcptnsCount;
 }
@@ -1371,7 +1478,9 @@ void Compiler::fgRemoveEHTableEntry(unsigned XTnum)
 {
     assert(compHndBBtabCount > 0);
     assert(XTnum < compHndBBtabCount);
-    assert(fgAddCodeList == nullptr);
+    assert(!ehTableFinalized);
+
+    JITDUMP("\nRemoving EH#%u\n", XTnum);
 
     EHblkDsc* HBtab;
 
@@ -1473,22 +1582,151 @@ void Compiler::fgRemoveEHTableEntry(unsigned XTnum)
             noway_assert(XTnum == compHndBBtabCount);
         }
     }
+
+    // We also need to update any AddCodeDesc records and map entries
+    //
+    if (!fgHasAddCodeDscMap())
+    {
+        JITDUMP("No ACD entries to update");
+    }
+    else
+    {
+        JITDUMP("Updating ACD entries after EH removal\n");
+        // There are three possibilities for each ACD entry
+        //
+        // 1. remains as is (stays in same region with same indices)
+        // 2. gets merged with ACD from parent region
+        // 3. gets updated (moves to parent region with new indices)
+        //
+        // First, update each ACD, and remove any modified ones from the
+        // map (via their old key)
+        //
+        AddCodeDscMap* const    map = fgGetAddCodeDscMap();
+        ArrayStack<AddCodeDsc*> modified(getAllocator(CMK_Unknown));
+
+        for (AddCodeDsc* const add : AddCodeDscMap::ValueIteration(map))
+        {
+            bool          isModified = false;
+            AddCodeDscKey oldKey(add);
+
+            // We expect callers have already updated any ACDs that
+            // reference the EH region being removed.
+            //
+            bool inTry = add->acdTryIndex > 0;
+            bool inHnd = add->acdHndIndex > 0;
+            assert(!inTry || ((unsigned)(add->acdTryIndex - 1) != XTnum));
+            assert(!inHnd || ((unsigned)(add->acdHndIndex - 1) != XTnum));
+
+            if (add->acdTryIndex > XTnum)
+            {
+                add->acdTryIndex--;
+                inTry      = add->acdTryIndex > 0;
+                isModified = true;
+            }
+
+            if (add->acdHndIndex > XTnum)
+            {
+                add->acdHndIndex--;
+                inHnd      = add->acdHndIndex > 0;
+                isModified = true;
+            }
+
+            if (isModified)
+            {
+                add->UpdateKeyDesignator(this);
+                bool const removed = map->Remove(oldKey);
+                assert(removed);
+                modified.Push(add);
+            }
+        }
+
+        // Second, walk the modified ACDs and either "merge" them into some
+        // other ACD, or re-insert into the map.
+        //
+        // (Note this can't easily be done in the first pass, since we need to know
+        // the potential merge target won't itself get subsequently modified, and the
+        // order of ACD enumeration is unrelated to the order of EH regions).
+        //
+        while (modified.Height() > 0)
+        {
+            AddCodeDsc* const add = modified.Pop();
+            AddCodeDscKey     newKey(add);
+            AddCodeDsc*       existing = nullptr;
+            if (map->Lookup(newKey, &existing))
+            {
+                JITDUMP("ACD%u merged into ACD%u\n", add->acdNum, existing->acdNum);
+                JITDUMPEXEC(existing->Dump());
+            }
+            else
+            {
+                JITDUMP("ACD%u updated\n", add->acdNum);
+                map->Set(newKey, add);
+                JITDUMPEXEC(add->Dump());
+            }
+        }
+
+        JITDUMP("... done updating ACD entries after EH removal\n");
+    }
 }
 
-/*****************************************************************************
- *
- *  Add a single exception table entry at index 'XTnum', [0 <= XTnum <= compHndBBtabCount].
- *  If 'XTnum' is compHndBBtabCount, then add the entry at the end.
- *  Note that this changes the size of the exception table.
- *  All the blocks referring to the various index values are updated.
- *  The table entry itself is not filled in.
- *  Returns a pointer to the new entry.
- */
-EHblkDsc* Compiler::fgAddEHTableEntry(unsigned XTnum)
+//------------------------------------------------------------------------
+// fgTryAddEHTableEntries: try to add new EH table entries
+//
+// Arguments:
+//   XTnum  -- new entries will be added before this entry
+//             (use compHndBBtabCount to add at end)
+//   count  -- number of entries to add
+//   deferAdding -- if true, don't actually add new entries, just check
+//         if they can be added; return nullptr if not.
+//
+// Returns:
+//   A pointer to the new entry with the highest index, or
+//   nullptr if the table cannot be expanded to hold the new entries
+//
+// Notes:
+//
+//  Note that this changes the size of the exception table.
+//  All the blocks referring to the various index values are updated.
+//  The new table entries are not filled in.
+//
+//  Note mid-table insertions can be expensive as they must walk
+//  all blocks to update block EH region indices.
+//
+//  If there are active ACDs, these are updated as needed. Callers who
+//  are making room for cloned EH must take pains to find and clone these
+//  as well...
+//
+EHblkDsc* Compiler::fgTryAddEHTableEntries(unsigned XTnum, unsigned count, bool deferAdding)
 {
-    assert(UsesFunclets());
+    assert(!ehTableFinalized);
 
-    if (XTnum != compHndBBtabCount)
+    bool           reallocate = false;
+    bool const     insert     = (XTnum != compHndBBtabCount);
+    unsigned const newCount   = compHndBBtabCount + count;
+
+    if (newCount > MAX_XCPTN_INDEX)
+    {
+        // We have run out of indices. Fail.
+        //
+        return nullptr;
+    }
+
+    if (deferAdding)
+    {
+        // We can add count entries...
+        // (we may not have allocated a table, so return a dummy non-null entry)
+        //
+        return (EHblkDsc*)(0x1);
+    }
+
+    if (newCount > compHndBBtabAllocCount)
+    {
+        // We need to reallocate the table
+        //
+        reallocate = true;
+    }
+
+    if (insert)
     {
         // Update all enclosing links that will get invalidated by inserting an entry at 'XTnum'
 
@@ -1497,12 +1735,12 @@ EHblkDsc* Compiler::fgAddEHTableEntry(unsigned XTnum)
             if ((xtab->ebdEnclosingTryIndex != EHblkDsc::NO_ENCLOSING_INDEX) && (xtab->ebdEnclosingTryIndex >= XTnum))
             {
                 // Update the enclosing scope link
-                xtab->ebdEnclosingTryIndex++;
+                xtab->ebdEnclosingTryIndex += (unsigned short)count;
             }
             if ((xtab->ebdEnclosingHndIndex != EHblkDsc::NO_ENCLOSING_INDEX) && (xtab->ebdEnclosingHndIndex >= XTnum))
             {
                 // Update the enclosing scope link
-                xtab->ebdEnclosingHndIndex++;
+                xtab->ebdEnclosingHndIndex += (unsigned short)count;
             }
         }
 
@@ -1512,31 +1750,68 @@ EHblkDsc* Compiler::fgAddEHTableEntry(unsigned XTnum)
         {
             if (blk->hasTryIndex() && (blk->getTryIndex() >= XTnum))
             {
-                blk->setTryIndex(blk->getTryIndex() + 1);
+                blk->setTryIndex(blk->getTryIndex() + count);
             }
 
             if (blk->hasHndIndex() && (blk->getHndIndex() >= XTnum))
             {
-                blk->setHndIndex(blk->getHndIndex() + 1);
+                blk->setHndIndex(blk->getHndIndex() + count);
+            }
+        }
+
+        // Update impacted ACDs
+        //
+        if (fgHasAddCodeDscMap())
+        {
+            AddCodeDscMap* const    map = fgGetAddCodeDscMap();
+            ArrayStack<AddCodeDsc*> modified(getAllocator(CMK_Unknown));
+
+            for (AddCodeDsc* const add : AddCodeDscMap::ValueIteration(map))
+            {
+                bool          isModified = false;
+                AddCodeDscKey oldKey(add);
+
+                if (add->acdTryIndex > XTnum)
+                {
+                    add->acdTryIndex += (unsigned short)count;
+                    isModified = true;
+                }
+
+                if (add->acdHndIndex > XTnum)
+                {
+                    isModified = true;
+                    add->acdHndIndex += (unsigned short)count;
+                }
+
+                if (isModified)
+                {
+                    add->UpdateKeyDesignator(this);
+                    bool const removed = map->Remove(oldKey);
+                    assert(removed);
+                    modified.Push(add);
+                }
+            }
+
+            while (modified.Height() > 0)
+            {
+                AddCodeDsc* const add = modified.Pop();
+                AddCodeDscKey     newKey(add);
+                JITDUMP("ACD%u updated\n", add->acdNum);
+                map->Set(newKey, add);
+                JITDUMPEXEC(add->Dump());
             }
         }
     }
 
-    // Increase the number of entries in the EH table by one
-
-    if (compHndBBtabCount == compHndBBtabAllocCount)
+    // If necessary, increase the number of entries in the EH table
+    //
+    if (reallocate)
     {
-        // We need to reallocate the table
-
-        if (compHndBBtabAllocCount == MAX_XCPTN_INDEX)
-        { // We're already at the max size for indices to be unsigned short
-            IMPL_LIMITATION("too many exception clauses");
-        }
-
-        // Double the table size. For stress, we could use +1. Note that if the table isn't allocated
+        // Roughly double the table size. Note that if the table isn't allocated
         // yet, such as when we add an EH region for synchronized methods that don't already have one,
         // we start at zero, so we need to make sure the new table has at least one entry.
-        unsigned newHndBBtabAllocCount = max(1u, compHndBBtabAllocCount * 2);
+        //
+        unsigned newHndBBtabAllocCount = max(1u, newCount);
         noway_assert(compHndBBtabAllocCount < newHndBBtabAllocCount); // check for overflow
 
         if (newHndBBtabAllocCount > MAX_XCPTN_INDEX)
@@ -1544,21 +1819,25 @@ EHblkDsc* Compiler::fgAddEHTableEntry(unsigned XTnum)
             newHndBBtabAllocCount = MAX_XCPTN_INDEX; // increase to the maximum size we allow
         }
 
-        JITDUMP("*********** fgAddEHTableEntry: increasing EH table size from %d to %d\n", compHndBBtabAllocCount,
+        JITDUMP("*********** fgTryAddEHTableEntries: increasing EH table size from %d to %d\n", compHndBBtabAllocCount,
                 newHndBBtabAllocCount);
 
         compHndBBtabAllocCount = newHndBBtabAllocCount;
 
         EHblkDsc* newTable = new (this, CMK_BasicBlock) EHblkDsc[compHndBBtabAllocCount];
 
-        // Move over the stuff before the new entry
+        // Zero the storage
+
+        memset(newTable, 0, compHndBBtabAllocCount * sizeof(*compHndBBtab));
+
+        // Move over the stuff before the new entries
 
         memcpy_s(newTable, compHndBBtabAllocCount * sizeof(*compHndBBtab), compHndBBtab, XTnum * sizeof(*compHndBBtab));
 
         if (XTnum != compHndBBtabCount)
         {
             // Move over the stuff after the new entry
-            memcpy_s(newTable + XTnum + 1, (compHndBBtabAllocCount - XTnum - 1) * sizeof(*compHndBBtab),
+            memcpy_s(newTable + XTnum + count, (compHndBBtabAllocCount - XTnum - 1) * sizeof(*compHndBBtab),
                      compHndBBtab + XTnum, (compHndBBtabCount - XTnum) * sizeof(*compHndBBtab));
         }
 
@@ -1569,18 +1848,18 @@ EHblkDsc* Compiler::fgAddEHTableEntry(unsigned XTnum)
     }
     else if (XTnum != compHndBBtabCount)
     {
-        // Leave the elements before the new element alone. Move the ones after it, to make space.
+        // Leave the elements before the new elements alone. Move the ones after it, to make space.
 
         EHblkDsc* HBtab = compHndBBtab + XTnum;
 
-        memmove_s(HBtab + 1, (compHndBBtabAllocCount - XTnum - 1) * sizeof(*compHndBBtab), HBtab,
+        memmove_s(HBtab + count, (compHndBBtabAllocCount - XTnum - 1) * sizeof(*compHndBBtab), HBtab,
                   (compHndBBtabCount - XTnum) * sizeof(*compHndBBtab));
     }
 
     // Now the entry is there, but not filled in
-
-    compHndBBtabCount++;
-    return compHndBBtab + XTnum;
+    //
+    compHndBBtabCount = newCount;
+    return compHndBBtab + XTnum + (count - 1);
 }
 
 /*****************************************************************************
@@ -1799,7 +2078,7 @@ void Compiler::fgSortEHTable()
 //
 //      The benefit of this is that adding a block to an EH region will not require examining every EH region,
 //      looking for possible shared "first" blocks to adjust. It also makes it easier to put code at the top
-//      of a particular EH region, especially for loop optimizations.
+//      of a particular EH region.
 //
 //      These empty blocks (BB08, BB09) will generate no code (unless some code is subsequently placed into them),
 //      and will have the same native code offset as BB01 after code is generated. There may be labels generated
@@ -1827,39 +2106,8 @@ void Compiler::fgSortEHTable()
 //      entries must keep the same "try" region begin/last block pointers. A block in this "try" region has a try index
 //      of the first ("most nested") EH table entry.
 //
-//   3. No block is the last block of more than one try or handler region. Again, as described above,
-//      filters need not be considered.
-//
-//      For example, we will transform this:
-//
-//               try3 ----------------- BB01
-//               |      try2 ---------- BB02
-//               |      |      handler1 BB03
-//               |      |      |        BB04
-//               |----- |----- |------- BB05
-//
-//      (where all three try regions end at BB05) to this:
-//
-//               try3 ----------------- BB01
-//               |      try2 ---------- BB02
-//               |      |      handler1 BB03
-//               |      |      |        BB04
-//               |      |      |------- BB05
-//               |      |-------------- BB06 // empty BBJ_ALWAYS block
-//               |--------------------- BB07 // empty BBJ_ALWAYS block
-//
-//      No branches need to change: if something branched to BB05, it will still branch to BB05. If BB05 is a
-//      BBJ_ALWAYS block to the next block, then control flow will fall through the newly added blocks as well.
-//      If it is anything else, it will retain that block branch type and BB06 and BB07 will be unreachable.
-//
-//      The benefit of this is, once again, to remove the need to consider every EH region when adding new blocks.
-//
-// Overall, a block can appear in the EH table exactly once: as the begin or last block of a single try, filter, or
-// handler. There is one exception: for a single-block EH region, the block can appear as both the "begin" and "last"
-// block of the try, or the "begin" and "last" block of the handler (note that filters don't have a "last" block stored,
-// so this case doesn't apply.)
-// (Note: we could remove this special case if we wanted, and if it helps anything, but it doesn't appear that it will
-// help.)
+// A block begins at most one EH region, except for mutually protecting try regions.
+// Multiple EH regions may still share their last block.
 //
 // These invariants simplify a number of things. When inserting a new block into a region, it is not necessary to
 // traverse the entire EH table looking to see if any EH region needs to be updated. You only ever need to update a
@@ -1896,34 +2144,20 @@ void Compiler::fgNormalizeEH()
         modified = true;
     }
 
-    // Case #2: Prevent any two EH regions from starting with the same block (after case #3, we only need to worry about
+    // Case #2: Prevent any two EH regions from starting with the same block (after case #1, we only need to worry about
     // 'try' blocks).
     if (fgNormalizeEHCase2())
     {
         modified = true;
     }
 
-#if 0
-    // Case 3 normalization is disabled. The JIT really doesn't like having extra empty blocks around, especially
-    // blocks that are unreachable. There are lots of asserts when such things occur. We will re-evaluate whether we
-    // can do this normalization.
-    // Note: there are cases in fgVerifyHandlerTab() that are also disabled to match this.
-
-    // Case #3: Prevent any two EH regions from ending with the same block.
-    if (fgNormalizeEHCase3())
-    {
-        modified = true;
-    }
-
-#endif // 0
-
     INDEBUG(fgNormalizeEHDone = true;)
 
     if (modified)
     {
         JITDUMP("Added at least one basic block in fgNormalizeEH.\n");
-        fgRenumberBlocks();
-        // fgRenumberBlocks() will dump all the blocks and the handler table, so we don't need to do it here.
+        JITDUMPEXEC(fgDispBasicBlocks());
+        JITDUMPEXEC(fgDispHandlerTab());
         INDEBUG(fgVerifyHandlerTab());
     }
     else
@@ -1999,8 +2233,8 @@ bool Compiler::fgNormalizeEHCase1()
                 newHndStart->setTryIndex(eh->ebdEnclosingTryIndex);
             }
             newHndStart->setHndIndex(XTnum);
-            newHndStart->bbCatchTyp    = handlerStart->bbCatchTyp;
-            handlerStart->bbCatchTyp   = BBCT_NONE; // Now handlerStart is no longer the start of a handler...
+            newHndStart->SetCatchType(handlerStart->GetCatchType());
+            handlerStart->SetCatchType(BBCT_NONE); // Now handlerStart is no longer the start of a handler...
             newHndStart->bbCodeOffs    = handlerStart->bbCodeOffs;
             newHndStart->bbCodeOffsEnd = newHndStart->bbCodeOffs; // code size = 0. TODO: use BAD_IL_OFFSET instead?
             newHndStart->inheritWeight(handlerStart);
@@ -2165,7 +2399,7 @@ bool Compiler::fgNormalizeEHCase2()
 
                         newTryStart->copyEHRegion(tryStart);       // Copy the EH region info
                         newTryStart->setTryIndex(ehOuterTryIndex); // ... but overwrite the 'try' index
-                        newTryStart->bbCatchTyp = BBCT_NONE;
+                        newTryStart->SetCatchType(BBCT_NONE);
                         newTryStart->bbCodeOffs = tryStart->bbCodeOffs;
                         newTryStart->bbCodeOffsEnd =
                             newTryStart->bbCodeOffs; // code size = 0. TODO: use BAD_IL_OFFSET instead?
@@ -2338,9 +2572,9 @@ bool Compiler::fgCreateFiltersForGenericExceptions()
             GenTree* runtimeLookup;
             if (embedInfo.lookup.runtimeLookup.indirections == CORINFO_USEHELPER)
             {
+                assert(IsAot());
                 GenTree* ctxTree = getRuntimeContextTree(embedInfo.lookup.lookupKind.runtimeLookupKind);
-                runtimeLookup    = impReadyToRunHelperToTree(&resolvedToken, CORINFO_HELP_READYTORUN_GENERIC_HANDLE,
-                                                             TYP_I_IMPL, &embedInfo.lookup.lookupKind, ctxTree);
+                runtimeLookup    = gtNewRuntimeLookupHelperCallNode(&embedInfo.lookup.runtimeLookup, ctxTree, nullptr);
             }
             else
             {
@@ -2355,16 +2589,16 @@ bool Compiler::fgCreateFiltersForGenericExceptions()
             filterBb->SetKindAndTargetEdge(BBJ_EHFILTERRET, newEdge);
             fgNewStmtAtEnd(filterBb, retFilt, handlerBb->firstStmt()->GetDebugInfo());
 
-            filterBb->bbCatchTyp = BBCT_FILTER;
+            filterBb->SetCatchType(BBCT_FILTER);
             filterBb->bbCodeOffs = handlerBb->bbCodeOffs;
             filterBb->bbHndIndex = handlerBb->bbHndIndex;
             filterBb->bbTryIndex = handlerBb->bbTryIndex;
-            filterBb->bbSetRunRarely();
+            filterBb->inheritWeightPercentage(handlerBb, 0);
             filterBb->SetFlags(BBF_INTERNAL | BBF_DONT_REMOVE);
 
-            handlerBb->bbCatchTyp = BBCT_FILTER_HANDLER;
-            eh->ebdHandlerType    = EH_HANDLER_FILTER;
-            eh->ebdFilter         = filterBb;
+            handlerBb->SetCatchType(BBCT_FILTER_HANDLER);
+            eh->ebdHandlerType = EH_HANDLER_FILTER;
+            eh->ebdFilter      = filterBb;
 
 #ifdef DEBUG
             if (verbose)
@@ -2380,421 +2614,6 @@ bool Compiler::fgCreateFiltersForGenericExceptions()
     }
 
     return madeChanges;
-}
-
-bool Compiler::fgNormalizeEHCase3()
-{
-    bool modified = false;
-
-    //
-    // Case #3: Make sure no two 'try' or handler regions have the same 'last' block (except for mutually protect 'try'
-    // regions). As above, there has to be EH region nesting for this to occur. However, since we need to consider
-    // handlers, there are more cases.
-    //
-    // There are four cases to consider:
-    //      (1) try     nested in try
-    //      (2) handler nested in try
-    //      (3) try     nested in handler
-    //      (4) handler nested in handler
-    //
-    // Note that, before funclet generation, it would be unusual, though legal IL, for a 'try' to come at the end
-    // of an EH region (either 'try' or handler region), since that implies that its corresponding handler precedes it.
-    // That will never happen in C#, but is legal in IL.
-    //
-    // Only one of these cases can happen. For example, if we have case (2), where a try/catch is nested in a 'try' and
-    // the nested handler has the same 'last' block as the outer handler, then, due to nesting rules, the nested 'try'
-    // must also be within the outer handler, and obviously cannot share the same 'last' block.
-    //
-
-    for (unsigned XTnum = 0; XTnum < compHndBBtabCount; XTnum++)
-    {
-        EHblkDsc* eh = ehGetDsc(XTnum);
-
-        // Find the EH region 'eh' is most nested within, either 'try' or handler or none.
-        bool     outerIsTryRegion;
-        unsigned ehOuterIndex = eh->ebdGetEnclosingRegionIndex(&outerIsTryRegion);
-
-        if (ehOuterIndex != EHblkDsc::NO_ENCLOSING_INDEX)
-        {
-            EHblkDsc* ehInner      = eh;    // This gets updated as we loop outwards in the EH nesting
-            unsigned  ehInnerIndex = XTnum; // This gets updated as we loop outwards in the EH nesting
-            bool      innerIsTryRegion;
-
-            EHblkDsc* ehOuter = ehGetDsc(ehOuterIndex);
-
-            // Debugging: say what type of block we're updating.
-            INDEBUG(const char* outerType = ""; const char* innerType = "";)
-
-            // 'insertAfterBlk' is the place we will insert new "normalization" blocks. We don't know yet if we will
-            // insert them after the innermost 'try' or handler's "last" block, so we set it to nullptr. Once we
-            // determine the innermost region that is equivalent, we set this, and then update it incrementally as we
-            // loop outwards.
-            BasicBlock* insertAfterBlk = nullptr;
-
-            bool foundMatchingLastBlock = false;
-
-            // This is set to 'false' for mutual protect regions for which we will not insert a normalization block.
-            bool insertNormalizationBlock = true;
-
-            // Keep track of what the 'try' index and handler index should be for any new normalization block that we
-            // insert. If we have a sequence of alternating nested 'try' and handlers with the same 'last' block, we'll
-            // need to update these as we go. For example:
-            //      try { // EH#5
-            //          ...
-            //          catch { // EH#4
-            //              ...
-            //              try { // EH#3
-            //                  ...
-            //                  catch { // EH#2
-            //                      ...
-            //                      try { // EH#1
-            //                          BB01 // try=1, hnd=2
-            //      }   }   }   }   } // all the 'last' blocks are the same
-            //
-            // after normalization:
-            //
-            //      try { // EH#5
-            //          ...
-            //          catch { // EH#4
-            //              ...
-            //              try { // EH#3
-            //                  ...
-            //                  catch { // EH#2
-            //                      ...
-            //                      try { // EH#1
-            //                          BB01 // try=1, hnd=2
-            //                      }
-            //                      BB02 // try=3, hnd=2
-            //                  }
-            //                  BB03 // try=3, hnd=4
-            //              }
-            //              BB04 // try=5, hnd=4
-            //          }
-            //          BB05 // try=5, hnd=0 (no enclosing hnd)
-            //      }
-            //
-            unsigned nextTryIndex = EHblkDsc::NO_ENCLOSING_INDEX; // Initialization only needed to quell compiler
-                                                                  // warnings.
-            unsigned nextHndIndex = EHblkDsc::NO_ENCLOSING_INDEX;
-
-            // We compare the outer region against the inner region's 'try' or handler, determined by the
-            // 'outerIsTryRegion' variable. Once we decide that, we know exactly the 'last' pointer that we will use to
-            // compare against all enclosing EH regions.
-            //
-            // For example, if we have these nested EH regions (omitting some corresponding try/catch clauses for each
-            // nesting level):
-            //
-            //      try {
-            //          ...
-            //          catch {
-            //              ...
-            //              try {
-            //      }   }   } // all the 'last' blocks are the same
-            //
-            // then we determine that the innermost region we are going to compare against is the 'try' region. There's
-            // no reason to compare against its handler region for any enclosing region (since it couldn't possibly
-            // share a 'last' block with the enclosing region). However, there's no harm, either (and it simplifies
-            // the code for the first set of comparisons to be the same as subsequent, more enclosing cases).
-            BasicBlock* lastBlockPtrToCompare = nullptr;
-
-            // We need to keep track of the last "mutual protect" region so we can properly not add additional blocks
-            // to the second and subsequent mutual protect try blocks. We can't just keep track of the EH region
-            // pointer, because we're updating the last blocks as we go. So, we need to keep track of the
-            // pre-update 'try' begin/last blocks themselves. These only matter if the "last" blocks that match are
-            // from two (or more) nested 'try' regions.
-            BasicBlock* mutualTryBeg  = nullptr;
-            BasicBlock* mutualTryLast = nullptr;
-
-            if (outerIsTryRegion)
-            {
-                nextTryIndex = EHblkDsc::NO_ENCLOSING_INDEX; // unused, since the outer block is a 'try' region.
-
-                // The outer (enclosing) region is a 'try'
-                if (ehOuter->ebdTryLast == ehInner->ebdTryLast)
-                {
-                    // Case (1) try nested in try.
-                    foundMatchingLastBlock = true;
-                    INDEBUG(innerType = "try"; outerType = "try";)
-                    insertAfterBlk        = ehOuter->ebdTryLast;
-                    lastBlockPtrToCompare = insertAfterBlk;
-
-                    if (EHblkDsc::ebdIsSameTry(ehOuter, ehInner))
-                    {
-                        // We can't touch this 'try', since it's mutual protect.
-#ifdef DEBUG
-                        if (verbose)
-                        {
-                            printf("Mutual protect regions EH#%u and EH#%u; leaving identical 'try' last blocks.\n",
-                                   ehOuterIndex, ehInnerIndex);
-                        }
-#endif // DEBUG
-
-                        insertNormalizationBlock = false;
-                    }
-                    else
-                    {
-                        nextHndIndex = ehInner->ebdTryLast->hasHndIndex() ? ehInner->ebdTryLast->getHndIndex()
-                                                                          : EHblkDsc::NO_ENCLOSING_INDEX;
-                    }
-                }
-                else if (ehOuter->ebdTryLast == ehInner->ebdHndLast)
-                {
-                    // Case (2) handler nested in try.
-                    foundMatchingLastBlock = true;
-                    INDEBUG(innerType = "handler"; outerType = "try";)
-                    insertAfterBlk        = ehOuter->ebdTryLast;
-                    lastBlockPtrToCompare = insertAfterBlk;
-
-                    assert(ehInner->ebdHndLast->getHndIndex() == ehInnerIndex);
-                    nextHndIndex = ehInner->ebdEnclosingHndIndex;
-                }
-                else
-                {
-                    // No "last" pointers match!
-                }
-
-                if (foundMatchingLastBlock)
-                {
-                    // The outer might be part of a new set of mutual protect regions (if it isn't part of one already).
-                    mutualTryBeg  = ehOuter->ebdTryBeg;
-                    mutualTryLast = ehOuter->ebdTryLast;
-                }
-            }
-            else
-            {
-                nextHndIndex = EHblkDsc::NO_ENCLOSING_INDEX; // unused, since the outer block is a handler region.
-
-                // The outer (enclosing) region is a handler (note that it can't be a filter; there is no nesting
-                // within a filter).
-                if (ehOuter->ebdHndLast == ehInner->ebdTryLast)
-                {
-                    // Case (3) try nested in handler.
-                    foundMatchingLastBlock = true;
-                    INDEBUG(innerType = "try"; outerType = "handler";)
-                    insertAfterBlk        = ehOuter->ebdHndLast;
-                    lastBlockPtrToCompare = insertAfterBlk;
-
-                    assert(ehInner->ebdTryLast->getTryIndex() == ehInnerIndex);
-                    nextTryIndex = ehInner->ebdEnclosingTryIndex;
-                }
-                else if (ehOuter->ebdHndLast == ehInner->ebdHndLast)
-                {
-                    // Case (4) handler nested in handler.
-                    foundMatchingLastBlock = true;
-                    INDEBUG(innerType = "handler"; outerType = "handler";)
-                    insertAfterBlk        = ehOuter->ebdHndLast;
-                    lastBlockPtrToCompare = insertAfterBlk;
-
-                    nextTryIndex = ehInner->ebdTryLast->hasTryIndex() ? ehInner->ebdTryLast->getTryIndex()
-                                                                      : EHblkDsc::NO_ENCLOSING_INDEX;
-                }
-                else
-                {
-                    // No "last" pointers match!
-                }
-            }
-
-            while (foundMatchingLastBlock)
-            {
-                assert(lastBlockPtrToCompare != nullptr);
-                assert(insertAfterBlk != nullptr);
-                assert(ehOuterIndex != EHblkDsc::NO_ENCLOSING_INDEX);
-                assert(ehOuter != nullptr);
-
-                // Add a normalization block
-
-                if (insertNormalizationBlock)
-                {
-                    // Add a new last block for 'ehOuter' that will be outside the EH region with which it encloses and
-                    // shares a 'last' pointer
-
-                    BasicBlock* newLast = BasicBlock::New(this);
-                    newLast->bbRefs     = 0;
-                    assert(insertAfterBlk != nullptr);
-                    fgInsertBBafter(insertAfterBlk, newLast);
-
-#ifdef DEBUG
-                    if (verbose)
-                    {
-                        printf(
-                            "last %s block for EH#%u and last %s block for EH#%u are same block; inserted new " FMT_BB
-                            " after " FMT_BB " as new last %s block for EH#%u.\n",
-                            outerType, ehOuterIndex, innerType, ehInnerIndex, newLast->bbNum, insertAfterBlk->bbNum,
-                            outerType, ehOuterIndex);
-                    }
-#endif // DEBUG
-
-                    if (outerIsTryRegion)
-                    {
-                        ehOuter->ebdTryLast = newLast;
-                        newLast->setTryIndex(ehOuterIndex);
-                        if (nextHndIndex == EHblkDsc::NO_ENCLOSING_INDEX)
-                        {
-                            newLast->clearHndIndex();
-                        }
-                        else
-                        {
-                            newLast->setHndIndex(nextHndIndex);
-                        }
-                    }
-                    else
-                    {
-                        ehOuter->ebdHndLast = newLast;
-                        if (nextTryIndex == EHblkDsc::NO_ENCLOSING_INDEX)
-                        {
-                            newLast->clearTryIndex();
-                        }
-                        else
-                        {
-                            newLast->setTryIndex(nextTryIndex);
-                        }
-                        newLast->setHndIndex(ehOuterIndex);
-                    }
-
-                    newLast->bbCatchTyp =
-                        BBCT_NONE; // bbCatchTyp is only set on the first block of a handler, which is this not
-                    newLast->bbCodeOffs    = insertAfterBlk->bbCodeOffsEnd;
-                    newLast->bbCodeOffsEnd = newLast->bbCodeOffs; // code size = 0. TODO: use BAD_IL_OFFSET instead?
-                    newLast->inheritWeight(insertAfterBlk);
-                    newLast->SetFlags(BBF_INTERNAL);
-                    FlowEdge* const newEdge = fgAddRefPred(newLast, insertAfterBlk);
-                    insertAfterBlk->SetKindAndTargetEdge(BBJ_ALWAYS, newEdge);
-
-                    // Move the insert pointer. More enclosing equivalent 'last' blocks will be inserted after this.
-                    insertAfterBlk = newLast;
-
-                    modified = true;
-
-#ifdef DEBUG
-                    if (verbose) // Normally this is way too verbose, but it is useful for debugging
-                    {
-                        printf("*************** fgNormalizeEH() made a change\n");
-                        fgDispBasicBlocks();
-                        fgDispHandlerTab();
-                    }
-#endif // DEBUG
-                }
-
-                // Now find the next outer enclosing EH region and see if it also shares the last block.
-                foundMatchingLastBlock = false; // assume nothing will match
-                ehInner                = ehOuter;
-                ehInnerIndex           = ehOuterIndex;
-                innerIsTryRegion       = outerIsTryRegion;
-
-                ehOuterIndex =
-                    ehOuter->ebdGetEnclosingRegionIndex(&outerIsTryRegion); // Loop outwards in the EH nesting.
-                if (ehOuterIndex != EHblkDsc::NO_ENCLOSING_INDEX)
-                {
-                    // There are more enclosing regions; check for equivalent 'last' pointers.
-
-                    INDEBUG(innerType = outerType; outerType = "";)
-
-                    ehOuter = ehGetDsc(ehOuterIndex);
-
-                    insertNormalizationBlock = true; // assume it's not mutual protect
-
-                    if (outerIsTryRegion)
-                    {
-                        nextTryIndex = EHblkDsc::NO_ENCLOSING_INDEX; // unused, since the outer block is a 'try' region.
-
-                        // The outer (enclosing) region is a 'try'
-                        if (ehOuter->ebdTryLast == lastBlockPtrToCompare)
-                        {
-                            // Case (1) and (2): try or handler nested in try.
-                            foundMatchingLastBlock = true;
-                            INDEBUG(outerType = "try";)
-
-                            if (innerIsTryRegion && ehOuter->ebdIsSameTry(mutualTryBeg, mutualTryLast))
-                            {
-                                // We can't touch this 'try', since it's mutual protect.
-
-#ifdef DEBUG
-                                if (verbose)
-                                {
-                                    printf("Mutual protect regions EH#%u and EH#%u; leaving identical 'try' last "
-                                           "blocks.\n",
-                                           ehOuterIndex, ehInnerIndex);
-                                }
-#endif // DEBUG
-
-                                insertNormalizationBlock = false;
-
-                                // We still need to update the 'last' pointer, in case someone inserted a normalization
-                                // block before the start of the mutual protect 'try' region.
-                                ehOuter->ebdTryLast = insertAfterBlk;
-                            }
-                            else
-                            {
-                                if (innerIsTryRegion)
-                                {
-                                    // Case (1) try nested in try.
-                                    nextHndIndex = ehInner->ebdTryLast->hasHndIndex()
-                                                       ? ehInner->ebdTryLast->getHndIndex()
-                                                       : EHblkDsc::NO_ENCLOSING_INDEX;
-                                }
-                                else
-                                {
-                                    // Case (2) handler nested in try.
-                                    assert(ehInner->ebdHndLast->getHndIndex() == ehInnerIndex);
-                                    nextHndIndex = ehInner->ebdEnclosingHndIndex;
-                                }
-                            }
-
-                            // The outer might be part of a new set of mutual protect regions (if it isn't part of one
-                            // already).
-                            mutualTryBeg  = ehOuter->ebdTryBeg;
-                            mutualTryLast = ehOuter->ebdTryLast;
-                        }
-                    }
-                    else
-                    {
-                        nextHndIndex =
-                            EHblkDsc::NO_ENCLOSING_INDEX; // unused, since the outer block is a handler region.
-
-                        // The outer (enclosing) region is a handler (note that it can't be a filter; there is no
-                        // nesting within a filter).
-                        if (ehOuter->ebdHndLast == lastBlockPtrToCompare)
-                        {
-                            // Case (3) and (4): try nested in try or handler.
-                            foundMatchingLastBlock = true;
-                            INDEBUG(outerType = "handler";)
-
-                            if (innerIsTryRegion)
-                            {
-                                // Case (3) try nested in handler.
-                                assert(ehInner->ebdTryLast->getTryIndex() == ehInnerIndex);
-                                nextTryIndex = ehInner->ebdEnclosingTryIndex;
-                            }
-                            else
-                            {
-                                // Case (4) handler nested in handler.
-                                nextTryIndex = ehInner->ebdTryLast->hasTryIndex() ? ehInner->ebdTryLast->getTryIndex()
-                                                                                  : EHblkDsc::NO_ENCLOSING_INDEX;
-                            }
-                        }
-                    }
-                }
-
-                // If we get to here and foundMatchingLastBlock is false, then the inner and outer region don't share
-                // any 'last' blocks, so we're done. Note that we could have a situation like this:
-                //
-                //        try4   try3   try2   try1
-                //        |----  |      |      |      BB01
-                //        |      |----  |      |      BB02
-                //        |      |      |----  |      BB03
-                //        |      |      |      |----- BB04
-                //        |      |      |----- |----- BB05
-                //        |----  |------------------- BB06
-                //
-                // (Thus, try1 & try2 end at BB05, and are nested inside try3 & try4, which both end at BB06.)
-                // In this case, we'll process try1 and try2, then break out. Later, as we iterate through the EH table,
-                // we'll get to try3 and process it and try4.
-
-            } // end while (foundMatchingLastBlock)
-        }     // if (ehOuterIndex != EHblkDsc::NO_ENCLOSING_INDEX)
-    }         // EH table iteration
-
-    return modified;
 }
 
 /*****************************************************************************/
@@ -2865,8 +2684,8 @@ void Compiler::dispOutgoingEHClause(unsigned num, const CORINFO_EH_CLAUSE& claus
 
     // Note: the flags field is kind of weird. It should be compared for equality
     // to determine the type of clause, even though it looks like a bitfield. In
-    // Particular, CORINFO_EH_CLAUSE_NONE is zero, so you can "&" to check it.
-    // You do need to mask off the bits, though, because CORINFO_EH_CLAUSE_DUPLICATE
+    // particular, CORINFO_EH_CLAUSE_NONE is zero, so you cannot "&" to check it.
+    // You do need to mask off the bits, though, because CORINFO_EH_CLAUSE_SAMETRY
     // is and'ed in.
     const DWORD CORINFO_EH_CLAUSE_TYPE_MASK = 0x7;
     switch (clause.Flags & CORINFO_EH_CLAUSE_TYPE_MASK)
@@ -2899,17 +2718,7 @@ void Compiler::dispOutgoingEHClause(unsigned num, const CORINFO_EH_CLAUSE& claus
             break;
     }
 
-    if ((clause.TryOffset == clause.TryLength) && (clause.TryOffset == clause.HandlerOffset) &&
-        ((clause.Flags & (CORINFO_EH_CLAUSE_DUPLICATE | CORINFO_EH_CLAUSE_FINALLY)) ==
-         (CORINFO_EH_CLAUSE_DUPLICATE | CORINFO_EH_CLAUSE_FINALLY)))
-    {
-        printf(" cloned finally");
-    }
-    else if (clause.Flags & CORINFO_EH_CLAUSE_DUPLICATE)
-    {
-        printf(" duplicated");
-    }
-    else if (clause.Flags & CORINFO_EH_CLAUSE_SAMETRY)
+    if (clause.Flags & CORINFO_EH_CLAUSE_SAMETRY)
     {
         printf(" same try");
     }
@@ -2920,12 +2729,6 @@ void Compiler::dispOutgoingEHClause(unsigned num, const CORINFO_EH_CLAUSE& claus
 
 void Compiler::fgVerifyHandlerTab()
 {
-    if (compIsForInlining())
-    {
-        // We don't inline functions with EH. Don't bother verifying the EH table in the inlinee Compiler.
-        return;
-    }
-
     if (compHndBBtabCount == 0)
     {
         return;
@@ -2938,9 +2741,8 @@ void Compiler::fgVerifyHandlerTab()
     // block (case 2)?
     bool multipleBegBlockNormalizationDone = fgNormalizeEHDone;
 
-    // Did we do the normalization that prevents multiple EH regions ('try' or handler blocks) from ending on the same
-    // block (case 3)?
-    bool multipleLastBlockNormalizationDone = false; // Currently disabled
+    BitVecTraits traits(impInlineRoot()->compEHID, this);
+    BitVec       ids(BitVecOps::MakeEmpty(&traits));
 
     assert(compHndBBtabCount <= compHndBBtabAllocCount);
 
@@ -2949,6 +2751,11 @@ void Compiler::fgVerifyHandlerTab()
 
     for (XTnum = 0, HBtab = compHndBBtab; XTnum < compHndBBtabCount; XTnum++, HBtab++)
     {
+        // EH IDs should be unique and in range
+        //
+        assert(HBtab->ebdID < impInlineRoot()->compEHID);
+        assert(BitVecOps::TryAddElemD(&traits, ids, HBtab->ebdID));
+
         assert(HBtab->ebdTryBeg != nullptr);
         assert(HBtab->ebdTryLast != nullptr);
         assert(HBtab->ebdHndBeg != nullptr);
@@ -2972,11 +2779,11 @@ void Compiler::fgVerifyHandlerTab()
 
         if (fgFuncletsCreated)
         {
-            assert(HBtab->ebdHndBeg->HasFlag(BBF_FUNCLET_BEG));
+            assert(bbIsFuncletBeg(HBtab->ebdHndBeg));
 
             if (HBtab->HasFilter())
             {
-                assert(HBtab->ebdFilter->HasFlag(BBF_FUNCLET_BEG));
+                assert(bbIsFuncletBeg(HBtab->ebdFilter));
             }
         }
     }
@@ -3018,12 +2825,12 @@ void Compiler::fgVerifyHandlerTab()
     }
 #endif
 
-    // To verify that bbCatchTyp is set properly on all blocks, and that some BBF_* flags are only set on the first
+    // To verify that bbCatchType is set properly on all blocks, and that some BBF_* flags are only set on the first
     // block of handlers, create a bool arrays indexed by block number for blocks that are the beginning of handlers
     // (including filters). Note that since this checking function runs before EH normalization, we have to handle
     // the case where blocks can be both the beginning of a 'try' as well as the beginning of a handler. After we've
     // iterated over the EH table, loop over all blocks and verify that only handler begin blocks have
-    // bbCatchTyp != BBCT_NONE, and some other things.
+    // bbCatchType != BBCT_NONE, and some other things.
 
     size_t blockBoolSetBytes = (bbNumMax + 1) * sizeof(bool);
     bool*  blockHndBegSet    = (bool*)_alloca(blockBoolSetBytes);
@@ -3169,29 +2976,30 @@ void Compiler::fgVerifyHandlerTab()
 
                 if (fgFuncletsCreated)
                 {
-                    // If both the 'try' region and the outer 'try' region are in the main function area, then we can
-                    // do the normal nesting check. Otherwise, it's harder to find a useful assert to make about their
-                    // relationship.
-                    if ((bbNumTryLast < bbNumFirstFunclet) && (bbNumOuterTryLast < bbNumFirstFunclet))
+                    if (fgTrysContiguous())
                     {
-                        if (multipleBegBlockNormalizationDone)
+                        // If both the 'try' region and the outer 'try' region are in the main function area, then we
+                        // can do the normal nesting check. Otherwise, it's harder to find a useful assert to make about
+                        // their relationship.
+                        if ((bbNumTryLast < bbNumFirstFunclet) && (bbNumOuterTryLast < bbNumFirstFunclet))
                         {
-                            assert(bbNumOuterTryBeg < bbNumTryBeg); // Two 'try' regions can't start at the same
-                                                                    // block (by EH normalization).
-                        }
-                        else
-                        {
-                            assert(bbNumOuterTryBeg <= bbNumTryBeg);
-                        }
-                        if (multipleLastBlockNormalizationDone)
-                        {
-                            assert(bbNumTryLast < bbNumOuterTryLast); // Two 'try' regions can't end at the same block
-                                                                      //(by EH normalization).
-                        }
-                        else
-                        {
+                            if (multipleBegBlockNormalizationDone)
+                            {
+                                // Two 'try' regions can't start at the same
+                                // block (by EH normalization).
+                                assert(bbNumOuterTryBeg < bbNumTryBeg);
+                            }
+                            else
+                            {
+                                assert(bbNumOuterTryBeg <= bbNumTryBeg);
+                            }
+
                             assert(bbNumTryLast <= bbNumOuterTryLast);
                         }
+                    }
+                    else
+                    {
+                        // We can't check much in this case.
                     }
 
                     // With funclets, all we can say about the handler blocks is that they are disjoint from the
@@ -3200,28 +3008,25 @@ void Compiler::fgVerifyHandlerTab()
                 }
                 else
                 {
+                    // If we haven't created funclets trys should still be contiguous.
+                    assert(fgTrysContiguous());
+
+                    // Two 'try' regions can't start at the same block
+                    // (by EH normalization).
                     if (multipleBegBlockNormalizationDone)
                     {
-                        assert(bbNumOuterTryBeg < bbNumTryBeg); // Two 'try' regions can't start at the same block
-                                                                // (by EH normalization).
+                        assert(bbNumOuterTryBeg < bbNumTryBeg);
                     }
                     else
                     {
                         assert(bbNumOuterTryBeg <= bbNumTryBeg);
                     }
-                    assert(bbNumOuterTryBeg < bbNumHndBeg); // An inner handler can never start at the same
-                                                            // block as an outer 'try' (by IL rules).
-                    if (multipleLastBlockNormalizationDone)
-                    {
-                        // An inner EH region can't share a 'last' block with the outer 'try' (by EH normalization).
-                        assert(bbNumTryLast < bbNumOuterTryLast);
-                        assert(bbNumHndLast < bbNumOuterTryLast);
-                    }
-                    else
-                    {
-                        assert(bbNumTryLast <= bbNumOuterTryLast);
-                        assert(bbNumHndLast <= bbNumOuterTryLast);
-                    }
+
+                    // An inner handler can never start at the same
+                    // block as an outer 'try' (by IL rules).
+                    assert(bbNumOuterTryBeg < bbNumHndBeg);
+                    assert(bbNumTryLast <= bbNumOuterTryLast);
+                    assert(bbNumHndLast <= bbNumOuterTryLast);
                 }
             }
         }
@@ -3257,15 +3062,7 @@ void Compiler::fgVerifyHandlerTab()
                 {
                     assert(bbNumOuterHndBeg <= bbNumTryBeg);
                 }
-                if (multipleLastBlockNormalizationDone)
-                {
-                    assert(bbNumTryLast < bbNumOuterHndLast); // An inner 'try' can't end at the same block as an
-                                                              // outer handler (by EH normalization).
-                }
-                else
-                {
-                    assert(bbNumTryLast <= bbNumOuterHndLast);
-                }
+                assert(bbNumTryLast <= bbNumOuterHndLast);
 
                 // With funclets, all we can say about the handler blocks is that they are disjoint from the enclosing
                 // handler.
@@ -3284,17 +3081,8 @@ void Compiler::fgVerifyHandlerTab()
                 }
                 assert(bbNumOuterHndBeg < bbNumHndBeg); // An inner handler can never start at the same block
                                                         // as an outer handler (by IL rules).
-                if (multipleLastBlockNormalizationDone)
-                {
-                    // An inner EH region can't share a 'last' block with the outer handler (by EH normalization).
-                    assert(bbNumTryLast < bbNumOuterHndLast);
-                    assert(bbNumHndLast < bbNumOuterHndLast);
-                }
-                else
-                {
-                    assert(bbNumTryLast <= bbNumOuterHndLast);
-                    assert(bbNumHndLast <= bbNumOuterHndLast);
-                }
+                assert(bbNumTryLast <= bbNumOuterHndLast);
+                assert(bbNumHndLast <= bbNumOuterHndLast);
             }
         }
 
@@ -3304,30 +3092,29 @@ void Compiler::fgVerifyHandlerTab()
 
         if (HBtab->HasFilter())
         {
-            assert(HBtab->ebdFilter->bbCatchTyp == BBCT_FILTER);
+            assert(HBtab->ebdFilter->CatchTypeIs(BBCT_FILTER));
             assert(!blockHndBegSet[HBtab->ebdFilter->bbNum]);
             blockHndBegSet[HBtab->ebdFilter->bbNum] = true;
         }
 
-        // Check the block bbCatchTyp for this EH region's filter and handler.
+        // Check the block bbCatchType for this EH region's filter and handler.
 
         if (HBtab->HasFilter())
         {
-            assert(HBtab->ebdHndBeg->bbCatchTyp == BBCT_FILTER_HANDLER);
+            assert(HBtab->ebdHndBeg->CatchTypeIs(BBCT_FILTER_HANDLER));
         }
         else if (HBtab->HasCatchHandler())
         {
-            assert((HBtab->ebdHndBeg->bbCatchTyp != BBCT_NONE) && (HBtab->ebdHndBeg->bbCatchTyp != BBCT_FAULT) &&
-                   (HBtab->ebdHndBeg->bbCatchTyp != BBCT_FINALLY) && (HBtab->ebdHndBeg->bbCatchTyp != BBCT_FILTER) &&
-                   (HBtab->ebdHndBeg->bbCatchTyp != BBCT_FILTER_HANDLER));
+            assert(
+                !HBtab->ebdHndBeg->CatchTypeIs(BBCT_NONE, BBCT_FAULT, BBCT_FINALLY, BBCT_FILTER, BBCT_FILTER_HANDLER));
         }
         else if (HBtab->HasFaultHandler())
         {
-            assert(HBtab->ebdHndBeg->bbCatchTyp == BBCT_FAULT);
+            assert(HBtab->ebdHndBeg->CatchTypeIs(BBCT_FAULT));
         }
         else if (HBtab->HasFinallyHandler())
         {
-            assert(HBtab->ebdHndBeg->bbCatchTyp == BBCT_FINALLY);
+            assert(HBtab->ebdHndBeg->CatchTypeIs(BBCT_FINALLY));
         }
     }
 
@@ -3379,8 +3166,8 @@ void Compiler::fgVerifyHandlerTab()
         // on the block.
         for (XTnum = 0, HBtab = compHndBBtab; XTnum < compHndBBtabCount; XTnum++, HBtab++)
         {
-            unsigned enclosingTryIndex = ehTrueEnclosingTryIndexIL(XTnum); // find the true enclosing try index,
-                                                                           // ignoring 'mutual protect' trys
+            unsigned enclosingTryIndex = ehTrueEnclosingTryIndex(XTnum); // find the true enclosing try index,
+                                                                         // ignoring 'mutual protect' trys
             if (enclosingTryIndex != EHblkDsc::NO_ENCLOSING_INDEX)
             {
                 // The handler funclet for 'XTnum' has a try index of 'enclosingTryIndex' (at least, the parts of the
@@ -3404,20 +3191,18 @@ void Compiler::fgVerifyHandlerTab()
     // Make sure that all blocks have the right index, including those blocks that should have zero (no EH region).
     for (BasicBlock* const block : Blocks())
     {
-        assert(block->bbTryIndex == blockTryIndex[block->bbNum]);
+        assert(!fgTrysContiguous() || block->bbTryIndex == blockTryIndex[block->bbNum]);
         assert(block->bbHndIndex == blockHndIndex[block->bbNum]);
 
         // Also, since we're walking the blocks, check that all blocks we didn't mark as EH handler 'begin' blocks
-        // already have bbCatchTyp set properly.
+        // already have bbCatchType set properly.
         if (!blockHndBegSet[block->bbNum])
         {
-            assert(block->bbCatchTyp == BBCT_NONE);
+            assert(block->CatchTypeIs(BBCT_NONE));
 
-            if (fgFuncletsCreated)
-            {
-                // Make sure blocks that aren't the first block of a funclet do not have the BBF_FUNCLET_BEG flag set.
-                assert(!block->HasFlag(BBF_FUNCLET_BEG));
-            }
+            // If this block wasn't marked as an EH handler 'begin' block,
+            // it shouldn't be the beginning of a funclet.
+            assert(!fgFuncletsCreated || !bbIsFuncletBeg(block));
         }
 
         // Check for legal block types
@@ -3475,13 +3260,7 @@ void Compiler::fgDispHandlerTab()
         return;
     }
 
-    printf("\nindex  ");
-#if defined(FEATURE_EH_WINDOWS_X86)
-    if (!UsesFunclets())
-    {
-        printf("nest, ");
-    }
-#endif // FEATURE_EH_WINDOWS_X86
+    printf("\n  id,  index  ");
     printf("eTry, eHnd\n");
 
     unsigned  XTnum;
@@ -3979,14 +3758,13 @@ void Compiler::verCheckNestingLevel(EHNodeDsc* root)
 bool Compiler::fgIsIntraHandlerPred(BasicBlock* predBlock, BasicBlock* block)
 {
     // Some simple preconditions (as stated above)
-    assert(UsesFunclets());
     assert(!fgFuncletsCreated);
     assert(fgGetPredForBlock(block, predBlock) != nullptr);
     assert(block->hasHndIndex());
 
     EHblkDsc* xtab = ehGetDsc(block->getHndIndex());
 
-    if (UsesCallFinallyThunks() && xtab->HasFinallyHandler())
+    if (xtab->HasFinallyHandler())
     {
         assert((xtab->ebdHndBeg == block) || // The normal case
                (xtab->ebdHndBeg->NextIs(block) &&
@@ -4082,7 +3860,6 @@ bool Compiler::fgIsIntraHandlerPred(BasicBlock* predBlock, BasicBlock* block)
 
 bool Compiler::fgAnyIntraHandlerPreds(BasicBlock* block)
 {
-    assert(UsesFunclets());
     assert(block->hasHndIndex());
     assert(fgFirstBlockOfHandler(block) == block); // this block is the first block of a handler
 
@@ -4098,134 +3875,13 @@ bool Compiler::fgAnyIntraHandlerPreds(BasicBlock* block)
     return false;
 }
 
-#if defined(FEATURE_EH_WINDOWS_X86)
-
-/*****************************************************************************
- *
- *  Function called to relocate any and all EH regions.
- *  Only entire consecutive EH regions will be moved and they will be kept together.
- *  Except for the first block, the range can not have any blocks that jump into or out of the region.
- */
-
-bool Compiler::fgRelocateEHRegions()
-{
-    bool result = false; // Our return value
-
-    assert(!UsesFunclets());
-
-#ifdef DEBUG
-    if (verbose)
-        printf("*************** In fgRelocateEHRegions()\n");
-#endif
-
-    if (fgCanRelocateEHRegions)
-    {
-        unsigned  XTnum;
-        EHblkDsc* HBtab;
-
-        for (XTnum = 0, HBtab = compHndBBtab; XTnum < compHndBBtabCount; XTnum++, HBtab++)
-        {
-            // Nested EH regions cannot be moved.
-            // Also we don't want to relocate an EH region that has a filter
-            if ((HBtab->ebdHandlerNestingLevel == 0) && !HBtab->HasFilter())
-            {
-                bool movedTry = false;
-#if DEBUG
-                bool movedHnd = false;
-#endif // DEBUG
-
-                // Only try to move the outermost try region
-                if (HBtab->ebdEnclosingTryIndex == EHblkDsc::NO_ENCLOSING_INDEX)
-                {
-                    // Move the entire try region if it can be moved
-                    if (HBtab->ebdTryBeg->isRunRarely())
-                    {
-                        BasicBlock* bTryLastBB = fgRelocateEHRange(XTnum, FG_RELOCATE_TRY);
-                        if (bTryLastBB != NULL)
-                        {
-                            result   = true;
-                            movedTry = true;
-                        }
-                    }
-#if DEBUG
-                    if (verbose && movedTry)
-                    {
-                        printf("\nAfter relocating an EH try region");
-                        fgDispBasicBlocks();
-                        fgDispHandlerTab();
-
-                        // Make sure that the predecessor lists are accurate
-                        if (expensiveDebugCheckLevel >= 2)
-                        {
-                            fgDebugCheckBBlist();
-                        }
-                    }
-#endif // DEBUG
-                }
-
-                // Currently it is not good to move the rarely run handler regions to the end of the method
-                // because fgDetermineFirstColdBlock() must put the start of any handler region in the hot
-                // section.
-
-#if 0
-                // Now try to move the entire handler region if it can be moved.
-                // Don't try to move a finally handler unless we already moved the try region.
-                if (HBtab->ebdHndBeg->isRunRarely() &&
-                    !HBtab->ebdHndBeg->hasTryIndex() &&
-                    (movedTry || !HBtab->HasFinallyHandler()))
-                {
-                    BasicBlock* bHndLastBB = fgRelocateEHRange(XTnum, FG_RELOCATE_HANDLER);
-                    if (bHndLastBB != NULL)
-                    {
-                        result   = true;
-                        movedHnd = true;
-                    }
-                }
-#endif // 0
-
-#if DEBUG
-                if (verbose && movedHnd)
-                {
-                    printf("\nAfter relocating an EH handler region");
-                    fgDispBasicBlocks();
-                    fgDispHandlerTab();
-
-                    // Make sure that the predecessor lists are accurate
-                    if (expensiveDebugCheckLevel >= 2)
-                    {
-                        fgDebugCheckBBlist();
-                    }
-                }
-#endif // DEBUG
-            }
-        }
-    }
-
-#if DEBUG
-    fgVerifyHandlerTab();
-
-    if (verbose && result)
-    {
-        printf("\nAfter fgRelocateEHRegions()");
-        fgDispBasicBlocks();
-        fgDispHandlerTab();
-        // Make sure that the predecessor lists are accurate
-        fgDebugCheckBBlist();
-    }
-#endif // DEBUG
-
-    return result;
-}
-
-#endif // FEATURE_EH_WINDOWS_X86
-
 //------------------------------------------------------------------------
 // fgExtendEHRegionBefore: Modify the EH table to account for a new block.
 //
 // We've inserted a new block before 'block' that should be part of the same
 // EH region as 'block'. Update the EH table to make this so. Also, set the
 // new block to have the right EH region data (copy the bbTryIndex, bbHndIndex,
-// and bbCatchTyp from 'block' to the new predecessor, and clear 'bbCatchTyp'
+// and bbCatchType from 'block' to the new predecessor, and clear 'bbCatchType'
 // from 'block').
 //
 // Arguments:
@@ -4239,9 +3895,9 @@ void Compiler::fgExtendEHRegionBefore(BasicBlock* block)
 
     bPrev->copyEHRegion(block);
 
-    // The first block (and only the first block) of a handler has bbCatchTyp set
-    bPrev->bbCatchTyp = block->bbCatchTyp;
-    block->bbCatchTyp = BBCT_NONE;
+    // The first block (and only the first block) of a handler has bbCatchType set
+    bPrev->SetCatchType(block->GetCatchType());
+    block->SetCatchType(BBCT_NONE);
 
     for (EHblkDsc* const HBtab : EHClauses(this))
     {
@@ -4275,13 +3931,6 @@ void Compiler::fgExtendEHRegionBefore(BasicBlock* block)
             block->bbRefs--;
             bPrev->bbRefs++;
 
-            if (fgFuncletsCreated)
-            {
-                assert(block->HasFlag(BBF_FUNCLET_BEG));
-                bPrev->SetFlags(BBF_FUNCLET_BEG);
-                block->RemoveFlags(BBF_FUNCLET_BEG);
-            }
-
             // If this is a handler for a filter, the last block of the filter will end with
             // a BBJ_EHFILTERRET block that jumps to the first block of its handler.
             // So we need to update it to keep things in sync.
@@ -4298,9 +3947,9 @@ void Compiler::fgExtendEHRegionBefore(BasicBlock* block)
                     printf("EH#%u: Updating target for filter ret block: " FMT_BB " => " FMT_BB "\n", ehGetIndex(HBtab),
                            bFilterLast->bbNum, bPrev->bbNum);
                 }
-#endif // DEBUG
-       // Change the target for bFilterLast from the old first 'block' to the new first 'bPrev'
-                fgRedirectTargetEdge(bFilterLast, bPrev);
+#endif
+                // Change the target for bFilterLast from the old first 'block' to the new first 'bPrev'
+                fgRedirectEdge(bFilterLast->TargetEdgeRef(), bPrev);
             }
         }
 
@@ -4320,13 +3969,6 @@ void Compiler::fgExtendEHRegionBefore(BasicBlock* block)
             HBtab->ebdFilter = bPrev;
             bPrev->SetFlags(BBF_DONT_REMOVE);
 
-            if (fgFuncletsCreated)
-            {
-                assert(block->HasFlag(BBF_FUNCLET_BEG));
-                bPrev->SetFlags(BBF_FUNCLET_BEG);
-                block->RemoveFlags(BBF_FUNCLET_BEG);
-            }
-
             bPrev->bbRefs++;
         }
     }
@@ -4343,8 +3985,8 @@ void Compiler::fgExtendEHRegionAfter(BasicBlock* block)
     assert(newBlk != nullptr);
 
     newBlk->copyEHRegion(block);
-    newBlk->bbCatchTyp =
-        BBCT_NONE; // Only the first block of a catch has this set, and 'newBlk' can't be the first block of a catch.
+    newBlk->SetCatchType(BBCT_NONE); // Only the first block of a catch has this set, and 'newBlk' can't be the first
+                                     // block of a catch.
 
     // TODO-Throughput: if the block is not in an EH region, then we don't need to walk the EH table looking for 'last'
     // block pointers to update.

@@ -64,7 +64,6 @@ namespace System.Tests
 
         [PlatformSpecific(TestPlatforms.Windows)]
         [ConditionalTheory(typeof(RemoteExecutor), nameof(RemoteExecutor.IsSupported))]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/52910", TestRuntimes.Mono)]
         [InlineData(8000, 0, null)]
         [InlineData(8000, 2000, null)]
         [InlineData(8000, 0, "1")]
@@ -72,7 +71,7 @@ namespace System.Tests
         [InlineData(2000, 0, " 17 ")]
         [InlineData(0, 0, "3")]
         public static unsafe void ProcessorCount_Windows_RespectsJobCpuRateAndConfigurationSetting(
-            ushort maxRate, ushort minRate, string procCountConfig)
+            ushort maxRate, ushort minRate, string? procCountConfig)
         {
             IntPtr hJob = IntPtr.Zero;
             PROCESS_INFORMATION processInfo = default;
@@ -86,7 +85,7 @@ namespace System.Tests
                 if (maxRate != 0)
                 {
                     // Setting JobObjectCpuRateControlInformation requires Windows 8 or later
-                    if (!PlatformDetection.IsWindows8xOrLater)
+                    if (!PlatformDetection.IsWindows)
                         return;
 
                     if (minRate == 0)

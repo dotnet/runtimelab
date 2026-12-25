@@ -23,6 +23,8 @@ All Classes and Methods in C:\test\hello.dll Verified.
 
 Note that `ILVerify` requires all dependencies of assembly that is being verified to be explicitly specified on the command line.
 
+`--validation-only` checks that IL is valid rather than verifiable. It is meant to accept the valid but unverifiable IL that the C# compiler emits for unsafe code.
+
 ## Other tools
 Historically on .NET Framework IL generators used PEVerify to make sure that they generated correct IL. PEVerify has some major limitations (e.g. it is tied to the .NET Framework, it cannot verify mscorlib.dll, etc.), which initiated this project.
 
@@ -40,34 +42,13 @@ The code is split into three projects:
 
 ## Tests
 
-To test the ILVerification library we have small methods checked in as .il files testing specific verification scenarios. These tests live under [src/tests/ilverify/ILTests](../../../tests/ilverify/ILTests). Tests are grouped into .il files based on functionalities they test. There is no strict policy here, the goal is to have a few dozen .il files instead of thousands containing each only a single method.
+To test the ILVerification library we have small methods checked in as .il files testing specific verification scenarios. These tests live under [src/coreclr/tools/ILVerification.Tests/ILTests](../ILVerification.Tests/ILTests). Tests are grouped into .il files based on functionalities they test. There is no strict policy here, the goal is to have a few dozen .il files instead of thousands containing each only a single method.
 
-The test project itself is under [src/tests/ilverify](../../../tests/ilverify)
+The test project itself is under [src/coreclr/tools/ILVerification.Tests](../ILVerification.Tests)
 
 ### Building and Running Tests
 
-General instructions to build this library can be found [here](https://github.com/dotnet/runtime/blob/main/docs/workflow/testing/coreclr/testing.md).
-
-As the test project is marked with priority=1, simply building the test projects from the root of the project is not enough. For the initial build of priority=1 in release mode, run the following:
-
-```sh
-src/tests/build.(cmd/sh) release -priority=1
-```
-
-It is important to not attempt to build the test project using `dotnet build` or `dotnet test`, as this will invalidate the state of the build and requires a full rebuild of both (see this [issue](https://github.com/dotnet/runtime/issues/43967)).
-
-To incrementally build the ILVerify tests in isolation, run the following:
-
-```sh
-dotnet.(cmd/sh) msbuild ./src/tests/ilverify/ILVerification.Tests.csproj /p:Configuration=Release
-```
-
-In order to run the tests, execute:
-
-```sh
-artifacts/tests/coreclr/(windows/linux).x64.Release/ilverify/ILVerification.Tests.(cmd/sh) -coreroot=artifacts/tests/coreclr/(windows/linux).x64.Release/Tests/Core_Root
-```
-
+To run tests, you can run `./dotnet[.cmd|.sh] test src/coreclr/tools/ILVerification.Tests/ILVerification.Tests.csproj` from the root of the repository.
 
 ### Defining Tests
 
@@ -95,6 +76,17 @@ The method name must contain 2 '`_`' characters.
  3. part: the expected [VerifierErrors](../ILVerification/VerifierError.cs) as string separated by '.'. We assert on these errors; the test fails if ILVerify does not report these errors.
 
  E.g.: ```SimpleAdd_Invalid_ExpectedNumericType```
+
+### Validation-only mode:
+
+Every Valid and Invalid method is also verified with `VerifierOptions.ValidationOnly` set. In this mode, some errors for valid but unverifiable IL are not reported. A Valid method is expected to have no errors in this mode too. An Invalid method is expected to have the same errors, unless its name ends with a suffix that gives the errors expected in this mode:
+```
+[FriendlyName]_Invalid_[ExpectedVerifierError1]....[ExpectedVerifierErrorN]_Validation_[Valid | ExpectedVerifierError1....ExpectedVerifierErrorN]
+```
+
+ E.g.: ```LocAlloc_Invalid_Unverifiable_Validation_Valid```
+
+A malformed suffix fails the tests: a second suffix, a suffix on a method that is not Invalid, or an error name that is not a `VerifierError`.
 
 ### Methods with special names:
 

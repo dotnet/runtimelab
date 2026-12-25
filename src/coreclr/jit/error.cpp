@@ -15,6 +15,7 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 #pragma hdrstop
 #endif
 #include "compiler.h"
+#include "minipal/log.h"
 
 #if MEASURE_FATAL
 unsigned fatal_badCode;
@@ -36,14 +37,18 @@ void DECLSPEC_NORETURN fatal(int errCode)
     {
         if (JitConfig.DebugBreakOnVerificationFailure())
         {
-            DebugBreak();
+            minipal_debugbreak();
         }
     }
 #endif // DEBUG
 
+#ifdef HOST_UNIX
+    throw JitFatalException{errCode};
+#else
     ULONG_PTR exceptArg = errCode;
     RaiseException(FATAL_JIT_EXCEPTION, EXCEPTION_NONCONTINUABLE, 1, &exceptArg);
     UNREACHABLE();
+#endif
 }
 
 /*****************************************************************************/
@@ -77,6 +82,12 @@ void DECLSPEC_NORETURN implLimitation()
 }
 
 /*****************************************************************************/
+void DECLSPEC_NORETURN implReadyToRunUnsupported()
+{
+    fatal(CORJIT_R2R_UNSUPPORTED);
+}
+
+/*****************************************************************************/
 void DECLSPEC_NORETURN NOMEM()
 {
 #if MEASURE_FATAL
@@ -101,7 +112,7 @@ void DECLSPEC_NORETURN noWayAssertBody()
     // This kind of noway is hit for unreached().
     if (JitConfig.JitEnableNoWayAssert())
     {
-        DebugBreak();
+        minipal_debugbreak();
     }
 #endif // !DEBUG
 
@@ -187,6 +198,7 @@ void notYetImplemented(const char* msg, const char* filename, unsigned line)
 }
 
 /*****************************************************************************/
+#ifndef HOST_UNIX
 LONG __JITfilter(PEXCEPTION_POINTERS pExceptionPointers, LPVOID lpvParam)
 {
     DWORD exceptCode = pExceptionPointers->ExceptionRecord->ExceptionCode;
@@ -210,6 +222,7 @@ LONG __JITfilter(PEXCEPTION_POINTERS pExceptionPointers, LPVOID lpvParam)
 
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#endif // !HOST_UNIX
 
 /*****************************************************************************/
 #ifdef DEBUG
@@ -257,7 +270,7 @@ LogEnv::LogEnv(ICorJitInfo* aCompHnd)
 }
 
 /*****************************************************************************/
-extern "C" void __cdecl assertAbort(const char* why, const char* file, unsigned line)
+extern "C" void assertAbort(const char* why, const char* file, unsigned line)
 {
     const char* msg       = why;
     LogEnv*     env       = JitTls::GetLogEnv();
@@ -273,7 +286,7 @@ extern "C" void __cdecl assertAbort(const char* why, const char* file, unsigned 
                     env->compiler->info.compMethodHash(), env->compiler->compGetTieringName(/* short name */ true));
         msg = buff;
     }
-    printf(""); // null string means flush
+    fflush(jitstdout());
 
 #if FUNC_INFO_LOGGING
     if (Compiler::compJitFuncInfoFile != nullptr)
@@ -285,7 +298,7 @@ extern "C" void __cdecl assertAbort(const char* why, const char* file, unsigned 
 
     if (env->compHnd->doAssert(file, line, msg))
     {
-        DebugBreak();
+        minipal_debugbreak();
     }
 
     Compiler* comp = JitTls::GetCompiler();
@@ -298,7 +311,7 @@ extern "C" void __cdecl assertAbort(const char* why, const char* file, unsigned 
         // leading to additional asserts, or (2) tell the VM that the AltJit wants to skip this function,
         // thus falling back to the fallback JIT. Setting DOTNET_AltJitSkipOnAssert=1 chooses this "skip"
         // to the fallback JIT behavior. This is useful when doing ASM diffs, where we only want to see
-        // the first assert for any function, but we don't want to kill the whole ngen process on the
+        // the first assert for any function, but we don't want to kill the whole process on the
         // first assert (which would happen if you used DOTNET_NoGuiOnAssert=1 for example).
         if (JitConfig.AltJitSkipOnAssert() != 0)
         {
@@ -318,7 +331,14 @@ int vflogf(FILE* file, const char* fmt, va_list args)
     // 0-length string means flush
     if (fmt[0] == '\0')
     {
-        fflush(file);
+        if (file == procstdout())
+        {
+            minipal_log_flush_verbose();
+        }
+        else
+        {
+            fflush(file);
+        }
         return 0;
     }
 
@@ -326,13 +346,22 @@ int vflogf(FILE* file, const char* fmt, va_list args)
     char      buffer[BUFF_SIZE];
     int       written = _vsnprintf_s(&buffer[0], BUFF_SIZE, _TRUNCATE, fmt, args);
 
+#ifdef HOST_WINDOWS
     if (JitConfig.JitDumpToDebugger())
     {
         OutputDebugStringA(buffer);
     }
+#endif // HOST_WINDOWS
 
-    // We use fputs here so that this executes as fast a possible
-    fputs(&buffer[0], file);
+    if (file == procstdout())
+    {
+        minipal_log_write_verbose(buffer);
+    }
+    else
+    {
+        fputs(&buffer[0], file);
+    }
+
     return written;
 }
 

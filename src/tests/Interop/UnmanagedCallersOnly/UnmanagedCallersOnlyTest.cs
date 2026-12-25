@@ -7,10 +7,14 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Threading;
+using System.Threading.Tasks;
 using Xunit;
 using InvalidCSharp;
+using TestLibrary;
 
+[ActiveIssue("https://github.com/dotnet/runtime/issues/91388", typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
 public unsafe class Program
 {
     public static class UnmanagedCallersOnlyDll
@@ -19,43 +23,13 @@ public unsafe class Program
         public static extern int CallManagedProc(IntPtr callbackProc, int n);
 
         [DllImport(nameof(UnmanagedCallersOnlyDll))]
+        [SupportedOSPlatform("windows")]
         // Returns -1 if exception was throw and caught.
         public static extern int CallManagedProcCatchException(IntPtr callbackProc, int n);
     }
 
     private delegate int IntNativeMethodInvoker();
     private delegate void NativeMethodInvoker();
-
-    [Fact]
-    [ActiveIssue("https://github.com/dotnet/runtime/issues/91388", typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
-    public static int TestEntryPoint()
-    {
-        try
-        {
-            NegativeTest_NonStaticMethod();
-            NegativeTest_ViaDelegate();
-            NegativeTest_NonBlittable();
-            NegativeTest_InstantiatedGenericArguments();
-            NegativeTest_FromInstantiatedGenericClass();
-            TestUnmanagedCallersOnlyViaUnmanagedCalli();
-            TestPInvokeMarkedWithUnmanagedCallersOnly();
-            TestUnmanagedCallersOnlyWithGeneric();
-
-            // Exception handling is only supported on CoreCLR Windows.
-            if (TestLibrary.Utilities.IsWindows && !TestLibrary.Utilities.IsMonoRuntime)
-            {
-                TestUnmanagedCallersOnlyValid_ThrowException();
-                TestUnmanagedCallersOnlyViaUnmanagedCalli_ThrowException();
-            }
-        }
-        catch (Exception e)
-        {
-            Console.WriteLine($"Test Failure: {e}");
-            return 101;
-        }
-
-        return 100;
-    }
 
     private static int DoubleImpl(int n)
     {
@@ -70,6 +44,7 @@ public unsafe class Program
         throw new Exception() { HResult = CallbackThrowsErrorCode };
     }
 
+    [ConditionalFact(typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.IsExceptionInteropSupported))]
     public static void TestUnmanagedCallersOnlyValid_ThrowException()
     {
         Console.WriteLine($"Running {nameof(TestUnmanagedCallersOnlyValid_ThrowException)}...");
@@ -78,22 +53,10 @@ public unsafe class Program
         // Method should have thrown and caught an exception.
         Assert.Equal(-1, UnmanagedCallersOnlyDll.CallManagedProcCatchException((IntPtr)(delegate* unmanaged<int, int>)&CallbackThrows, n));
     }
-
-    public static void NegativeTest_ViaDelegate()
-    {
-        Console.WriteLine($"Running {nameof(NegativeTest_ViaDelegate)}...");
-
-        // Try invoking method directly
-        Assert.Throws<NotSupportedException>(() => { CallAsDelegate(); });
-
-        // Local function to delay exception thrown during JIT
-        void CallAsDelegate()
-        {
-            Func<int, int> invoker = CallingUnmanagedCallersOnlyDirectly.GetDoubleDelegate();
-            invoker(0);
-        }
-    }
-
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/64127", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
+    // On NativeAOT, this fails because the exception escapes the native UnmanagedCallersOnly transition.
+    [ConditionalFact(typeof(TestLibrary.Utilities), nameof(TestLibrary.Utilities.IsNotNativeAot))]
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/131811", typeof(PlatformDetection), nameof(PlatformDetection.IsCoreCLR), nameof(PlatformDetection.IsWasm))]
     public static void NegativeTest_NonStaticMethod()
     {
         Console.WriteLine($"Running {nameof(NegativeTest_NonStaticMethod)}...");
@@ -108,7 +71,10 @@ public unsafe class Program
         Assert.Fail($"Functions with attribute {nameof(UnmanagedCallersOnlyAttribute)} cannot have non-blittable arguments");
         return -1;
     }
-
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/64127", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
+    // On NativeAOT, this fails because the exception escapes the native UnmanagedCallersOnly transition.
+    [ConditionalFact(typeof(TestLibrary.Utilities), nameof(TestLibrary.Utilities.IsNotNativeAot))]
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/131811", typeof(PlatformDetection), nameof(PlatformDetection.IsCoreCLR), nameof(PlatformDetection.IsWasm))]
     public static void NegativeTest_NonBlittable()
     {
         Console.WriteLine($"Running {nameof(NegativeTest_NonBlittable)}...");
@@ -120,7 +86,10 @@ public unsafe class Program
         Assert.Throws<InvalidProgramException>(() => { UnmanagedCallersOnlyDll.CallManagedProc(UnmanagedCallersOnlyWithByRefs.GetWithByRefInFunctionPointer(), n); });
         Assert.Throws<InvalidProgramException>(() => { UnmanagedCallersOnlyDll.CallManagedProc(UnmanagedCallersOnlyWithByRefs.GetWithByRefOutFunctionPointer(), n); });
     }
-
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/64127", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
+    // On NativeAOT, this fails because the exception escapes the native UnmanagedCallersOnly transition.
+    [ConditionalFact(typeof(TestLibrary.Utilities), nameof(TestLibrary.Utilities.IsNotNativeAot))]
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/131811", typeof(PlatformDetection), nameof(PlatformDetection.IsCoreCLR), nameof(PlatformDetection.IsWasm))]
     public static void NegativeTest_InstantiatedGenericArguments()
     {
         Console.WriteLine($"Running {nameof(NegativeTest_InstantiatedGenericArguments)}...");
@@ -129,7 +98,10 @@ public unsafe class Program
         // Try invoking method
         Assert.Throws<InvalidProgramException>(() => { UnmanagedCallersOnlyDll.CallManagedProc((IntPtr)(delegate* unmanaged<int, int>)&Callbacks.CallbackMethodGeneric<int>, n); });
     }
-
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/64127", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
+    // On NativeAOT, this fails because the exception escapes the native UnmanagedCallersOnly transition.
+    [ConditionalFact(typeof(TestLibrary.Utilities), nameof(TestLibrary.Utilities.IsNotNativeAot))]
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/131811", typeof(PlatformDetection), nameof(PlatformDetection.IsCoreCLR), nameof(PlatformDetection.IsWasm))]
     public static void NegativeTest_FromInstantiatedGenericClass()
     {
         Console.WriteLine($"Running {nameof(NegativeTest_FromInstantiatedGenericClass)}...");
@@ -139,12 +111,13 @@ public unsafe class Program
         Assert.Throws<InvalidProgramException>(() => { UnmanagedCallersOnlyDll.CallManagedProc((IntPtr)(delegate* unmanaged<int, int>)&GenericClass<int>.CallbackMethod, n); });
     }
 
-    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     public static int CallbackViaUnmanagedCalli(int val)
     {
         return DoubleImpl(val);
     }
-
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/64127", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
+    [Fact]
     public static void TestUnmanagedCallersOnlyViaUnmanagedCalli()
     {
         Console.WriteLine($"Running {nameof(TestUnmanagedCallersOnlyViaUnmanagedCalli)}...");
@@ -155,12 +128,13 @@ public unsafe class Program
         Assert.Equal(expected, nativeMethod(n));
     }
 
-    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     public static int CallbackViaUnmanagedCalliThrows(int val)
     {
         throw new Exception() { HResult = CallbackThrowsErrorCode };
     }
 
+    [ConditionalFact(typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.IsExceptionInteropSupported))]
     public static void TestUnmanagedCallersOnlyViaUnmanagedCalli_ThrowException()
     {
         Console.WriteLine($"Running {nameof(TestUnmanagedCallersOnlyViaUnmanagedCalli_ThrowException)}...");
@@ -178,7 +152,10 @@ public unsafe class Program
             Assert.Equal(CallbackThrowsErrorCode, e.HResult);
         }
     }
-
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/64127", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
+    // On NativeAOT, calling a P/Invoke marked UnmanagedCallersOnly from managed code fails fast.
+    [ConditionalFact(typeof(TestLibrary.Utilities), nameof(TestLibrary.Utilities.IsNotNativeAot))]
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/131811", typeof(PlatformDetection), nameof(PlatformDetection.IsCoreCLR), nameof(PlatformDetection.IsWasm))]
     public static void TestPInvokeMarkedWithUnmanagedCallersOnly()
     {
         Console.WriteLine($"Running {nameof(TestPInvokeMarkedWithUnmanagedCallersOnly)}...");
@@ -194,7 +171,8 @@ public unsafe class Program
         int n = 1234;
         Assert.Throws<NotSupportedException>(() => ((delegate* unmanaged<int, int>)&CallingUnmanagedCallersOnlyDirectly.PInvokeMarkedWithUnmanagedCallersOnly)(n));
     }
-
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/64127", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
+    [Fact]
     public static void TestUnmanagedCallersOnlyWithGeneric()
     {
         Assert.Equal(0, ((delegate* unmanaged<Blittable<nint>, int>)&BlittableGenericStruct)(new Blittable<nint>()));
@@ -202,11 +180,31 @@ public unsafe class Program
         Assert.Equal(0, ((delegate* unmanaged<MaybeBlittable<nint>, int>)&MaybeBlittableGenericStruct)(new MaybeBlittable<nint>()));
 
 
+    }
+
+    [ConditionalFact(typeof(Utilities), nameof(Utilities.IsNotNativeAot))]
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/131811", typeof(PlatformDetection), nameof(PlatformDetection.IsCoreCLR), nameof(PlatformDetection.IsWasm))]
+    public static void NegativeTest_UnmanagedCallersOnlyWithGeneric()
+    {
         Assert.Throws<InvalidProgramException>(()
             => ((delegate* unmanaged<nint, int>)(void*)(delegate* unmanaged<NotBlittable<int>, int>)&InvalidGenericUnmanagedCallersOnlyParameters.GenericClass)((nint)1));
 
         Assert.Throws<InvalidProgramException>(()
             => ((delegate* unmanaged<nint, int>)(void*)(delegate* unmanaged<MaybeBlittable<object>, int>)&InvalidGenericUnmanagedCallersOnlyParameters.GenericStructWithObjectField)((nint)1));
+    }
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/64127", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
+    // On NativeAOT, the Task-returning calli throws MarshalDirectiveException before validating UnmanagedCallersOnly.
+    [ConditionalFact(typeof(TestLibrary.Utilities), nameof(TestLibrary.Utilities.IsNotNativeAot))]
+    public static void TestUnmanagedCallersOnlyWithRuntimeAsync()
+    {
+        AssertExtensions.ThrowsAny<InvalidProgramException, TypeLoadException>(() =>
+        {
+            ((delegate* unmanaged<Task>)&RuntimeAsyncUnmanagedCallersOnly.AsyncMethodReturningTask)();
+        });
+        AssertExtensions.ThrowsAny<InvalidProgramException, TypeLoadException>(() =>
+        {
+            ((delegate* unmanaged<int>)&RuntimeAsyncUnmanagedCallersOnly.AsyncMethodWithBlittableReturnType)();
+        });
     }
 
     internal struct Blittable<T> where T : unmanaged

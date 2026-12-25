@@ -15,7 +15,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
 {
     public class DebugDirectoryNode : ObjectNode, ISymbolDefinitionNode
     {
-        const int ImageDebugDirectorySize =
+        private const int ImageDebugDirectorySize =
             sizeof(int) +   // Characteristics
             sizeof(int) +   // TimeDateStamp
             sizeof(short) + // MajorVersion:
@@ -31,7 +31,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
 
         private bool _insertDeterministicEntry;
 
-        public DebugDirectoryNode(EcmaModule sourceModule, string outputFileName, bool shouldAddNiPdb, bool shouldGeneratePerfmap)
+        public DebugDirectoryNode(EcmaModule sourceModule, string outputFileName, bool shouldAddNiPdb, bool shouldGeneratePerfmap, int perfMapFormatVersion)
         {
             _module = sourceModule;
             _insertDeterministicEntry = sourceModule == null; // Mark module as deterministic if generating composite image
@@ -48,17 +48,20 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
 
             if (shouldGeneratePerfmap)
             {
-                _perfMapEntry = new PerfMapDebugDirectoryEntryNode(pdbNameRoot + ".ni.r2rmap");
+                _perfMapEntry = new PerfMapDebugDirectoryEntryNode(pdbNameRoot + ".ni.r2rmap", perfMapFormatVersion);
             }
         }
 
-        public override ObjectNodeSection GetSection(NodeFactory factory) => ObjectNodeSection.TextSection;
+        public override ObjectNodeSection GetSection(NodeFactory factory)
+        {
+            return ObjectNodeSection.ReadOnlyDataSection;
+        }
 
         public override bool IsShareable => false;
 
         protected internal override int Phase => (int)ObjectNodePhase.Ordered;
 
-        public override int ClassCode => 315358387;
+        public override int ClassCode => (int)ObjectNodeOrder.DebugDirectoryNode;
 
         public override bool StaticDependenciesAreComputed => true;
 
@@ -68,6 +71,10 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
             + (_nativeEntry is not null ? 1 : 0)
             + (_perfMapEntry is not null ? 1 : 0)
             + (_insertDeterministicEntry ? 1 : 0)) * ImageDebugDirectorySize;
+
+        public NativeDebugDirectoryEntryNode PdbEntry => _nativeEntry;
+
+        public PerfMapDebugDirectoryEntryNode PerfMapEntry => _perfMapEntry;
 
         public void AppendMangledName(NameMangler nameMangler, Utf8StringBuilder sb)
         {
@@ -83,7 +90,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
 
         protected override string GetName(NodeFactory factory) => this.GetMangledName(factory.NameMangler);
 
-        int GetNumDebugDirectoryEntriesInModule()
+        private int GetNumDebugDirectoryEntriesInModule()
         {
             if (_module == null)
                 return 0;

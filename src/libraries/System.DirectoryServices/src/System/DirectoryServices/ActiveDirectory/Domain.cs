@@ -418,10 +418,7 @@ namespace System.DirectoryServices.ActiveDirectory
         {
             CheckIfDisposed();
 
-            if (siteName == null)
-            {
-                throw new ArgumentNullException(nameof(siteName));
-            }
+            ArgumentNullException.ThrowIfNull(siteName);
 
             return DomainController.FindOneInternal(context, Name, siteName, 0);
         }
@@ -437,10 +434,7 @@ namespace System.DirectoryServices.ActiveDirectory
         {
             CheckIfDisposed();
 
-            if (siteName == null)
-            {
-                throw new ArgumentNullException(nameof(siteName));
-            }
+            ArgumentNullException.ThrowIfNull(siteName);
 
             return DomainController.FindOneInternal(context, Name, siteName, flag);
         }
@@ -456,10 +450,7 @@ namespace System.DirectoryServices.ActiveDirectory
         {
             CheckIfDisposed();
 
-            if (siteName == null)
-            {
-                throw new ArgumentNullException(nameof(siteName));
-            }
+            ArgumentNullException.ThrowIfNull(siteName);
 
             return DomainController.FindAllInternal(context, Name, true /*isDnsDomainName */, siteName);
         }
@@ -478,10 +469,7 @@ namespace System.DirectoryServices.ActiveDirectory
 
             CheckIfDisposed();
 
-            if (siteName == null)
-            {
-                throw new ArgumentNullException(nameof(siteName));
-            }
+            ArgumentNullException.ThrowIfNull(siteName);
 
             if (siteName.Length == 0)
             {
@@ -1235,7 +1223,7 @@ namespace System.DirectoryServices.ActiveDirectory
             return childDomains;
         }
 
-        private unsafe ArrayList GetTrustsHelper(string? targetDomainName)
+        private ArrayList GetTrustsHelper(string? targetDomainName)
         {
             string? serverName;
             IntPtr domains = (IntPtr)0;
@@ -1265,7 +1253,11 @@ namespace System.DirectoryServices.ActiveDirectory
             {
                 try
                 {
-                    error = Interop.Netapi32.DsEnumerateDomainTrustsW(serverName, Interop.Netapi32.DS_DOMAINTRUST_FLAG.DS_DOMAIN_IN_FOREST | Interop.Netapi32.DS_DOMAINTRUST_FLAG.DS_DOMAIN_DIRECT_OUTBOUND | Interop.Netapi32.DS_DOMAINTRUST_FLAG.DS_DOMAIN_DIRECT_INBOUND, out domains, out count);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        error = Interop.Netapi32.DsEnumerateDomainTrustsW(serverName, Interop.Netapi32.DS_DOMAINTRUST_FLAG.DS_DOMAIN_IN_FOREST | Interop.Netapi32.DS_DOMAINTRUST_FLAG.DS_DOMAIN_DIRECT_OUTBOUND | Interop.Netapi32.DS_DOMAINTRUST_FLAG.DS_DOMAIN_DIRECT_INBOUND, out domains, out count);
+                    }
                 }
                 finally
                 {
@@ -1290,7 +1282,12 @@ namespace System.DirectoryServices.ActiveDirectory
                     {
                         // get the unmanaged trust object
                         addr = IntPtr.Add(domains, +i * sizeof(Interop.Netapi32.DS_DOMAIN_TRUSTS));
-                        Interop.Netapi32.DS_DOMAIN_TRUSTS unmanagedTrust = *(Interop.Netapi32.DS_DOMAIN_TRUSTS*)addr;
+                        Interop.Netapi32.DS_DOMAIN_TRUSTS unmanagedTrust;
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            unmanagedTrust = *(Interop.Netapi32.DS_DOMAIN_TRUSTS*)addr;
+                        }
 
                         unmanagedTrustList.Add(unmanagedTrust);
                     }
@@ -1313,9 +1310,21 @@ namespace System.DirectoryServices.ActiveDirectory
                         TrustObject obj = new TrustObject();
                         obj.TrustType = TrustType.Unknown;
                         if (unmanagedTrust.DnsDomainName != (IntPtr)0)
-                            obj.DnsDomainName = Marshal.PtrToStringUni(unmanagedTrust.DnsDomainName);
+                        {
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                obj.DnsDomainName = Marshal.PtrToStringUni(unmanagedTrust.DnsDomainName);
+                            }
+                        }
                         if (unmanagedTrust.NetbiosDomainName != (IntPtr)0)
-                            obj.NetbiosDomainName = Marshal.PtrToStringUni(unmanagedTrust.NetbiosDomainName);
+                        {
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                obj.NetbiosDomainName = Marshal.PtrToStringUni(unmanagedTrust.NetbiosDomainName);
+                            }
+                        }
                         obj.Flags = unmanagedTrust.Flags;
                         obj.TrustAttributes = unmanagedTrust.TrustAttributes;
                         obj.OriginalIndex = i;
@@ -1348,7 +1357,13 @@ namespace System.DirectoryServices.ActiveDirectory
                                 // get the parent domain name
                                 Interop.Netapi32.DS_DOMAIN_TRUSTS parentTrust = (Interop.Netapi32.DS_DOMAIN_TRUSTS)unmanagedTrustList[obj.ParentIndex]!;
                                 if (parentTrust.DnsDomainName != (IntPtr)0)
-                                    localDomainParent = Marshal.PtrToStringUni(parentTrust.DnsDomainName);
+                                {
+                                    // SAFETY: To be audited
+                                    unsafe
+                                    {
+                                        localDomainParent = Marshal.PtrToStringUni(parentTrust.DnsDomainName);
+                                    }
+                                }
                             }
 
                             // this is the trust type SELF
@@ -1434,7 +1449,13 @@ namespace System.DirectoryServices.ActiveDirectory
             finally
             {
                 if (domains != (IntPtr)0)
-                    Interop.Netapi32.NetApiBufferFree(domains);
+                {
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Interop.Netapi32.NetApiBufferFree(domains);
+                    }
+                }
             }
         }
 

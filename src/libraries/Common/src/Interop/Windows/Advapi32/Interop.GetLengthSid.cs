@@ -8,7 +8,8 @@ internal static partial class Interop
 {
     internal static partial class Advapi32
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Interop.Libraries.Advapi32)]
-        internal static partial int GetLengthSid(IntPtr sid);
+        internal static unsafe partial int GetLengthSid(IntPtr sid);
     }
 }

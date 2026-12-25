@@ -15,19 +15,12 @@ namespace System.Net.Http.Functional.Tests
 
     public abstract class IdnaProtocolTests : HttpClientHandlerTestBase
     {
-        protected abstract bool SupportsIdna { get; }
-
         public IdnaProtocolTests(ITestOutputHelper output) : base(output) { }
 
         [Theory]
         [MemberData(nameof(InternationalHostNames))]
         public async Task InternationalUrl_UsesIdnaEncoding_Success(string hostname)
         {
-            if (!SupportsIdna)
-            {
-                return;
-            }
-
             Uri uri = new Uri($"http://{hostname}/");
 
             await LoopbackServer.CreateServerAsync(async (server, serverUrl) =>
@@ -35,6 +28,12 @@ namespace System.Net.Http.Functional.Tests
                 // We don't actually want to do DNS lookup on the IDNA host name in the URL.
                 // So instead, configure the loopback server as a proxy so we will send to it.
                 HttpClientHandler handler = CreateHttpClientHandler();
+                if (!handler.SupportsProxy)
+                {
+                    handler.Dispose();
+                    return;
+                }
+
                 handler.UseProxy = true;
                 handler.Proxy = new WebProxy(serverUrl.ToString());
 
@@ -59,11 +58,6 @@ namespace System.Net.Http.Functional.Tests
         [MemberData(nameof(InternationalHostNames))]
         public async Task InternationalRequestHeaderValues_UsesIdnaEncoding_Success(string hostname)
         {
-            if (!SupportsIdna)
-            {
-                return;
-            }
-
             Uri uri = new Uri($"http://{hostname}/");
 
             await LoopbackServer.CreateServerAsync(async (server, serverUrl) =>
@@ -91,11 +85,6 @@ namespace System.Net.Http.Functional.Tests
         [MemberData(nameof(InternationalHostNames))]
         public async Task InternationalResponseHeaderValues_UsesIdnaDecoding_Success(string hostname)
         {
-            if (!SupportsIdna)
-            {
-                return;
-            }
-
             Uri uri = new Uri($"http://{hostname}/");
 
             await LoopbackServer.CreateServerAsync(async (server, serverUrl) =>

@@ -1,4 +1,4 @@
-// Licensed to the .NET Foundation under one or more agreements.
+﻿// Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Diagnostics;
@@ -26,14 +26,15 @@ namespace System.Security.Cryptography
 
             using (SafeNCryptKeyHandle keyHandle = GetDuplicatedKeyHandle())
             {
+                // SAFETY: To be audited
                 unsafe
                 {
-                    return CngCommon.SignHash(keyHandle, source, AsymmetricPaddingMode.None, null, source.Length * 2);
+                    return CngHelpers.SignHash(keyHandle, source, AsymmetricPaddingMode.None, null, source.Length * 2);
                 }
             }
         }
 
-        protected override unsafe bool TryCreateSignatureCore(
+        protected override bool TryCreateSignatureCore(
             ReadOnlySpan<byte> hash,
             Span<byte> destination,
             DSASignatureFormat signatureFormat,
@@ -44,10 +45,14 @@ namespace System.Security.Cryptography
 
             using (SafeNCryptKeyHandle keyHandle = GetDuplicatedKeyHandle())
             {
-                if (!CngCommon.TrySignHash(keyHandle, source, destination, AsymmetricPaddingMode.None, null, out bytesWritten))
+                // SAFETY: To be audited
+                unsafe
                 {
-                    bytesWritten = 0;
-                    return false;
+                    if (!CngHelpers.TrySignHash(keyHandle, source, destination, AsymmetricPaddingMode.None, null, out bytesWritten))
+                    {
+                        bytesWritten = 0;
+                        return false;
+                    }
                 }
             }
 
@@ -102,9 +107,10 @@ namespace System.Security.Cryptography
 
             using (SafeNCryptKeyHandle keyHandle = GetDuplicatedKeyHandle())
             {
+                // SAFETY: To be audited
                 unsafe
                 {
-                    return CngCommon.VerifyHash(keyHandle, source, signature, AsymmetricPaddingMode.None, null);
+                    return CngHelpers.VerifyHash(keyHandle, source, signature, AsymmetricPaddingMode.None, null);
                 }
             }
         }
@@ -149,6 +155,7 @@ namespace System.Security.Cryptography
                 blob = this.ExportKeyBlob(false);
             }
 
+            // SAFETY: To be audited
             unsafe
             {
                 if (blob.Length < sizeof(BCRYPT_DSA_KEY_BLOB_V2))

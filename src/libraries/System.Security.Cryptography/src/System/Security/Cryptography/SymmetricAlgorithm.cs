@@ -20,9 +20,9 @@ namespace System.Security.Cryptography
             throw new PlatformNotSupportedException(SR.Cryptography_DefaultAlgorithm_NotSupported);
 
         [Obsolete(Obsoletions.CryptoStringFactoryMessage, DiagnosticId = Obsoletions.CryptoStringFactoryDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
-        [RequiresUnreferencedCode(CryptoConfigForwarder.CreateFromNameUnreferencedCodeMessage)]
+        [RequiresUnreferencedCode(CryptoConfig.CreateFromNameUnreferencedCodeMessage)]
         public static SymmetricAlgorithm? Create(string algName) =>
-            CryptoConfigForwarder.CreateFromName<SymmetricAlgorithm>(algName);
+            CryptoConfig.CreateFromName<SymmetricAlgorithm>(algName);
 
         public virtual int FeedbackSize
         {
@@ -208,6 +208,55 @@ namespace System.Security.Cryptography
                     IVValue = null;
                 }
             }
+        }
+
+        /// <summary>
+        ///   Sets the key for this instance.
+        /// </summary>
+        /// <param name="key">The new key for this instance.</param>
+        /// <exception cref="CryptographicException">
+        ///   <para>
+        ///     The key size is invalid.
+        ///   </para>
+        ///   <para>-or-</para>
+        ///   <para>
+        ///     An error occurred while setting the key.
+        ///   </para>
+        /// </exception>
+        public void SetKey(ReadOnlySpan<byte> key)
+        {
+            long bitLength = key.Length * 8L;
+
+            if (bitLength > int.MaxValue || !ValidKeySize((int)bitLength))
+            {
+                throw new CryptographicException(SR.Cryptography_InvalidKeySize);
+            }
+
+            SetKeyCore(key);
+        }
+
+        /// <summary>
+        ///   Sets the key for this instance.
+        /// </summary>
+        /// <param name="key">The new key for this instance.</param>
+        /// <exception cref="CryptographicException">
+        ///   An error occurred while setting the key.
+        /// </exception>
+        /// <remarks>
+        ///   <para>
+        ///     <see cref="SymmetricAlgorithm" /> will only call this method after validating the
+        ///     length of <paramref name="key"/> against <see cref="LegalKeySizes"/>.
+        ///     Other callers are expected to similarly ensure that this method is only called with
+        ///     validly-sized inputs.
+        ///   </para>
+        ///   <para>
+        ///     The base class implementation is to assign the <see cref="Key"/> property.
+        ///     Derived types should override this method to avoid copying the key into a new array.
+        ///   </para>
+        /// </remarks>
+        protected virtual void SetKeyCore(ReadOnlySpan<byte> key)
+        {
+            Key = key.ToArray();
         }
 
         public abstract void GenerateIV();
@@ -470,7 +519,12 @@ namespace System.Security.Cryptography
 
             // This could get returned directly to the caller if we there was no padding
             // that needed to get removed, so don't rent from a pool.
-            byte[] decryptBuffer = GC.AllocateUninitializedArray<byte>(ciphertext.Length);
+            byte[] decryptBuffer;
+            // SAFETY: To be audited
+            unsafe
+            {
+                decryptBuffer = GC.AllocateUninitializedArray<byte>(ciphertext.Length);
+            }
 
             if (!TryDecryptEcbCore(ciphertext, decryptBuffer, paddingMode, out int written)
                 || (uint)written > decryptBuffer.Length)
@@ -589,7 +643,12 @@ namespace System.Security.Cryptography
             int ciphertextLength = GetCiphertextLengthEcb(plaintext.Length, paddingMode);
 
             // We expect most if not all uses to encrypt to exactly the ciphertextLength
-            byte[] buffer = GC.AllocateUninitializedArray<byte>(ciphertextLength);
+            byte[] buffer;
+            // SAFETY: To be audited
+            unsafe
+            {
+                buffer = GC.AllocateUninitializedArray<byte>(ciphertextLength);
+            }
 
             if (!TryEncryptEcbCore(plaintext, buffer, paddingMode, out int written) ||
                 written != ciphertextLength)
@@ -876,7 +935,12 @@ namespace System.Security.Cryptography
             int ciphertextLength = GetCiphertextLengthCbc(plaintext.Length, paddingMode);
 
             // We expect most if not all uses to encrypt to exactly the ciphertextLength
-            byte[] buffer = GC.AllocateUninitializedArray<byte>(ciphertextLength);
+            byte[] buffer;
+            // SAFETY: To be audited
+            unsafe
+            {
+                buffer = GC.AllocateUninitializedArray<byte>(ciphertextLength);
+            }
 
             if (!TryEncryptCbcCore(plaintext, iv, buffer, paddingMode, out int written) ||
                 written != ciphertextLength)
@@ -1072,7 +1136,12 @@ namespace System.Security.Cryptography
             // The default is CFB8 with no padding, so allocate a buffer
             // that is not from the pool since we can return this directly if
             // padding does not need to be removed.
-            byte[] decryptBuffer = GC.AllocateUninitializedArray<byte>(ciphertext.Length);
+            byte[] decryptBuffer;
+            // SAFETY: To be audited
+            unsafe
+            {
+                decryptBuffer = GC.AllocateUninitializedArray<byte>(ciphertext.Length);
+            }
 
             if (!TryDecryptCfbCore(ciphertext, iv, decryptBuffer, paddingMode, feedbackSizeInBits, out int written)
                 || (uint)written > decryptBuffer.Length)
@@ -1312,7 +1381,12 @@ namespace System.Security.Cryptography
             int ciphertextLength = GetCiphertextLengthCfb(plaintext.Length, paddingMode, feedbackSizeInBits);
 
             // We expect most if not all uses to encrypt to exactly the ciphertextLength
-            byte[] buffer = GC.AllocateUninitializedArray<byte>(ciphertextLength);
+            byte[] buffer;
+            // SAFETY: To be audited
+            unsafe
+            {
+                buffer = GC.AllocateUninitializedArray<byte>(ciphertextLength);
+            }
 
             if (!TryEncryptCfbCore(plaintext, iv, buffer, paddingMode, feedbackSizeInBits, out int written) ||
                 written != ciphertextLength)

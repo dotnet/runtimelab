@@ -90,6 +90,7 @@ namespace System.IO.Strategies
 
         public override async ValueTask DisposeAsync()
         {
+            bool flushSucceeded = false;
             try
             {
                 if (!_strategy.IsClosed)
@@ -97,10 +98,17 @@ namespace System.IO.Strategies
                     try
                     {
                         await FlushAsync().ConfigureAwait(false);
+                        flushSucceeded = true;
                     }
                     finally
                     {
-                        await _strategy.DisposeAsync().ConfigureAwait(false);
+                        try
+                        {
+                            await _strategy.DisposeAsync().ConfigureAwait(false);
+                        }
+                        catch when (!flushSucceeded)
+                        {
+                        }
                     }
                 }
             }
@@ -121,14 +129,19 @@ namespace System.IO.Strategies
                 return;
             }
 
+            bool flushSucceeded = false;
             try
             {
-                Flush();
-            }
-            catch (Exception e) when (!disposing && FileStreamHelpers.IsIoRelatedException(e))
-            {
-                // On finalization, ignore failures from trying to flush the write buffer,
-                // e.g. if this stream is wrapping a pipe and the pipe is now broken.
+                try
+                {
+                    Flush();
+                }
+                catch (Exception e) when (!disposing && FileStreamHelpers.IsIoRelatedException(e))
+                {
+                    // On finalization, ignore failures from trying to flush the write buffer,
+                    // e.g. if this stream is wrapping a pipe and the pipe is now broken.
+                }
+                flushSucceeded = true;
             }
             finally
             {
@@ -139,7 +152,13 @@ namespace System.IO.Strategies
                 // There is no need to call base.Dispose as it's empty
                 _writePos = 0;
 
-                _strategy.DisposeInternal(disposing);
+                try
+                {
+                    _strategy.DisposeInternal(disposing);
+                }
+                catch when (!flushSucceeded)
+                {
+                }
             }
         }
 
@@ -388,6 +407,7 @@ namespace System.IO.Strategies
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        [RuntimeAsyncMethodGeneration(false)]
         private async ValueTask<int> ReadAsyncSlowPath(Task semaphoreLockTask, Memory<byte> buffer, CancellationToken cancellationToken)
         {
             Debug.Assert(_asyncActiveSemaphore != null);
@@ -671,6 +691,7 @@ namespace System.IO.Strategies
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        [RuntimeAsyncMethodGeneration(false)]
         private async ValueTask WriteAsyncSlowPath(Task semaphoreLockTask, ReadOnlyMemory<byte> source, CancellationToken cancellationToken)
         {
             Debug.Assert(_asyncActiveSemaphore != null);
@@ -1026,15 +1047,12 @@ namespace System.IO.Strategies
             if (_buffer is null)
             {
                 AllocateBuffer();
-            }
-        }
 
-        // TODO https://github.com/dotnet/roslyn/issues/47896: should be local function in EnsureBufferAllocated above.
-        [MemberNotNull(nameof(_buffer))]
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private void AllocateBuffer()
-        {
-            Interlocked.CompareExchange(ref _buffer, GC.AllocateUninitializedArray<byte>(_bufferSize), null);
+                [MemberNotNull(nameof(_buffer))]
+                [MethodImpl(MethodImplOptions.NoInlining)]
+                void AllocateBuffer() =>
+                    Interlocked.CompareExchange(ref _buffer, GC.AllocateUninitializedArray<byte>(_bufferSize), null);
+            }
         }
 
         [Conditional("DEBUG")]

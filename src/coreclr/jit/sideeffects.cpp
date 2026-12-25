@@ -133,9 +133,8 @@ AliasSet::AliasSet()
 
 //------------------------------------------------------------------------
 // AliasSet::NodeInfo::NodeInfo:
-//    Computes the alias info for a given node. Note that this does not
-//    include the set of lclVar accesses for a node unless the node is
-//    itself a lclVar access (e.g. a GT_LCL_VAR, GT_STORE_LCL_VAR, etc.).
+//    Computes the alias info for a given node, including its logical local
+//    definitions but not local reads in its operands.
 //
 // Arguments:
 //    compiler - The compiler context.
@@ -145,37 +144,39 @@ AliasSet::NodeInfo::NodeInfo(Compiler* compiler, GenTree* node)
     : m_compiler(compiler)
     , m_node(node)
     , m_flags(0)
-    , m_lclNum(0)
-    , m_lclOffs(0)
+    , m_readLclNum(0)
+    , m_readLclOffs(0)
 {
-    if (node->IsCall())
+    // Local definitions require GTF_ASG; avoid visiting nodes without assignments.
+    if ((node->gtFlags & GTF_ASG) != 0)
     {
-        // For calls having return buffer, update the local number that is written after this call.
-        GenTree* retBufArgNode = compiler->gtCallGetDefinedRetBufLclAddr(node->AsCall());
-        if (retBufArgNode != nullptr)
-        {
+        node->VisitLogicalLocalDefs(compiler, [&](const auto& def) {
             m_flags |= ALIAS_WRITES_LCL_VAR;
-            m_lclNum  = retBufArgNode->AsLclVarCommon()->GetLclNum();
-            m_lclOffs = retBufArgNode->AsLclVarCommon()->GetLclOffs();
-
-            if (compiler->lvaTable[m_lclNum].IsAddressExposed())
+            if (compiler->lvaGetDesc(def.GetLclNum())->IsAddressExposed())
             {
                 m_flags |= ALIAS_WRITES_ADDRESSABLE_LOCATION;
+                return GenTree::VisitResult::Abort;
             }
-        }
+            return GenTree::VisitResult::Continue;
+        });
+    }
 
+    if (node->IsCall())
+    {
         // Calls are treated as reads and writes of addressable locations unless they are known to be pure.
-        if (node->AsCall()->IsPure(compiler))
+        if (!node->AsCall()->IsPure(compiler))
         {
-            m_flags = ALIAS_NONE;
-        }
-        else
-        {
-            m_flags = ALIAS_READS_ADDRESSABLE_LOCATION | ALIAS_WRITES_ADDRESSABLE_LOCATION;
+            m_flags |= ALIAS_READS_ADDRESSABLE_LOCATION | ALIAS_WRITES_ADDRESSABLE_LOCATION;
         }
         return;
     }
-    else if (node->OperIsAtomicOp())
+
+    if (IsLclVarWrite())
+    {
+        return;
+    }
+
+    if (node->OperIsAtomicOp())
     {
         // Atomic operations both read and write addressable locations.
         m_flags = ALIAS_READS_ADDRESSABLE_LOCATION | ALIAS_WRITES_ADDRESSABLE_LOCATION;
@@ -252,8 +253,8 @@ AliasSet::NodeInfo::NodeInfo(Compiler* compiler, GenTree* node)
         if (isLclVarAccess)
         {
             m_flags |= ALIAS_READS_LCL_VAR;
-            m_lclNum  = lclNum;
-            m_lclOffs = lclOffs;
+            m_readLclNum  = lclNum;
+            m_readLclOffs = lclOffs;
         }
     }
     else
@@ -266,8 +267,6 @@ AliasSet::NodeInfo::NodeInfo(Compiler* compiler, GenTree* node)
         if (isLclVarAccess)
         {
             m_flags |= ALIAS_WRITES_LCL_VAR;
-            m_lclNum  = lclNum;
-            m_lclOffs = lclOffs;
         }
     }
 }
@@ -313,11 +312,28 @@ void AliasSet::AddNode(Compiler* compiler, GenTree* node)
     }
     if (nodeInfo.IsLclVarRead())
     {
-        m_lclVarReads.Add(compiler, nodeInfo.LclNum());
+        m_lclVarReads.Add(compiler, nodeInfo.ReadLclNum());
     }
     if (nodeInfo.IsLclVarWrite())
     {
-        m_lclVarWrites.Add(compiler, nodeInfo.LclNum());
+        nodeInfo.VisitLocalWrites([&](const auto& def) {
+            unsigned lclNum = def.GetLclNum();
+            m_lclVarWrites.Add(compiler, lclNum);
+
+            LclVarDsc* dsc = compiler->lvaGetDesc(lclNum);
+            if (dsc->lvIsStructField)
+            {
+                m_lclVarWrites.Add(compiler, dsc->lvParentLcl);
+            }
+            else if (node->OperIsIndir() && dsc->lvPromoted)
+            {
+                for (unsigned i = 0; i < dsc->lvFieldCnt; i++)
+                {
+                    m_lclVarWrites.Add(compiler, dsc->lvFieldLclStart + i);
+                }
+            }
+            return GenTree::VisitResult::Continue;
+        });
     }
 }
 
@@ -417,13 +433,47 @@ bool AliasSet::InterferesWith(const NodeInfo& other) const
     }
 
     // If the set writes a local var accessed by the node, they interfere.
-    if ((other.IsLclVarRead() || other.IsLclVarWrite()) && m_lclVarWrites.Contains(other.LclNum()))
+    if (other.IsLclVarRead() && m_lclVarWrites.Contains(other.ReadLclNum()))
     {
         return true;
     }
 
-    // If the set reads a local var written by the node, they interfere.
-    return other.IsLclVarWrite() && m_lclVarReads.Contains(other.LclNum());
+    // If the set reads or writes a local var written by the node, they interfere.
+    if (other.IsLclVarWrite())
+    {
+        return other.VisitLocalWrites([&](const auto& def) {
+            auto interferesWithLocal = [&](unsigned lclNum) {
+                return m_lclVarWrites.Contains(lclNum) || m_lclVarReads.Contains(lclNum);
+            };
+
+            unsigned lclNum = def.GetLclNum();
+            if (interferesWithLocal(lclNum))
+            {
+                return GenTree::VisitResult::Abort;
+            }
+
+            LclVarDsc* dsc = other.TheCompiler()->lvaGetDesc(lclNum);
+            if (dsc->lvIsStructField)
+            {
+                if (interferesWithLocal(dsc->lvParentLcl))
+                {
+                    return GenTree::VisitResult::Abort;
+                }
+            }
+            else if (other.Node()->OperIsIndir() && dsc->lvPromoted)
+            {
+                for (unsigned i = 0; i < dsc->lvFieldCnt; i++)
+                {
+                    if (interferesWithLocal(dsc->lvFieldLclStart + i))
+                    {
+                        return GenTree::VisitResult::Abort;
+                    }
+                }
+            }
+            return GenTree::VisitResult::Continue;
+        }) == GenTree::VisitResult::Abort;
+    }
+    return false;
 }
 
 //------------------------------------------------------------------------
@@ -489,7 +539,10 @@ SideEffectSet::SideEffectSet(Compiler* compiler, GenTree* node)
 //
 void SideEffectSet::AddNode(Compiler* compiler, GenTree* node)
 {
-    m_sideEffectFlags |= node->OperEffects(compiler);
+    ExceptionSetFlags preciseExceptions;
+    GenTreeFlags      operEffects = node->OperEffects(compiler, &preciseExceptions);
+    m_sideEffectFlags |= operEffects;
+    m_preciseExceptions |= preciseExceptions;
     m_aliasSet.AddNode(compiler, node);
 }
 
@@ -507,12 +560,14 @@ void SideEffectSet::AddNode(Compiler* compiler, GenTree* node)
 //        - One set's reads and writes interfere with the other set's reads and writes
 //
 // Arguments:
-//    otherSideEffectFlags - The side effect flags for the other side effect set.
+//    otherSideEffectFlags   - The side effect flags for the other side effect set.
+//    otherPreciseExceptions - The precise exceptions for the other side effect set.
 //    otherAliasInfo - The alias information for the other side effect set.
 //    strict - True if the analysis should be strict as described above.
 //
 template <typename TOtherAliasInfo>
 bool SideEffectSet::InterferesWith(unsigned               otherSideEffectFlags,
+                                   ExceptionSetFlags      otherPreciseExceptions,
                                    const TOtherAliasInfo& otherAliasInfo,
                                    bool                   strict) const
 {
@@ -535,10 +590,15 @@ bool SideEffectSet::InterferesWith(unsigned               otherSideEffectFlags,
             return true;
         }
 
-        // If both sets produce an exception, the sets interfere.
+        // If both sets produce non-reorderable exceptions the sets interfere
         if (thisProducesException && otherProducesException)
         {
-            return true;
+            if ((((m_preciseExceptions | otherPreciseExceptions) & ExceptionSetFlags::UnknownException) !=
+                 ExceptionSetFlags::None) ||
+                (genCountBits((uint32_t)m_preciseExceptions) > 1) || (m_preciseExceptions != otherPreciseExceptions))
+            {
+                return true;
+            }
         }
     }
 
@@ -575,7 +635,7 @@ bool SideEffectSet::InterferesWith(unsigned               otherSideEffectFlags,
 //
 bool SideEffectSet::InterferesWith(const SideEffectSet& other, bool strict) const
 {
-    return InterferesWith(other.m_sideEffectFlags, other.m_aliasSet, strict);
+    return InterferesWith(other.m_sideEffectFlags, other.m_preciseExceptions, other.m_aliasSet, strict);
 }
 
 //------------------------------------------------------------------------
@@ -593,7 +653,206 @@ bool SideEffectSet::InterferesWith(const SideEffectSet& other, bool strict) cons
 //
 bool SideEffectSet::InterferesWith(Compiler* compiler, GenTree* node, bool strict) const
 {
-    return InterferesWith(node->OperEffects(compiler), AliasSet::NodeInfo(compiler, node), strict);
+    ExceptionSetFlags preciseExceptions;
+    GenTreeFlags      operEffects = node->OperEffects(compiler, &preciseExceptions);
+    return InterferesWith(operEffects, preciseExceptions, AliasSet::NodeInfo(compiler, node), strict);
+}
+
+//------------------------------------------------------------------------
+// SideEffectSet::IsLirInvariantInRange: Check if a node is invariant in the
+//    specified range. In other words, can 'node' be moved to right before
+//    'endExclusive' without its computation changing values?
+//
+// Arguments:
+//    comp              - The compiler
+//    node              - The node.
+//    endExclusive      - The exclusive end of the range to check invariance for.
+//    ignoreFlagsOnNode - GTF flags to mask off the node's own side-effect set
+//                        when computing interference. Use sparingly; see remarks.
+//
+// Returns:
+//    True if 'node' can be evaluated at any point between its current
+//    location and 'endExclusive' without giving a different result; otherwise
+//    false.
+//
+// Remarks:
+//    This presumes we are operating on nodes that are in LIR form.
+//
+//    'ignoreFlagsOnNode' lets the caller drop specific GTF flags from the
+//    moving node's effects only. This is useful when the flag was set as a
+//    conservative ordering hint that does not apply at the new evaluation
+//    point (for example, GTF_ORDER_SIDEEFF on a byref ADD that the caller
+//    intends to fold into a contained addressing mode, where no intermediate
+//    byref register is materialized).
+//
+bool SideEffectSet::IsLirInvariantInRange(Compiler*    comp,
+                                          GenTree*     node,
+                                          GenTree*     endExclusive,
+                                          GenTreeFlags ignoreFlagsOnNode)
+{
+    assert((node != nullptr) && (endExclusive != nullptr));
+
+    // Quick early-out for unary cases
+    //
+    if (node->gtNext == endExclusive)
+    {
+        return true;
+    }
+
+    if (node->OperConsumesFlags())
+    {
+        return false;
+    }
+
+    Clear();
+    AddNode(comp, node);
+    m_sideEffectFlags &= ~ignoreFlagsOnNode;
+
+    for (GenTree* cur = node->gtNext; cur != endExclusive; cur = cur->gtNext)
+    {
+        assert((cur != nullptr) && "Expected first node to precede end node");
+        const bool strict = true;
+        if (InterferesWith(comp, cur, strict))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+//------------------------------------------------------------------------
+// SideEffectSet::IsLirInvariantInRange: Check if a node is invariant in the
+//    specified range, ignoring conflicts with one particular node.
+//
+// Arguments:
+//    comp              - The compiler
+//    node              - The node.
+//    endExclusive      - The exclusive end of the range to check invariance for.
+//    ignoreNode        - A node to ignore interference checks with, for example
+//                        because it will retain its relative order with 'node'.
+//    ignoreFlagsOnNode - GTF flags to mask off the node's own side-effect set
+//                        when computing interference. See the other overload.
+//
+// Returns:
+//    True if 'node' can be evaluated at any point between its current location
+//    and 'endExclusive' without giving a different result; otherwise false.
+//
+// Remarks:
+//    This presumes we are operating on nodes that are in LIR form
+//
+bool SideEffectSet::IsLirInvariantInRange(
+    Compiler* comp, GenTree* node, GenTree* endExclusive, GenTree* ignoreNode, GenTreeFlags ignoreFlagsOnNode)
+{
+    assert((node != nullptr) && (endExclusive != nullptr));
+
+    if (ignoreNode == nullptr)
+    {
+        return IsLirInvariantInRange(comp, node, endExclusive, ignoreFlagsOnNode);
+    }
+
+    if ((node->gtNext == endExclusive) || ((node->gtNext == ignoreNode) && (node->gtNext->gtNext == endExclusive)))
+    {
+        return true;
+    }
+
+    if (node->OperConsumesFlags())
+    {
+        return false;
+    }
+
+    Clear();
+    AddNode(comp, node);
+    m_sideEffectFlags &= ~ignoreFlagsOnNode;
+
+    for (GenTree* cur = node->gtNext; cur != endExclusive; cur = cur->gtNext)
+    {
+        assert((cur != nullptr) && "Expected first node to precede end node");
+        if (cur == ignoreNode)
+        {
+            continue;
+        }
+
+        const bool strict = true;
+        if (InterferesWith(comp, cur, strict))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+//------------------------------------------------------------------------
+// SideEffectSet::IsLirRangeInvariantInRange: Check if a range of nodes are
+//    invariant in the specified range.
+//
+// Arguments:
+//    comp         - The compiler
+//    rangeStart   - The first node.
+//    rangeEnd     - The last node.
+//    endExclusive - The exclusive end of the range to check invariance for.
+//    ignoreNode   - A node to ignore interference checks with, for example
+//                   because it will retain its relative order with 'node'.
+//
+// Returns:
+//    True if the range can be evaluated at any point between its current location
+//    and 'endExclusive' without giving a different result; otherwise false.
+//
+// Remarks:
+//    This presumes we are operating on nodes that are in LIR form
+//
+//    Note that the range is treated as a unit and no pairwise interference
+//    checks between nodes in the range are performed.
+//
+bool SideEffectSet::IsLirRangeInvariantInRange(
+    Compiler* comp, GenTree* rangeStart, GenTree* rangeEnd, GenTree* endExclusive, GenTree* ignoreNode)
+{
+    assert((rangeStart != nullptr) && (rangeEnd != nullptr));
+
+    if ((rangeEnd->gtNext == endExclusive) ||
+        ((ignoreNode != nullptr) && (rangeEnd->gtNext == ignoreNode) && (rangeEnd->gtNext->gtNext == endExclusive)))
+    {
+        return true;
+    }
+
+    if (rangeStart->OperConsumesFlags())
+    {
+        return false;
+    }
+
+    Clear();
+    GenTree* cur = rangeStart;
+
+    while (true)
+    {
+        AddNode(comp, cur);
+
+        if (cur == rangeEnd)
+        {
+            break;
+        }
+
+        cur = cur->gtNext;
+        assert((cur != nullptr) && "Expected rangeStart to precede rangeEnd");
+    }
+
+    for (GenTree* cur = rangeEnd->gtNext; cur != endExclusive; cur = cur->gtNext)
+    {
+        assert((cur != nullptr) && "Expected first node to precede end node");
+        if (cur == ignoreNode)
+        {
+            continue;
+        }
+
+        const bool strict = true;
+        if (InterferesWith(comp, cur, strict))
+        {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 //------------------------------------------------------------------------
@@ -602,6 +861,7 @@ bool SideEffectSet::InterferesWith(Compiler* compiler, GenTree* node, bool stric
 //
 void SideEffectSet::Clear()
 {
-    m_sideEffectFlags = 0;
+    m_sideEffectFlags   = 0;
+    m_preciseExceptions = ExceptionSetFlags::None;
     m_aliasSet.Clear();
 }

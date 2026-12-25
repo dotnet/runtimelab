@@ -16,9 +16,10 @@ internal static partial class Interop
             internal const int CLRDTR = 6;
         }
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Kernel32, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        internal static partial bool EscapeCommFunction(
+        internal static unsafe partial bool EscapeCommFunction(
             SafeFileHandle hFile,
             int dwFunc);
     }

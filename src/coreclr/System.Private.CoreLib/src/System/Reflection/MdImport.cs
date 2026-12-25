@@ -2,34 +2,13 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace System.Reflection
 {
-    [Flags]
-    internal enum MdSigCallingConvention : byte
-    {
-        CallConvMask = 0x0f,  // Calling convention is bottom 4 bits
-
-        Default = 0x00,
-        C = 0x01,
-        StdCall = 0x02,
-        ThisCall = 0x03,
-        FastCall = 0x04,
-        Vararg = 0x05,
-        Field = 0x06,
-        LocalSig = 0x07,
-        Property = 0x08,
-        Unmanaged = 0x09,
-        GenericInst = 0x0a,  // generic method instantiation
-
-        Generic = 0x10,  // Generic method sig with explicit number of type arguments (precedes ordinary parameter count)
-        HasThis = 0x20,  // Top bit indicates a 'this' parameter
-        ExplicitThis = 0x40,  // This parameter is explicitly in the signature
-    }
-
     [Flags]
     internal enum PInvokeAttributes
     {
@@ -227,18 +206,22 @@ namespace System.Reflection
         #endregion
 
         #region Static Members
-        [MethodImpl(MethodImplOptions.InternalCall)]
-        private static extern unsafe bool GetMarshalAs(
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "MetadataImport_GetMarshalAs")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static unsafe partial bool GetMarshalAs(
             IntPtr pNativeType,
             int cNativeType,
             out int unmanagedType,
             out int safeArraySubType,
             out byte* safeArrayUserDefinedSubType,
+            out int safeArrayUserDefinedSubTypeLength,
             out int arraySubType,
             out int sizeParamIndex,
             out int sizeConst,
             out byte* marshalType,
+            out int marshalTypeLength,
             out byte* marshalCookie,
+            out int marshalCookieLength,
             out int iidParamIndex);
 
         internal static unsafe MarshalAsAttribute GetMarshalAs(ConstArray nativeType, RuntimeModule scope)
@@ -249,11 +232,14 @@ namespace System.Reflection
                     out int unmanagedTypeRaw,
                     out int safeArraySubTypeRaw,
                     out byte* safeArrayUserDefinedSubTypeRaw,
+                    out int safeArrayUserDefinedSubTypeLength,
                     out int arraySubTypeRaw,
                     out int sizeParamIndex,
                     out int sizeConst,
                     out byte* marshalTypeRaw,
+                    out int marshalTypeLength,
                     out byte* marshalCookieRaw,
+                    out int marshalCookieLength,
                     out int iidParamIndex))
             {
                 throw new BadImageFormatException();
@@ -261,21 +247,32 @@ namespace System.Reflection
 
             string? safeArrayUserDefinedTypeName = safeArrayUserDefinedSubTypeRaw == null
                 ? null
-                : Text.Encoding.UTF8.GetString(MemoryMarshal.CreateReadOnlySpanFromNullTerminated(safeArrayUserDefinedSubTypeRaw));
+                : Text.Encoding.UTF8.GetString(new ReadOnlySpan<byte>(safeArrayUserDefinedSubTypeRaw, safeArrayUserDefinedSubTypeLength));
             string? marshalTypeName = marshalTypeRaw == null
                 ? null
-                : Text.Encoding.UTF8.GetString(MemoryMarshal.CreateReadOnlySpanFromNullTerminated(marshalTypeRaw));
+                : Text.Encoding.UTF8.GetString(new ReadOnlySpan<byte>(marshalTypeRaw, marshalTypeLength));
             string? marshalCookie = marshalCookieRaw == null
                 ? null
-                : Text.Encoding.UTF8.GetString(MemoryMarshal.CreateReadOnlySpanFromNullTerminated(marshalCookieRaw));
+                : Text.Encoding.UTF8.GetString(new ReadOnlySpan<byte>(marshalCookieRaw, marshalCookieLength));
 
-            RuntimeType? safeArrayUserDefinedType = string.IsNullOrEmpty(safeArrayUserDefinedTypeName) ? null :
-                TypeNameResolver.GetTypeReferencedByCustomAttribute(safeArrayUserDefinedTypeName, scope);
+            RuntimeType? safeArrayUserDefinedType = null;
+
+            try
+            {
+                safeArrayUserDefinedType = string.IsNullOrEmpty(safeArrayUserDefinedTypeName) ? null :
+                    TypeNameResolver.GetTypeReferencedByCustomAttribute(safeArrayUserDefinedTypeName, scope);
+            }
+            catch (TypeLoadException)
+            {
+                // The user may have supplied a bad type name string causing this TypeLoadException
+                Debug.Assert(safeArrayUserDefinedTypeName is not null);
+            }
+
             RuntimeType? marshalTypeRef = null;
 
             try
             {
-                marshalTypeRef = marshalTypeName is null ? null : TypeNameResolver.GetTypeReferencedByCustomAttribute(marshalTypeName, scope);
+                marshalTypeRef = string.IsNullOrEmpty(marshalTypeName) ? null : TypeNameResolver.GetTypeReferencedByCustomAttribute(marshalTypeName, scope);
             }
             catch (TypeLoadException)
             {
@@ -302,7 +299,7 @@ namespace System.Reflection
 
         #region Constructor
         [MethodImpl(MethodImplOptions.InternalCall)]
-        private static extern unsafe IntPtr GetMetadataImport(RuntimeModule module);
+        private static extern IntPtr GetMetadataImport(RuntimeModule module);
 
         internal MetadataImport(RuntimeModule module)
         {
@@ -314,6 +311,7 @@ namespace System.Reflection
         }
         #endregion
 
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "MetadataImport_Enum")]
         private static unsafe partial void Enum(IntPtr scope, int type, int parent, ref int length, int* shortResult, ObjectHandleOnStack longResult);
 

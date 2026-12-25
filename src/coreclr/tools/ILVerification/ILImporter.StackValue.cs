@@ -161,9 +161,6 @@ namespace Internal.IL
 
         public override bool Equals(object obj)
         {
-            if (Object.ReferenceEquals(this, obj))
-                return true;
-
             if (!(obj is StackValue))
                 return false;
 
@@ -695,9 +692,7 @@ namespace Internal.IL
             if (value.Kind == StackValueKind.ByRef)
                 return true;
 
-            // TODO: Check for other by-ref like types Slice<T>, ArgIterator, TypedReference
-
-            return false;
+            return value.Type?.IsByRefLike == true;
         }
     }
 }

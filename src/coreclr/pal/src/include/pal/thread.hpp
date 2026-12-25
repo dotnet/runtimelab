@@ -2,45 +2,38 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 /*++
-
-
-
 Module Name:
-
     include/pal/thread.hpp
 
 Abstract:
     Header file for thread structures
-
-
-
 --*/
 
 #ifndef _PAL_THREAD_HPP_
 #define _PAL_THREAD_HPP_
 
 #include "corunix.hpp"
-#include "shm.hpp"
-#include "cs.hpp"
 
 #include <pthread.h>
-#include <sys/syscall.h>
 #if HAVE_MACH_EXCEPTIONS
 #include <mach/mach.h>
 #endif // HAVE_MACH_EXCEPTIONS
 
 #include "threadsusp.hpp"
 #include "threadinfo.hpp"
-#include "synchobjects.hpp"
 #include <errno.h>
+#include <minipal/thread.h>
+#include <minipal/mutex.h>
 
 namespace CorUnix
 {
-    enum PalThreadType
+    enum THREAD_STATE
     {
-        UserCreatedThread,
-        PalWorkerThread,
-        SignalHandlerThread
+        TS_IDLE,
+        TS_STARTING,
+        TS_RUNNING,
+        TS_FAILED,
+        TS_DONE,
     };
 
     PAL_ERROR
@@ -51,7 +44,6 @@ namespace CorUnix
         LPTHREAD_START_ROUTINE lpStartAddress,
         LPVOID lpParameter,
         DWORD dwCreationFlags,
-        PalThreadType eThreadType,
         SIZE_T* pThreadId,
         HANDLE *phThread
         );
@@ -84,21 +76,6 @@ namespace CorUnix
         );
 
     PAL_ERROR
-    InternalCreateDummyThread(
-        CPalThread *pThread,
-        LPSECURITY_ATTRIBUTES lpThreadAttributes,
-        CPalThread **ppDummyThread,
-        HANDLE *phThread
-        );
-
-    PAL_ERROR
-    InternalSetThreadDescription(
-        CPalThread *,
-        HANDLE,
-        PCWSTR
-        );
-
-    PAL_ERROR
     CreateThreadData(
         CPalThread **ppThread
         );
@@ -109,12 +86,6 @@ namespace CorUnix
         CPalThread *pNewThread,
         HANDLE *phThread
         );
-
-    BOOL
-    GetThreadTimesInternal(
-        IN HANDLE hThread,
-        OUT LPFILETIME lpKernelTime,
-        OUT LPFILETIME lpUserTime);
 
 #if HAVE_MACH_EXCEPTIONS
 
@@ -170,18 +141,8 @@ namespace CorUnix
                 LPTHREAD_START_ROUTINE,
                 LPVOID,
                 DWORD,
-                PalThreadType,
                 SIZE_T*,
                 HANDLE*
-                );
-
-        friend
-            PAL_ERROR
-            InternalCreateDummyThread(
-                CPalThread *pThread,
-                LPSECURITY_ATTRIBUTES lpThreadAttributes,
-                CPalThread **ppDummyThread,
-                HANDLE *phThread
                 );
 
         friend
@@ -190,14 +151,6 @@ namespace CorUnix
                 CPalThread *,
                 HANDLE,
                 int
-                );
-
-        friend
-            PAL_ERROR
-            InternalSetThreadDescription(
-                CPalThread *,
-                HANDLE,
-                PCWSTR
                 );
 
         friend
@@ -219,9 +172,10 @@ namespace CorUnix
         CPalThread *m_pNext;
         DWORD m_dwExitCode;
         BOOL m_fExitCodeSet;
-        CRITICAL_SECTION m_csLock;
+        minipal_mutex m_mtxLock;
         bool m_fLockInitialized;
         bool m_fIsDummy;
+        THREAD_STATE m_threadState;
 
         //
         // Minimal reference count, used primarily for cleanup purposes. A
@@ -269,7 +223,6 @@ namespace CorUnix
         BOOL m_bCreateSuspended;
 
         int m_iThreadPriority;
-        PalThreadType m_eThreadType;
 
         //
         // pthread mutex / condition variable for gating thread startup.
@@ -284,12 +237,9 @@ namespace CorUnix
         bool m_fStartStatus;
         bool m_fStartStatusSet;
 
-        // Base address of the stack of this thread
-        void* m_stackBase;
-        // Limit address of the stack of this thread
-        void* m_stackLimit;
         // Signal handler's alternate stack to help with stack overflow
         void* m_alternateStack;
+        size_t m_alternateStackSize;
 
         //
         // The thread entry routine (called from InternalCreateThread)
@@ -314,9 +264,7 @@ namespace CorUnix
         // Embedded information for areas owned by other subsystems
         //
 
-        CThreadSynchronizationInfo synchronizationInfo;
         CThreadSuspensionInfo suspensionInfo;
-        CThreadApcInfo apcInfo;
 
         CPalThread()
             :
@@ -325,6 +273,7 @@ namespace CorUnix
             m_fExitCodeSet(FALSE),
             m_fLockInitialized(FALSE),
             m_fIsDummy(FALSE),
+            m_threadState(TS_IDLE),
             m_lRefCount(1),
             m_pThreadObject(NULL),
             m_threadId(0),
@@ -338,13 +287,11 @@ namespace CorUnix
             m_lpStartParameter(NULL),
             m_bCreateSuspended(FALSE),
             m_iThreadPriority(THREAD_PRIORITY_NORMAL),
-            m_eThreadType(UserCreatedThread),
             m_fStartItemsInitialized(FALSE),
             m_fStartStatus(FALSE),
             m_fStartStatusSet(FALSE),
-            m_stackBase(NULL),
-            m_stackLimit(NULL),
-            m_alternateStack(NULL)
+            m_alternateStack(NULL),
+            m_alternateStackSize(0)
         {
         };
 
@@ -388,7 +335,7 @@ namespace CorUnix
             CPalThread *pThread
             )
         {
-            InternalEnterCriticalSection(pThread, &m_csLock);
+            minipal_mutex_enter(&m_mtxLock);
         };
 
         void
@@ -396,37 +343,8 @@ namespace CorUnix
             CPalThread *pThread
             )
         {
-            InternalLeaveCriticalSection(pThread, &m_csLock);
+            minipal_mutex_leave(&m_mtxLock);
         };
-
-        //
-        // The following three methods provide access to the
-        // native lock used to protect thread native wait data.
-        //
-
-        void
-        AcquireNativeWaitLock(
-            void
-            )
-        {
-            synchronizationInfo.AcquireNativeWaitLock();
-        }
-
-        void
-        ReleaseNativeWaitLock(
-            void
-            )
-        {
-            synchronizationInfo.ReleaseNativeWaitLock();
-        }
-
-        bool
-        TryAcquireNativeWaitLock(
-            void
-            )
-        {
-            return synchronizationInfo.TryAcquireNativeWaitLock();
-        }
 
         static void
         SetLastError(
@@ -540,14 +458,6 @@ namespace CorUnix
             return m_bCreateSuspended;
         };
 
-        PalThreadType
-        GetThreadType(
-            void
-            )
-        {
-            return m_eThreadType;
-        };
-
         int
         GetThreadPriority(
             void
@@ -572,6 +482,16 @@ namespace CorUnix
             return m_fIsDummy;
         };
 
+        THREAD_STATE GetThreadState()
+        {
+            return m_threadState;
+        }
+
+        void SetThreadState(THREAD_STATE threadState)
+        {
+            m_threadState = threadState;
+        }
+
         CPalThread*
         GetNext(
             void
@@ -588,7 +508,7 @@ namespace CorUnix
             m_pNext = pNext;
         };
 
-#if !HAVE_MACH_EXCEPTIONS
+#if !HAVE_MACH_EXCEPTIONS && HAVE_SIGALTSTACK
         BOOL
         EnsureSignalAlternateStack(
             void
@@ -607,34 +527,6 @@ namespace CorUnix
 
         void
         ReleaseThreadReference(
-            void
-            );
-
-        // Get base address of the current thread's stack
-        static
-        void *
-        GetStackBase(
-            void
-            );
-
-        // Get cached base address of this thread's stack
-        // Can be called only for the current thread.
-        void *
-        GetCachedStackBase(
-            void
-            );
-
-        // Get limit address of the current thread's stack
-        static
-        void *
-        GetStackLimit(
-            void
-            );
-
-        // Get cached limit address of this thread's stack
-        // Can be called only for the current thread.
-        void *
-        GetCachedStackLimit(
             void
             );
 
@@ -678,24 +570,6 @@ namespace CorUnix
         return pThread;
     }
 
-/***
-
-    $$TODO: These are needed only to support cross-process thread duplication
-
-    class CThreadImmutableData
-    {
-    public:
-        DWORD dwProcessId;
-    };
-
-    class CThreadSharedData
-    {
-    public:
-        DWORD dwThreadId;
-        DWORD dwExitCode;
-    };
-***/
-
     //
     // The process local information for a thread is just a pointer
     // to the underlying CPalThread object.
@@ -723,50 +597,9 @@ TLSCleanup(
 extern PAL_ActivationFunction g_activationFunction;
 extern PAL_SafeActivationCheckFunction g_safeActivationCheckFunction;
 
-/*++
-Macro:
-  THREADSilentGetCurrentThreadId
-
-Abstract:
-  Same as GetCurrentThreadId, but it doesn't output any traces.
-  It is useful for tracing functions to display the thread ID
-  without generating any new traces.
-
-  TODO: how does the perf of pthread_self compare to
-  InternalGetCurrentThread when we find the thread in the
-  cache?
-
-  If the perf of pthread_self is comparable to that of the stack
-  bounds based lookaside system, why aren't we using it in the
-  cache?
-
-  In order to match the thread ids that debuggers use at least for
-  linux we need to use gettid().
-
---*/
-#if defined(__linux__)
-#define PlatformGetCurrentThreadId() (SIZE_T)syscall(SYS_gettid)
-#elif defined(__APPLE__)
-inline SIZE_T PlatformGetCurrentThreadId() {
-    uint64_t tid;
-    pthread_threadid_np(pthread_self(), &tid);
-    return (SIZE_T)tid;
-}
-#elif defined(__FreeBSD__)
-#include <pthread_np.h>
-#define PlatformGetCurrentThreadId() (SIZE_T)pthread_getthreadid_np()
-#elif defined(__NetBSD__)
-#include <lwp.h>
-#define PlatformGetCurrentThreadId() (SIZE_T)_lwp_self()
-#else
-#define PlatformGetCurrentThreadId() (SIZE_T)pthread_self()
-#endif
-
-inline SIZE_T THREADSilentGetCurrentThreadId() {
-    static __thread SIZE_T tid;
-    if (!tid)
-        tid = PlatformGetCurrentThreadId();
-    return tid;
+inline SIZE_T THREADSilentGetCurrentThreadId()
+{
+    return minipal_get_current_thread_id();
 }
 
 #endif // _PAL_THREAD_HPP_

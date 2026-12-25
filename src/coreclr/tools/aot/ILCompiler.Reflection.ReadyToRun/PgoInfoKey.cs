@@ -33,7 +33,7 @@ namespace ILCompiler.Reflection.ReadyToRun
         /// </summary>
         public string SignatureString { get; }
 
-        public PgoInfoKey(IAssemblyMetadata componentReader, string owningType, EntityHandle methodHandle, string[] instanceArgs)
+        public PgoInfoKey(IAssemblyMetadata componentReader, string owningType, EntityHandle methodHandle, string[] instanceArgs, string[] signaturePrefixes)
         {
             ComponentReader = componentReader;
             EntityHandle owningTypeHandle;
@@ -76,15 +76,23 @@ namespace ILCompiler.Reflection.ReadyToRun
             }
 
             StringBuilder sb = new StringBuilder();
+            if (signaturePrefixes != null)
+            {
+                foreach (var prefix in signaturePrefixes)
+                {
+                    sb.Append(prefix);
+                    sb.Append(' ');
+                }
+            }
             sb.Append(Signature.ReturnType);
-            sb.Append(" ");
+            sb.Append(' ');
             sb.Append(DeclaringType);
-            sb.Append(".");
+            sb.Append('.');
             sb.Append(Name);
 
             if (Signature.GenericParameterCount != 0)
             {
-                sb.Append("<");
+                sb.Append('<');
                 for (int i = 0; i < Signature.GenericParameterCount; i++)
                 {
                     if (i > 0)
@@ -97,14 +105,14 @@ namespace ILCompiler.Reflection.ReadyToRun
                     }
                     else
                     {
-                        sb.Append("!");
+                        sb.Append('!');
                         sb.Append(i);
                     }
                 }
-                sb.Append(">");
+                sb.Append('>');
             }
 
-            sb.Append("(");
+            sb.Append('(');
             for (int i = 0; i < Signature.ParameterTypes.Length; i++)
             {
                 if (i > 0)
@@ -113,7 +121,7 @@ namespace ILCompiler.Reflection.ReadyToRun
                 }
                 sb.Append($"{Signature.ParameterTypes[i]}");
             }
-            sb.Append(")");
+            sb.Append(')');
 
             SignatureString = sb.ToString();
         }
@@ -130,7 +138,7 @@ namespace ILCompiler.Reflection.ReadyToRun
 
         public static PgoInfoKey FromReadyToRunMethod(ReadyToRunMethod method)
         {
-            var key = new PgoInfoKey(method.ComponentReader, method.DeclaringType, method.MethodHandle, method.InstanceArgs);
+            var key = new PgoInfoKey(method.ComponentReader, method.DeclaringType, method.MethodHandle, method.InstanceArgs, method.SignaturePrefixes);
             Debug.Assert(key.SignatureString == method.SignatureString);
             return key;
         }

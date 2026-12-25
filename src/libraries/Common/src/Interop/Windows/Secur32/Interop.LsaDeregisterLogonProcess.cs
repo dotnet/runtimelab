@@ -8,7 +8,8 @@ internal static partial class Interop
 {
     internal static partial class Secur32
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Secur32)]
-        internal static partial int LsaDeregisterLogonProcess(IntPtr lsaHandle);
+        internal static unsafe partial int LsaDeregisterLogonProcess(IntPtr lsaHandle);
     }
 }

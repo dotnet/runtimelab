@@ -1,7 +1,6 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
-using System.Buffers.Text;
 using System.Diagnostics;
 using System.Security.Cryptography;
 
@@ -29,15 +28,15 @@ namespace System.Formats.Asn1
         ///   <paramref name="ruleSet"/> is not defined.
         /// </exception>
         /// <exception cref="AsnContentException">
-        ///   the next value does not have the correct tag.
+        ///   The next value does not have the correct tag.
         ///
         ///   -or-
         ///
-        ///   the length encoding is not valid under the current encoding rules.
+        ///   The length encoding is not valid under the current encoding rules.
         ///
         ///   -or-
         ///
-        ///   the contents are not valid under the current encoding rules.
+        ///   The contents are not valid under the current encoding rules.
         /// </exception>
         /// <exception cref="ArgumentException">
         ///   <paramref name="expectedTag"/>.<see cref="Asn1Tag.TagClass"/> is
@@ -133,8 +132,7 @@ namespace System.Formats.Asn1
             int hour = ParseNonNegativeIntAndSlice(ref contents, 2);
             int? minute = null;
             int? second = null;
-            ulong fraction = 0;
-            ulong fractionScale = 1;
+            ReadOnlySpan<byte> fractionDigits = default;
             byte lastFracDigit = 0xFF;
             TimeSpan? timeOffset = null;
             bool isZulu = false;
@@ -219,34 +217,22 @@ namespace System.Formats.Asn1
                     throw new AsnContentException();
                 }
 
-                // There are 36,000,000,000 ticks per hour, and hour is our largest scale.
-                // In case the double -> Ticks conversion allows for rounding up we can allow
-                // for a 12th digit.
+                int fracLength = 0;
 
-                if (!Utf8Parser.TryParse(SliceAtMost(contents, 12), out fraction, out int fracLength) ||
-                    fracLength == 0)
+                while (fracLength < contents.Length && (uint)(contents[fracLength] - (byte)'0') <= 9)
+                {
+                    fracLength++;
+                }
+
+                if (fracLength == 0)
                 {
                     throw new AsnContentException();
                 }
 
-                lastFracDigit = (byte)(fraction % 10);
-
-                for (int i = 0; i < fracLength; i++)
-                {
-                    fractionScale *= 10;
-                }
-
+                // Keep every digit: a fractional hour or minute can cross a tick boundary far into the fraction.
+                fractionDigits = contents.Slice(0, fracLength);
+                lastFracDigit = (byte)(fractionDigits[fracLength - 1] - (byte)'0');
                 contents = contents.Slice(fracLength);
-
-                // Drain off any remaining digits.
-                // The unsigned parsers will not accept + or - as a leading character, so
-                // they won't eat timezone suffix.
-                // But Utf8Parser.TryParse reports false on overflow, so limit it to 9 digits at a time.
-                while (Utf8Parser.TryParse(SliceAtMost(contents, 9), out uint nonSemantic, out fracLength))
-                {
-                    contents = contents.Slice(fracLength);
-                    lastFracDigit = (byte)(nonSemantic % 10);
-                }
 
                 if (contents.Length != 0)
                 {
@@ -344,36 +330,33 @@ namespace System.Formats.Asn1
                 }
             }
 
-            double frac = (double)fraction / fractionScale;
-            TimeSpan fractionSpan = TimeSpan.Zero;
+            long ticksPerUnit = TimeSpan.TicksPerSecond;
 
             if (!minute.HasValue)
             {
                 minute = 0;
                 second = 0;
-
-                if (fraction != 0)
-                {
-                    // No minutes means this is fractions of an hour
-                    fractionSpan = new TimeSpan((long)(frac * TimeSpan.TicksPerHour));
-                }
+                ticksPerUnit = TimeSpan.TicksPerHour;
             }
             else if (!second.HasValue)
             {
                 second = 0;
-
-                if (fraction != 0)
-                {
-                    // No seconds means this is fractions of a minute
-                    fractionSpan = new TimeSpan((long)(frac * TimeSpan.TicksPerMinute));
-                }
+                ticksPerUnit = TimeSpan.TicksPerMinute;
             }
-            else if (fraction != 0)
+
+            // Evaluate floor(ticksPerUnit * 0.digits) from right to left.
+            // Truncating each suffix is exact: for a nonnegative integer n and 0 <= r < 1,
+            // floor((n + r) / 10) == floor(n / 10).
+            // fractionTicks remains below ticksPerUnit, so the numerator is below
+            // 10 * TimeSpan.TicksPerHour and cannot overflow long.
+            long fractionTicks = 0;
+
+            for (int i = fractionDigits.Length - 1; i >= 0; i--)
             {
-                // Both minutes and seconds means fractions of a second.
-                fractionSpan = new TimeSpan((long)(frac * TimeSpan.TicksPerSecond));
+                fractionTicks = (fractionTicks + (fractionDigits[i] - (byte)'0') * ticksPerUnit) / 10;
             }
 
+            TimeSpan fractionSpan = new TimeSpan(fractionTicks);
             DateTimeOffset value;
 
             try
@@ -412,15 +395,15 @@ namespace System.Formats.Asn1
         ///   The decoded value.
         /// </returns>
         /// <exception cref="AsnContentException">
-        ///   the next value does not have the correct tag.
+        ///   The next value does not have the correct tag.
         ///
         ///   -or-
         ///
-        ///   the length encoding is not valid under the current encoding rules.
+        ///   The length encoding is not valid under the current encoding rules.
         ///
         ///   -or-
         ///
-        ///   the contents are not valid under the current encoding rules.
+        ///   The contents are not valid under the current encoding rules.
         /// </exception>
         /// <exception cref="ArgumentException">
         ///   <paramref name="expectedTag"/>.<see cref="Asn1Tag.TagClass"/> is
@@ -431,6 +414,42 @@ namespace System.Formats.Asn1
         public DateTimeOffset ReadGeneralizedTime(Asn1Tag? expectedTag = null)
         {
             DateTimeOffset ret = AsnDecoder.ReadGeneralizedTime(_data.Span, RuleSet, out int consumed, expectedTag);
+            _data = _data.Slice(consumed);
+            return ret;
+        }
+    }
+
+    public ref partial struct ValueAsnReader
+    {
+        /// <summary>
+        ///   Reads the next value as a GeneralizedTime with a specified tag.
+        /// </summary>
+        /// <param name="expectedTag">
+        ///   The tag to check for before reading, or <see langword="null"/> for the default tag (Universal 24).
+        /// </param>
+        /// <returns>
+        ///   The decoded value.
+        /// </returns>
+        /// <exception cref="AsnContentException">
+        ///   The next value does not have the correct tag.
+        ///
+        ///   -or-
+        ///
+        ///   The length encoding is not valid under the current encoding rules.
+        ///
+        ///   -or-
+        ///
+        ///   The contents are not valid under the current encoding rules.
+        /// </exception>
+        /// <exception cref="ArgumentException">
+        ///   <paramref name="expectedTag"/>.<see cref="Asn1Tag.TagClass"/> is
+        ///   <see cref="TagClass.Universal"/>, but
+        ///   <paramref name="expectedTag"/>.<see cref="Asn1Tag.TagValue"/> is not correct for
+        ///   the method.
+        /// </exception>
+        public DateTimeOffset ReadGeneralizedTime(Asn1Tag? expectedTag = null)
+        {
+            DateTimeOffset ret = AsnDecoder.ReadGeneralizedTime(_data, RuleSet, out int consumed, expectedTag);
             _data = _data.Slice(consumed);
             return ret;
         }

@@ -720,7 +720,7 @@ namespace System.Security.Cryptography
             return pkcs1PublicKey.TryEncode(destination, out bytesWritten);
         }
 
-        public override unsafe bool TryExportSubjectPublicKeyInfo(Span<byte> destination, out int bytesWritten)
+        public override bool TryExportSubjectPublicKeyInfo(Span<byte> destination, out int bytesWritten)
         {
             // The PKCS1 RSAPublicKey format is just the modulus (KeySize bits) and Exponent (usually 3 bytes),
             // with each field having up to 7 bytes of overhead and then up to 6 extra bytes of overhead for the
@@ -762,7 +762,7 @@ namespace System.Security.Cryptography
             return writer.TryEncode(destination, out bytesWritten);
         }
 
-        private unsafe AsnWriter WritePkcs8PrivateKey()
+        private AsnWriter WritePkcs8PrivateKey()
         {
             // A PKCS1 RSAPrivateKey is the Modulus (KeySize bits), D (~KeySize bits)
             // P, Q, DP, DQ, InverseQ (all ~KeySize/2 bits)
@@ -850,7 +850,7 @@ namespace System.Security.Cryptography
             return RSAKeyFormatHelper.WritePkcs1PublicKey(rsaParameters);
         }
 
-        private unsafe AsnWriter WritePkcs1PrivateKey()
+        private AsnWriter WritePkcs1PrivateKey()
         {
             RSAParameters rsaParameters = ExportParameters(true);
 
@@ -872,23 +872,17 @@ namespace System.Security.Cryptography
             }
         }
 
-        public override unsafe void ImportSubjectPublicKeyInfo(ReadOnlySpan<byte> source, out int bytesRead)
+        public override void ImportSubjectPublicKeyInfo(ReadOnlySpan<byte> source, out int bytesRead)
         {
-            fixed (byte* ptr = &MemoryMarshal.GetReference(source))
-            {
-                using (MemoryManager<byte> manager = new PointerMemoryManager<byte>(ptr, source.Length))
-                {
-                    ReadOnlyMemory<byte> pkcs1 = RSAKeyFormatHelper.ReadSubjectPublicKeyInfo(
-                        manager.Memory,
-                        out int localRead);
+            ReadOnlySpan<byte> pkcs1 = RSAKeyFormatHelper.ReadSubjectPublicKeyInfo(
+                source,
+                out int localRead);
 
-                    ImportRSAPublicKey(pkcs1.Span, out _);
-                    bytesRead = localRead;
-                }
-            }
+            ImportRSAPublicKey(pkcs1, out _);
+            bytesRead = localRead;
         }
 
-        public virtual unsafe void ImportRSAPublicKey(ReadOnlySpan<byte> source, out int bytesRead)
+        public virtual void ImportRSAPublicKey(ReadOnlySpan<byte> source, out int bytesRead)
         {
             try
             {
@@ -899,18 +893,12 @@ namespace System.Security.Cryptography
                     out _,
                     out int localRead);
 
-                fixed (byte* ptr = &MemoryMarshal.GetReference(source))
-                {
-                    using (MemoryManager<byte> manager = new PointerMemoryManager<byte>(ptr, localRead))
-                    {
-                        AlgorithmIdentifierAsn ignored = default;
-                        RSAKeyFormatHelper.ReadRsaPublicKey(manager.Memory, ignored, out RSAParameters rsaParameters);
+                ValueAlgorithmIdentifierAsn ignored = default;
+                RSAKeyFormatHelper.ReadRsaPublicKey(source.Slice(0, localRead), ignored, out RSAParameters rsaParameters);
 
-                        ImportParameters(rsaParameters);
+                ImportParameters(rsaParameters);
 
-                        bytesRead = localRead;
-                    }
-                }
+                bytesRead = localRead;
             }
             catch (AsnContentException e)
             {
@@ -918,7 +906,7 @@ namespace System.Security.Cryptography
             }
         }
 
-        public virtual unsafe void ImportRSAPrivateKey(ReadOnlySpan<byte> source, out int bytesRead)
+        public virtual void ImportRSAPrivateKey(ReadOnlySpan<byte> source, out int bytesRead)
         {
             try
             {
@@ -929,36 +917,15 @@ namespace System.Security.Cryptography
                     out _,
                     out int firstValueLength);
 
-                fixed (byte* ptr = &MemoryMarshal.GetReference(source))
-                {
-                    using (MemoryManager<byte> manager = new PointerMemoryManager<byte>(ptr, firstValueLength))
-                    {
-                        ReadOnlyMemory<byte> firstValue = manager.Memory;
-                        int localRead = firstValue.Length;
-
-                        AlgorithmIdentifierAsn ignored = default;
-                        RSAKeyFormatHelper.FromPkcs1PrivateKey(firstValue, ignored, out RSAParameters rsaParameters);
-
-                        fixed (byte* dPin = rsaParameters.D)
-                        fixed (byte* pPin = rsaParameters.P)
-                        fixed (byte* qPin = rsaParameters.Q)
-                        fixed (byte* dpPin = rsaParameters.DP)
-                        fixed (byte* dqPin = rsaParameters.DQ)
-                        fixed (byte* qInvPin = rsaParameters.InverseQ)
+                RSAKeyFormatHelper.FromPkcs1PrivateKey(
+                    source.Slice(0, firstValueLength),
+                    rsaParameters =>
                         {
-                            try
-                            {
-                                ImportParameters(rsaParameters);
-                            }
-                            finally
-                            {
-                                ClearPrivateParameters(rsaParameters);
-                            }
-                        }
+                            ImportParameters(rsaParameters);
+                            return true;
+                        });
 
-                        bytesRead = localRead;
-                    }
-                }
+                bytesRead = firstValueLength;
             }
             catch (AsnContentException e)
             {
@@ -966,23 +933,15 @@ namespace System.Security.Cryptography
             }
         }
 
-        public override unsafe void ImportPkcs8PrivateKey(ReadOnlySpan<byte> source, out int bytesRead)
+        public override void ImportPkcs8PrivateKey(ReadOnlySpan<byte> source, out int bytesRead)
         {
-            fixed (byte* ptr = &MemoryMarshal.GetReference(source))
-            {
-                using (MemoryManager<byte> manager = new PointerMemoryManager<byte>(ptr, source.Length))
-                {
-                    ReadOnlyMemory<byte> pkcs1 = RSAKeyFormatHelper.ReadPkcs8(
-                        manager.Memory,
-                        out int localRead);
+            ReadOnlySpan<byte> pkcs1 = RSAKeyFormatHelper.ReadPkcs8(source, out int localRead);
 
-                    ImportRSAPrivateKey(pkcs1.Span, out _);
-                    bytesRead = localRead;
-                }
-            }
+            ImportRSAPrivateKey(pkcs1, out _);
+            bytesRead = localRead;
         }
 
-        public override unsafe void ImportEncryptedPkcs8PrivateKey(
+        public override void ImportEncryptedPkcs8PrivateKey(
             ReadOnlySpan<byte> passwordBytes,
             ReadOnlySpan<byte> source,
             out int bytesRead)
@@ -1013,7 +972,7 @@ namespace System.Security.Cryptography
             bytesRead = localRead;
         }
 
-        public override unsafe void ImportEncryptedPkcs8PrivateKey(
+        public override void ImportEncryptedPkcs8PrivateKey(
             ReadOnlySpan<char> password,
             ReadOnlySpan<byte> source,
             out int bytesRead)
@@ -1255,7 +1214,7 @@ namespace System.Security.Cryptography
         ///   encoding rules.
         /// </p>
         /// </remarks>
-        public unsafe string ExportRSAPrivateKeyPem()
+        public string ExportRSAPrivateKeyPem()
         {
             byte[] exported = ExportRSAPrivateKey();
 

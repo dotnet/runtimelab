@@ -8,6 +8,7 @@ using System.Text;
 using Xunit;
 
 using static StringMarshalingTestNative;
+using TestLibrary;
 
 [ActiveIssue("https://github.com/dotnet/runtime/issues/91388", typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
 public partial class StringTests
@@ -27,7 +28,7 @@ public partial class StringTests
         Assert.True(MatchFunctionNameByRef(ref funcNameLocal));
     }
 
-    [Fact]
+    [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsDynamicEntrypointSupported))]
     public static void String_ByRef_InCallback()
     {
         Assert.True(ReverseInCallback(InitialString, (string str, out string rev) => rev = Helpers.Reverse(InitialString)));
@@ -54,19 +55,19 @@ public partial class StringTests
         Assert.Equal(Helpers.Reverse(InitialString), ReverseAndReturn(InitialString));
     }
 
-    [Fact]
+    [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsDynamicEntrypointSupported))]
     public static void String_Callback_ByValue()
     {
         Assert.True(VerifyReversed(InitialString, (orig, rev) => rev == Helpers.Reverse(orig)));
     }
 
-    [Fact]
+    [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsDynamicEntrypointSupported))]
     public static void String_Callback_ByRef()
     {
         Assert.True(ReverseInCallback(InitialString, (string str, out string rev) => rev = Helpers.Reverse(InitialString)));
     }
 
-    [Fact]
+    [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsDynamicEntrypointSupported))]
     public static void String_Callback_Return()
     {
         Assert.True(ReverseInCallbackReturned(InitialString, str => Helpers.Reverse(str)));

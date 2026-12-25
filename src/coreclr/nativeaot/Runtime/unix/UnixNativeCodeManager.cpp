@@ -5,11 +5,11 @@
 #include "CommonTypes.h"
 #include "CommonMacros.h"
 #include "daccess.h"
-#include "PalRedhawkCommon.h"
+#include "PalLimitedContext.h"
 #include "regdisplay.h"
 #include "ICodeManager.h"
 #include "UnixNativeCodeManager.h"
-#include "varint.h"
+#include "NativePrimitiveDecoder.h"
 #include "holder.h"
 
 #include "CommonMacros.inl"
@@ -17,8 +17,18 @@
 #define GCINFODECODER_NO_EE
 #include "gcinfodecoder.cpp"
 
-#include "UnixContext.h"
+#include "NativeContext.h"
 #include "UnwindHelpers.h"
+
+#include "eventtracebase.h"
+
+#if defined(TARGET_APPLE)
+#include <mach-o/compact_unwind_encoding.h>
+#endif // TARGET_APPLE
+
+#if defined(TARGET_ARM64)
+extern "C" void* PacStripPtr(void* ptr);
+#endif // TARGET_ARM64
 
 #define UBF_FUNC_KIND_MASK      0x03
 #define UBF_FUNC_KIND_ROOT      0x00
@@ -46,6 +56,11 @@ struct UnixNativeMethodInfo
 // Ensure that UnixNativeMethodInfo fits into the space reserved by MethodInfo
 static_assert(sizeof(UnixNativeMethodInfo) <= sizeof(MethodInfo), "UnixNativeMethodInfo too big");
 
+struct UnwindSectionsLookupArgs
+{
+    typedef uintptr_t link_hardened_reg_arg_t;
+};
+
 UnixNativeCodeManager::UnixNativeCodeManager(TADDR moduleBase,
                                              PTR_VOID pvManagedCodeStartRange, uint32_t cbManagedCodeRange,
                                              PTR_PTR_VOID pClasslibFunctions, uint32_t nClasslibFunctions)
@@ -54,13 +69,167 @@ UnixNativeCodeManager::UnixNativeCodeManager(TADDR moduleBase,
       m_pClasslibFunctions(pClasslibFunctions), m_nClasslibFunctions(nClasslibFunctions)
 {
     // Cache the location of unwind sections
-    libunwind::LocalAddressSpace::sThisAddressSpace.findUnwindSections(
+    libunwind::LocalAddressSpace::sThisAddressSpace.findUnwindSections<UnwindSectionsLookupArgs>(
         (uintptr_t)pvManagedCodeStartRange, m_UnwindInfoSections);
 }
 
 UnixNativeCodeManager::~UnixNativeCodeManager()
 {
 }
+
+#if defined(TARGET_ARM64)
+static size_t readULEB(const uint8_t *&p, const uint8_t *end)
+{
+    size_t result = 0;
+    unsigned shift = 0;
+    while (p < end)
+    {
+        uint8_t byte = *p++;
+        result |= size_t(byte & 0x7F) << shift;
+        if ((byte & 0x80) == 0) // clear top bit indicates the last by of the value
+            break;
+        shift += 7;
+    }
+    return result;
+}
+
+static ssize_t readSLEB(const uint8_t *&p, const uint8_t *end)
+{
+    ssize_t result = 0;
+    unsigned shift = 0;
+    uint8_t byte = 0;
+
+    while (p < end)
+    {
+        byte = *p++;
+        result |= ssize_t(byte & 0x7F) << shift;
+        shift += 7;
+        if ((byte & 0x80) == 0) // clear top bit indicates the last by of the value
+        {
+            break;
+        }
+    }
+
+    if ((shift < (sizeof(result) * 8)) && ((byte & 0x40) != 0))
+    {
+        result |= -((ssize_t)1 << shift);
+    }
+
+    return result;
+}
+
+static bool TryGetPacIsPacPresent(UnixNativeMethodInfo *pNativeMethodInfo, bool *pHasPac)
+{
+    *pHasPac = false;
+
+#if defined(TARGET_APPLE)
+    // PAC-enabled Apple ARM64 methods use DWARF to preserve negate_ra_state;
+    // compact unwind has no PAC state to parse.
+    if ((pNativeMethodInfo->format & UNWIND_ARM64_MODE_MASK) != UNWIND_ARM64_MODE_DWARF)
+    {
+        return true;
+    }
+#endif // TARGET_APPLE
+
+    const uint8_t* p = (const uint8_t*)pNativeMethodInfo->unwind_info;
+    uint32_t fdeLength = *dac_cast<PTR_uint32_t>((uint8_t*)p);
+    const uint8_t* end = p + fdeLength;
+    p += sizeof(uint32_t); // FDE length
+
+    if (*dac_cast<PTR_uint32_t>((uint8_t*)p) == 0)
+        return false;
+
+    p += sizeof(uint32_t); // CIE pointer
+    p += sizeof(uint32_t); // PC start
+    p += sizeof(uint32_t); // function length
+
+    size_t augmentationLength = readULEB(p, end);
+    if ((size_t)(end - p) < augmentationLength)
+        return false;
+    p += augmentationLength;
+
+    bool hasPac = false;
+
+    while (p < end)
+    {
+        uint8_t op = *p++;
+
+        if (op == DW_CFA_AARCH64_negate_ra_state)
+        {
+            hasPac = true;
+            continue;
+        }
+
+        if ((op & 0xC0) == DW_CFA_advance_loc)
+        {
+            continue;
+        }
+
+        if ((op & 0xC0) == DW_CFA_offset)
+        {
+            readULEB(p, end); // offset
+            continue;
+        }
+
+        switch (op)
+        {
+            case DW_CFA_nop:
+                break;
+
+            case DW_CFA_advance_loc1:
+                p += sizeof(uint8_t);
+                break;
+
+            case DW_CFA_advance_loc2:
+                p += sizeof(uint16_t);
+                break;
+
+            case DW_CFA_advance_loc4:
+                p += sizeof(uint32_t);
+                break;
+
+            case DW_CFA_offset_extended:
+                readULEB(p, end); // register
+                readULEB(p, end); // offset
+                break;
+
+            case DW_CFA_offset_extended_sf:
+                readULEB(p, end); // register
+                readSLEB(p, end); // offset
+                break;
+
+            case DW_CFA_def_cfa:
+                readULEB(p, end); // register
+                readULEB(p, end); // offset
+                break;
+
+            case DW_CFA_def_cfa_register:
+                readULEB(p, end); // register
+                break;
+
+            case DW_CFA_def_cfa_offset:
+                readULEB(p, end); // offset
+                break;
+
+            case DW_CFA_def_cfa_sf:
+                readULEB(p, end); // register
+                readSLEB(p, end); // offset
+                break;
+
+            case DW_CFA_def_cfa_offset_sf:
+                readSLEB(p, end); // offset
+                break;
+
+            default:
+                return false;
+        }
+    }
+
+    *pHasPac = hasPac;
+    return true;
+}
+
+#endif // TARGET_ARM64
 
 // Virtually unwind stack to the caller of the context specified by the REGDISPLAY
 bool UnixNativeCodeManager::VirtualUnwind(MethodInfo* pMethodInfo, REGDISPLAY* pRegisterSet)
@@ -109,10 +278,10 @@ bool UnixNativeCodeManager::FindMethodInfo(PTR_VOID        ControlPC,
     if ((unwindBlockFlags & UBF_FUNC_KIND_MASK) != UBF_FUNC_KIND_ROOT)
     {
         // Funclets just refer to the main function's blob
-        pMethodInfo->pMainLSDA = p + *dac_cast<PTR_int32_t>(p);
+        pMethodInfo->pMainLSDA = p + NativePrimitiveDecoder::PeekInt32(p);
         p += sizeof(int32_t);
 
-        pMethodInfo->pMethodStartAddress = dac_cast<PTR_VOID>(procInfo.start_ip - *dac_cast<PTR_int32_t>(p));
+        pMethodInfo->pMethodStartAddress = dac_cast<PTR_VOID>(procInfo.start_ip - NativePrimitiveDecoder::PeekInt32(p));
     }
     else
     {
@@ -176,16 +345,10 @@ uint32_t UnixNativeCodeManager::GetCodeOffset(MethodInfo* pMethodInfo, PTR_VOID 
     return codeOffset;
 }
 
-bool UnixNativeCodeManager::IsSafePoint(PTR_VOID pvAddress)
+bool UnixNativeCodeManager::IsSafePoint(MethodInfo * pMethodInfo, PTR_VOID pvAddress)
 {
-    MethodInfo pMethodInfo;
-    if (!FindMethodInfo(pvAddress, &pMethodInfo))
-    {
-        return false;
-    }
-
     PTR_uint8_t gcInfo;
-    uint32_t codeOffset = GetCodeOffset(&pMethodInfo, pvAddress, &gcInfo);
+    uint32_t codeOffset = GetCodeOffset(pMethodInfo, pvAddress, &gcInfo);
 
     GcInfoDecoder decoder(
         GCInfoToken(gcInfo),
@@ -196,7 +359,7 @@ bool UnixNativeCodeManager::IsSafePoint(PTR_VOID pvAddress)
     if (decoder.IsInterruptible())
         return true;
 
-    if (decoder.IsInterruptibleSafePoint())
+    if (decoder.IsSafePoint())
         return true;
 
     return false;
@@ -213,18 +376,9 @@ void UnixNativeCodeManager::EnumGcRefs(MethodInfo *    pMethodInfo,
 
 #ifdef TARGET_ARM
     // Ensure that code offset doesn't have the Thumb bit set. We need
-    // it to be aligned to instruction start to make the !isActiveStackFrame
-    // branch below work.
+    // it to be aligned to instruction start
     ASSERT(((uintptr_t)codeOffset & 1) == 0);
 #endif
-
-    bool executionAborted = ((UnixNativeMethodInfo*)pMethodInfo)->executionAborted;
-
-    if (!isActiveStackFrame && !executionAborted)
-    {
-        // the reasons for this adjustment are explained in EECodeManager::EnumGcRefs
-        codeOffset--;
-    }
 
     GcInfoDecoder decoder(
         GCInfoToken(gcInfo),
@@ -232,25 +386,8 @@ void UnixNativeCodeManager::EnumGcRefs(MethodInfo *    pMethodInfo,
         codeOffset
     );
 
-    if (isActiveStackFrame)
-    {
-        // CONSIDER: We can optimize this by remembering the need to adjust in IsSafePoint and propagating into here.
-        //           Or, better yet, maybe we should change the decoder to not require this adjustment.
-        //           The scenario that adjustment tries to handle (fallthrough into BB with random liveness)
-        //           does not seem possible.
-        if (!decoder.HasInterruptibleRanges())
-        {
-            decoder = GcInfoDecoder(
-                GCInfoToken(gcInfo),
-                GcInfoDecoderFlags(DECODE_GC_LIFETIMES | DECODE_SECURITY_OBJECT | DECODE_VARARG),
-                codeOffset - 1
-            );
-
-            assert(decoder.IsInterruptibleSafePoint());
-        }
-    }
-
     ICodeManagerFlags flags = (ICodeManagerFlags)0;
+    bool executionAborted = ((UnixNativeMethodInfo*)pMethodInfo)->executionAborted;
     if (executionAborted)
         flags = ICodeManagerFlags::ExecutionAborted;
 
@@ -324,7 +461,7 @@ uintptr_t UnixNativeCodeManager::GetConservativeUpperBoundForOutgoingArgs(Method
         // All common ABIs have outgoing arguments under caller SP (minus slot reserved for return address).
         // There are ABI-specific optimizations that could applied here, but they are not worth the complexity
         // given that this path is used rarely.
-#if defined(TARGET_X86) || defined(TARGET_AMD64)
+#if defined(TARGET_AMD64)
         upperBound = dac_cast<TADDR>(localRegisterSet.GetSP() - sizeof(TADDR));
 #else
         upperBound = dac_cast<TADDR>(localRegisterSet.GetSP());
@@ -388,6 +525,10 @@ bool UnixNativeCodeManager::UnwindStackFrame(MethodInfo *    pMethodInfo,
         return false;
     }
 
+#if defined(TARGET_ARM64)
+    pRegisterSet->SetIP((PCODE)PacStripPtr((void*)pRegisterSet->GetIP()));
+#endif // TARGET_ARM64
+
     return true;
 }
 
@@ -399,7 +540,7 @@ bool UnixNativeCodeManager::IsUnwindable(PTR_VOID pvAddress)
     ASSERT(((uintptr_t)pvAddress & 1) == 0);
 #endif
 
-#if defined(TARGET_ARM64) || defined(TARGET_ARM) || defined(TARGET_LOONGARCH64)
+#if defined(TARGET_ARM64) || defined(TARGET_ARM) || defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
     MethodInfo methodInfo;
     FindMethodInfo(pvAddress, &methodInfo);
     pMethodInfo = &methodInfo;
@@ -443,7 +584,7 @@ bool UnixNativeCodeManager::IsUnwindable(PTR_VOID pvAddress)
 
 // ADD{S}<c>.W FP, SP, #<const>
 // 1111 0x01 000x 1101 0xxx 1011 xxxx xxxx
-#define ADD_W_FP_SP_BITS 0xF10D0B00 
+#define ADD_W_FP_SP_BITS 0xF10D0B00
 #define ADD_W_FP_SP_MASK 0xFBEF8F00
 
 // PUSH<c> <registers>
@@ -525,10 +666,10 @@ static bool IsArmPrologInstruction(uint16_t* pInstr)
 
 #endif
 
+#if defined(TARGET_ARM64) || defined(TARGET_ARM)
 // checks for known prolog instructions generated by ILC and returns
 //  1 - in prolog
-//  0 - not in prolog,
-// -1 - unknown.
+//  0 - not in prolog
 int UnixNativeCodeManager::IsInProlog(MethodInfo * pMethodInfo, PTR_VOID pvAddress)
 {
 #if defined(TARGET_ARM64)
@@ -667,67 +808,11 @@ int UnixNativeCodeManager::IsInProlog(MethodInfo * pMethodInfo, PTR_VOID pvAddre
 
     return 0;
 
-#elif defined(TARGET_LOONGARCH64)
-
-// 0010 1001 11xx xxxx xxxx xxxx xxxx xxxx
-#define ST_BITS 0x29C00000
-#define ST_MASK 0xFFC00000
-
-// addi.d  $fp, $sp, x
-// ori  $fp, $sp, 0
-// 0000 0010 11xx xxxx xxxx xx00 0111 0110
-#define ADDI_FP_SP_BITS 0x02C00076
-#define ADDI_FP_SP_MASK 0xFFC003FF
-
-#define ST_RJ_MASK    0x3E0
-#define ST_RJ_FP      0x2C0
-#define ST_RJ_RA      0x20
-#define ST_RD_MASK    0x1F
-#define ST_RD_SP      0x3
-#define ST_RD_FP      0x16
-
-    UnixNativeMethodInfo * pNativeMethodInfo = (UnixNativeMethodInfo *)pMethodInfo;
-    ASSERT(pNativeMethodInfo != NULL);
-
-    uint32_t* start  = (uint32_t*)pNativeMethodInfo->pMethodStartAddress;
-    bool savedFp = false;
-    bool savedRa = false;
-    bool establishedFp = false;
-
-    for (uint32_t* pInstr = (uint32_t*)start; pInstr < pvAddress && !(savedFp && savedRa && establishedFp); pInstr++)
-    {
-        uint32_t instr = *pInstr;
-
-        if (((instr & ST_MASK) == ST_BITS) &&
-            ((instr & ST_RD_MASK) == ST_RD_SP || (instr & ST_RD_MASK) == ST_RD_FP))
-        {
-            // SP/FP-relative store of pair of registers
-            savedFp |= (instr & ST_RJ_MASK) == ST_RJ_FP;
-            savedRa |= (instr & ST_RJ_MASK) == ST_RJ_RA;
-        }
-        else if ((instr & ADDI_FP_SP_MASK) == ADDI_FP_SP_BITS)
-        {
-            establishedFp = true;
-        }
-        else
-        {
-            // JIT generates other patterns into the prolog that we currently don't
-            // recognize (saving unpaired register, stack pointer adjustments). We
-            // don't need to recognize these patterns unless a compact unwinding code
-            // is generated for them in ILC.
-            // https://github.com/dotnet/runtime/issues/76371
-            return -1;
-        }
-    }
-
-    return savedFp && savedRa && establishedFp ? 0 : 1;
-
 #else
-
-    return -1;
-
+#error Unsupported architecture
 #endif
 }
+#endif
 
 // when stopped in an epilogue, returns the count of remaining stack-consuming instructions
 // otherwise returns
@@ -758,7 +843,7 @@ int UnixNativeCodeManager::TrailingEpilogueInstructionsCount(MethodInfo * pMetho
     // For details see similar code in OOPStackUnwinderAMD64::UnwindEpilogue
     //
     //
-    //    
+    //
     // A canonical epilogue sequence consists of the following operations:
     //
     // 1. Optional cleanup of fixed and dynamic stack allocations, which is
@@ -883,7 +968,7 @@ int UnixNativeCodeManager::TrailingEpilogueInstructionsCount(MethodInfo * pMetho
             bool result = UnwindHelpers::GetUnwindProcInfo(PINSTRToPCODE((TADDR)pvAddress), m_UnwindInfoSections, &procInfo);
             ASSERT(result);
 
-            if (branchTarget < procInfo.start_ip || branchTarget >= procInfo.end_ip)
+            if (branchTarget <= procInfo.start_ip || branchTarget >= procInfo.end_ip)
             {
                 return trailingEpilogueInstructions;
             }
@@ -925,6 +1010,9 @@ int UnixNativeCodeManager::TrailingEpilogueInstructionsCount(MethodInfo * pMetho
 
 #elif defined(TARGET_ARM64)
 
+#define AUTIASP_INSTR 0xD50323BF
+#define AUTIBSP_INSTR 0xD50323FF
+
 // ldr with unsigned immediate
 // 1x11 1001 x1xx xxxx xxxx xxxx xxxx xxxx
 #define LDR_BITS1 0xB9400000
@@ -962,7 +1050,7 @@ int UnixNativeCodeManager::TrailingEpilogueInstructionsCount(MethodInfo * pMetho
 
     // Since we stop on branches, the search is roughly limited by the containing basic block.
     // We typically examine just 1-5 instructions and in rare cases up to 30.
-    // 
+    //
     // TODO: we can also limit the search by the longest possible epilogue length, but
     // we must be sure the longest length considers all possibilities,
     // which is somewhat nontrivial to derive/prove.
@@ -970,12 +1058,17 @@ int UnixNativeCodeManager::TrailingEpilogueInstructionsCount(MethodInfo * pMetho
     for (uint32_t* pInstr = (uint32_t*)pvAddress - 1; pInstr > start; pInstr--)
     {
         uint32_t instr = *pInstr;
-    
+
         // check for Branches, Exception Generating and System instruction group.
         // If we see such instruction before seeing FP or LR restored, we are not in an epilog.
         // Note: this includes RET, BRK, branches, calls, tailcalls, fences, etc...
         if ((instr & BEGS_MASK) == BEGS_BITS)
         {
+            // Scan past authentication instructions to find the FP/LR restore.
+            if (instr == AUTIASP_INSTR || instr == AUTIBSP_INSTR)
+            {
+                continue;
+            }
             // not in an epilogue
             break;
         }
@@ -1100,10 +1193,15 @@ int UnixNativeCodeManager::TrailingEpilogueInstructionsCount(MethodInfo * pMetho
 
 #elif defined(TARGET_LOONGARCH64)
 
+// addi.d $sp, $sp, x
+// 0000 0010 11xx xxxx xxxx xx00 0110 0011
+#define ADDI_D_SP_SP_BITS 0x02C00063
+#define ADDI_D_SP_SP_MASK 0xFFC003FF
+
 // ld.d
 // 0010 1000 11xx xxxx xxxx xxxx xxxx xxxx
-#define LD_BITS 0xB9400000
-#define LD_MASK 0xBF400000
+#define LD_BITS 0x28C00000
+#define LD_MASK 0xFFC00000
 
 // ldx.d with register offset
 // 0011 1000 0000 1100 0xxx xxxx xxxx xxxx
@@ -1140,15 +1238,78 @@ int UnixNativeCodeManager::TrailingEpilogueInstructionsCount(MethodInfo * pMetho
             break;
         }
 
-        // check for restoring FP or RA with ld.d or ldx.d
-        int operand = (instr >> 5) & 0x1f;
-        if (operand == 22 || operand == 1)
+        // check for restoring FP or RA with ld.d
+        if ((instr & LD_MASK) == LD_BITS)
         {
-            if ((instr & LD_MASK) == LD_BITS ||
-                (instr & LDX_MASK) == LDX_BITS)
+            int rd = (instr & 0x1f);
+            if (rd == 22 || rd == 1)
             {
                 return -1;
             }
+        }
+
+        // Check for adjusting stack pointer
+        if ((instr & ADDI_D_SP_SP_MASK) == ADDI_D_SP_SP_BITS)
+        {
+            return -1;
+        }
+    }
+
+#elif defined(TARGET_RISCV64)
+
+// addi sp, sp, x
+#define ADD_SP_SP_BITS 0x00010113
+#define ADD_SP_SP_MASK 0x000FFFFF
+
+// Load with register offset
+// LD with register offset
+#define LD_BITS 0x00000003
+#define LD_MASK 0x0000007F
+
+// Branches
+// BEQ, BNE, etc.
+#define BEGS_BITS 0x00000063
+#define BEGS_MASK 0x0000007F
+
+    UnixNativeMethodInfo * pNativeMethodInfo = (UnixNativeMethodInfo *)pMethodInfo;
+    ASSERT(pNativeMethodInfo != NULL);
+
+    uint32_t* start  = (uint32_t*)pNativeMethodInfo->pMethodStartAddress;
+
+    // Since we stop on branches, the search is roughly limited by the containing basic block.
+    // We typically examine just 1-5 instructions and in rare cases up to 30.
+    //
+    // TODO: we can also limit the search by the longest possible epilogue length, but
+    // we must be sure the longest length considers all possibilities,
+    // which is somewhat nontrivial to derive/prove.
+    // It does not seem urgent, but it could be nice to have a constant upper bound.
+    for (uint32_t* pInstr = (uint32_t*)pvAddress - 1; pInstr > start; pInstr--)
+    {
+        uint32_t instr = *pInstr;
+
+        // Check for branches, jumps, or system calls.
+        // If we see such instructions before registers are restored, we are not in an epilogue.
+        // Note: this includes RET, branches, jumps, and system calls.
+        if ((instr & BEGS_MASK) == BEGS_BITS)
+        {
+            // not in an epilogue
+            break;
+        }
+
+        // Check for restoring registers (FP or RA) with `ld`
+        if ((instr & LD_MASK) == LD_BITS)  // Match `ld` instruction
+        {
+            int rd = (instr >> 7) & 0x1F;  // Extract the destination register
+            if (rd == 8 || rd == 1)  // Check for FP (x8) or RA (x1)
+            {
+                return -1;
+            }
+        }
+
+        // Check for adjusting stack pointer
+        if ((instr & ADD_SP_SP_MASK) == ADD_SP_SP_BITS)
+        {
+            return -1;
         }
     }
 
@@ -1157,20 +1318,13 @@ int UnixNativeCodeManager::TrailingEpilogueInstructionsCount(MethodInfo * pMetho
     return 0;
 }
 
-// Convert the return kind that was encoded by RyuJIT to the
-// enum used by the runtime.
-GCRefKind GetGcRefKind(ReturnKind returnKind)
-{
-    ASSERT((returnKind >= RT_Scalar) && (returnKind <= RT_ByRef_ByRef));
-
-    return (GCRefKind)returnKind;
-}
-
 bool UnixNativeCodeManager::GetReturnAddressHijackInfo(MethodInfo *    pMethodInfo,
                                                        REGDISPLAY *    pRegisterSet,       // in
                                                        PTR_PTR_VOID *  ppvRetAddrLocation, // out
-                                                       GCRefKind *     pRetValueKind)      // out
+                                                       uintptr_t *     pSpForArm64PacSign) // out
 {
+    *pSpForArm64PacSign = 0;
+
     UnixNativeMethodInfo* pNativeMethodInfo = (UnixNativeMethodInfo*)pMethodInfo;
 
     PTR_uint8_t p = pNativeMethodInfo->pLSDA;
@@ -1186,21 +1340,6 @@ bool UnixNativeCodeManager::GetReturnAddressHijackInfo(MethodInfo *    pMethodIn
     if ((unwindBlockFlags & UBF_FUNC_REVERSE_PINVOKE) != 0)
         return false;
 
-    if ((unwindBlockFlags & UBF_FUNC_HAS_ASSOCIATED_DATA) != 0)
-        p += sizeof(int32_t);
-
-    if ((unwindBlockFlags & UBF_FUNC_HAS_EHINFO) != 0)
-        p += sizeof(int32_t);
-
-    // Decode the GC info for the current method to determine its return type
-    GcInfoDecoderFlags flags = DECODE_RETURN_KIND;
-#if defined(TARGET_ARM) || defined(TARGET_ARM64) || defined(TARGET_LOONGARCH64)
-    flags = (GcInfoDecoderFlags)(flags | DECODE_HAS_TAILCALLS);
-#endif // TARGET_ARM || TARGET_ARM64 || TARGET_LOONGARCH64
-
-    GcInfoDecoder decoder(GCInfoToken(p), flags);
-    *pRetValueKind = GetGcRefKind(decoder.GetReturnKind());
-
 #if defined(TARGET_ARM)
     // Ensure that PC doesn't have the Thumb bit set. Prolog and epilog
     // checks depend on it.
@@ -1213,7 +1352,8 @@ bool UnixNativeCodeManager::GetReturnAddressHijackInfo(MethodInfo *    pMethodIn
         // can't figure, possibly a breakpoint instruction
         return false;
     }
-    else if (epilogueInstructions > 0)
+
+    if (epilogueInstructions > 0)
     {
         *ppvRetAddrLocation = (PTR_PTR_VOID)(pRegisterSet->GetSP() + (sizeof(TADDR) * (epilogueInstructions - 1)));
         return true;
@@ -1238,7 +1378,6 @@ bool UnixNativeCodeManager::GetReturnAddressHijackInfo(MethodInfo *    pMethodIn
     // Unwind the current method context to the caller's context to get its stack pointer
     // and obtain the location of the return address on the stack
 #if defined(TARGET_AMD64)
-
     if (!VirtualUnwind(pMethodInfo, pRegisterSet))
     {
         return false;
@@ -1247,8 +1386,16 @@ bool UnixNativeCodeManager::GetReturnAddressHijackInfo(MethodInfo *    pMethodIn
     *ppvRetAddrLocation = (PTR_PTR_VOID)(pRegisterSet->GetSP() - sizeof(TADDR));
     return true;
 
-#elif defined(TARGET_ARM64) || defined(TARGET_ARM)
+#elif defined(TARGET_ARM64) || defined(TARGET_ARM) || defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
+    if ((unwindBlockFlags & UBF_FUNC_HAS_ASSOCIATED_DATA) != 0)
+        p += sizeof(int32_t);
 
+    if ((unwindBlockFlags & UBF_FUNC_HAS_EHINFO) != 0)
+        p += sizeof(int32_t);
+
+    // Decode the GC info for the current method to determine if there are tailcalls
+    GcInfoDecoderFlags flags = DECODE_HAS_TAILCALLS;
+    GcInfoDecoder decoder(GCInfoToken(p), flags);
     if (decoder.HasTailCalls())
     {
         // Do not hijack functions that have tail calls, since there are two problems:
@@ -1263,58 +1410,39 @@ bool UnixNativeCodeManager::GetReturnAddressHijackInfo(MethodInfo *    pMethodIn
         return false;
     }
 
-    PTR_uintptr_t pLR = pRegisterSet->pLR;
+#if defined(TARGET_ARM64)
+    bool hasPac;
+    if (!TryGetPacIsPacPresent(pNativeMethodInfo, &hasPac))
+    {
+        return false;
+    }
+#endif
+
+    PTR_uintptr_t oldLocation = pRegisterSet->GetReturnAddressRegisterLocation();
     if (!VirtualUnwind(pMethodInfo, pRegisterSet))
     {
         return false;
     }
 
-    if (pRegisterSet->pLR == pLR)
+    if (pRegisterSet->GetReturnAddressRegisterLocation() == oldLocation)
     {
         // This is the case when we are either:
         //
-        // 1) In a leaf method that does not push LR on stack, OR
-        // 2) In the prolog/epilog of a non-leaf method that has not yet pushed LR on stack
-        //    or has LR already popped off.
+        // 1) In a leaf method that does not push return address register on stack, OR
+        // 2) In the prolog/epilog of a non-leaf method that has not yet pushed return address register on stack
+        //    or has return address register already popped off.
         return false;
     }
 
-    *ppvRetAddrLocation = (PTR_PTR_VOID)pRegisterSet->pLR;
-    return true;
-
-#elif defined(TARGET_LOONGARCH64)
-
-    if (decoder.HasTailCalls())
+#if defined(TARGET_ARM64)
+    if (hasPac)
     {
-        // Do not hijack functions that have tail calls, since there are two problems:
-        // 1. When a function that tail calls another one is hijacked, the RA may be
-        //    stored at a different location in the stack frame of the tail call target.
-        //    So just by performing tail call, the hijacked location becomes invalid and
-        //    unhijacking would corrupt stack by writing to that location.
-        // 2. There is a small window after the caller pops RA from the stack in its
-        //    epilog and before the tail called function pushes RA in its prolog when
-        //    the hijacked return address would not be not on the stack and so we would
-        //    not be able to unhijack.
-        return false;
+        // Unwinding recovers the entry SP, which NativeAOT used to sign LR.
+        *pSpForArm64PacSign = pRegisterSet->GetSP();
     }
+#endif
 
-    PTR_uintptr_t pRA = pRegisterSet->pRA;
-    if (!VirtualUnwind(pMethodInfo, pRegisterSet))
-    {
-        return false;
-    }
-
-    if (pRegisterSet->pRA == pRA)
-    {
-        // This is the case when we are either:
-        //
-        // 1) In a leaf method that does not push RA on stack, OR
-        // 2) In the prolog/epilog of a non-leaf method that has not yet pushed RA on stack
-        //    or has RA already popped off.
-        return false;
-    }
-
-    *ppvRetAddrLocation = (PTR_PTR_VOID)pRegisterSet->pRA;
+    *ppvRetAddrLocation = (PTR_PTR_VOID)pRegisterSet->GetReturnAddressRegisterLocation();
     return true;
 #else
     return false;
@@ -1374,9 +1502,9 @@ bool UnixNativeCodeManager::EHEnumInit(MethodInfo * pMethodInfo, PTR_VOID * pMet
     *pMethodStartAddress = pNativeMethodInfo->pMethodStartAddress;
 
     pEnumState->pMethodStartAddress = dac_cast<PTR_uint8_t>(pNativeMethodInfo->pMethodStartAddress);
-    pEnumState->pEHInfo = dac_cast<PTR_uint8_t>(p + *dac_cast<PTR_int32_t>(p));
+    pEnumState->pEHInfo = dac_cast<PTR_uint8_t>(p + NativePrimitiveDecoder::PeekInt32(p));
     pEnumState->uClause = 0;
-    pEnumState->nClauses = VarInt::ReadUnsigned(pEnumState->pEHInfo);
+    pEnumState->nClauses = NativePrimitiveDecoder::ReadUnsigned(pEnumState->pEHInfo);
 
     return true;
 }
@@ -1394,9 +1522,9 @@ bool UnixNativeCodeManager::EHEnumNext(EHEnumState * pEHEnumState, EHClause * pE
 
     pEnumState->uClause++;
 
-    pEHClauseOut->m_tryStartOffset = VarInt::ReadUnsigned(pEnumState->pEHInfo);
+    pEHClauseOut->m_tryStartOffset = NativePrimitiveDecoder::ReadUnsigned(pEnumState->pEHInfo);
 
-    uint32_t tryEndDeltaAndClauseKind = VarInt::ReadUnsigned(pEnumState->pEHInfo);
+    uint32_t tryEndDeltaAndClauseKind = NativePrimitiveDecoder::ReadUnsigned(pEnumState->pEHInfo);
     pEHClauseOut->m_clauseKind = (EHClauseKind)(tryEndDeltaAndClauseKind & 0x3);
     pEHClauseOut->m_tryEndOffset = pEHClauseOut->m_tryStartOffset + (tryEndDeltaAndClauseKind >> 2);
 
@@ -1412,23 +1540,23 @@ bool UnixNativeCodeManager::EHEnumNext(EHEnumState * pEHEnumState, EHClause * pE
     switch (pEHClauseOut->m_clauseKind)
     {
     case EH_CLAUSE_TYPED:
-        pEHClauseOut->m_handlerAddress = dac_cast<uint8_t*>(PINSTRToPCODE(dac_cast<TADDR>(pEnumState->pMethodStartAddress))) + VarInt::ReadUnsigned(pEnumState->pEHInfo);
+        pEHClauseOut->m_handlerAddress = dac_cast<uint8_t*>(PINSTRToPCODE(dac_cast<TADDR>(pEnumState->pMethodStartAddress))) + NativePrimitiveDecoder::ReadUnsigned(pEnumState->pEHInfo);
 
         // Read target type
         {
             // @TODO: Compress EHInfo using type table index scheme
             // https://github.com/dotnet/corert/issues/972
-            int32_t typeRelAddr = *((PTR_int32_t&)pEnumState->pEHInfo);
-            pEHClauseOut->m_pTargetType = dac_cast<PTR_VOID>(pEnumState->pEHInfo + typeRelAddr);
-            pEnumState->pEHInfo += 4;
+            uint8_t* pBase = pEnumState->pEHInfo;
+            int32_t typeRelAddr = NativePrimitiveDecoder::ReadInt32(pEnumState->pEHInfo);
+            pEHClauseOut->m_pTargetType = dac_cast<PTR_VOID>(pBase + typeRelAddr);
         }
         break;
     case EH_CLAUSE_FAULT:
-        pEHClauseOut->m_handlerAddress = dac_cast<uint8_t*>(PINSTRToPCODE(dac_cast<TADDR>(pEnumState->pMethodStartAddress))) + VarInt::ReadUnsigned(pEnumState->pEHInfo);
+        pEHClauseOut->m_handlerAddress = dac_cast<uint8_t*>(PINSTRToPCODE(dac_cast<TADDR>(pEnumState->pMethodStartAddress))) + NativePrimitiveDecoder::ReadUnsigned(pEnumState->pEHInfo);
         break;
     case EH_CLAUSE_FILTER:
-        pEHClauseOut->m_handlerAddress = dac_cast<uint8_t*>(PINSTRToPCODE(dac_cast<TADDR>(pEnumState->pMethodStartAddress))) + VarInt::ReadUnsigned(pEnumState->pEHInfo);
-        pEHClauseOut->m_filterAddress = dac_cast<uint8_t*>(PINSTRToPCODE(dac_cast<TADDR>(pEnumState->pMethodStartAddress))) + VarInt::ReadUnsigned(pEnumState->pEHInfo);
+        pEHClauseOut->m_handlerAddress = dac_cast<uint8_t*>(PINSTRToPCODE(dac_cast<TADDR>(pEnumState->pMethodStartAddress))) + NativePrimitiveDecoder::ReadUnsigned(pEnumState->pEHInfo);
+        pEHClauseOut->m_filterAddress = dac_cast<uint8_t*>(PINSTRToPCODE(dac_cast<TADDR>(pEnumState->pMethodStartAddress))) + NativePrimitiveDecoder::ReadUnsigned(pEnumState->pEHInfo);
         break;
     default:
         UNREACHABLE_MSG("unexpected EHClauseKind");
@@ -1476,7 +1604,7 @@ PTR_VOID UnixNativeCodeManager::GetAssociatedData(PTR_VOID ControlPC)
     if ((unwindBlockFlags & UBF_FUNC_HAS_ASSOCIATED_DATA) == 0)
         return NULL;
 
-    return dac_cast<PTR_VOID>(p + *dac_cast<PTR_int32_t>(p));
+    return dac_cast<PTR_VOID>(p + NativePrimitiveDecoder::PeekInt32(p));
 }
 
 extern "C" void RegisterCodeManager(ICodeManager * pCodeManager, PTR_VOID pvStartRange, uint32_t cbRange);
@@ -1503,6 +1631,8 @@ bool RhRegisterOSModule(void * pModule,
     }
 
     pUnixNativeCodeManager.SuppressRelease();
+
+    ETW::LoaderLog::ModuleLoad(pModule);
 
     return true;
 }

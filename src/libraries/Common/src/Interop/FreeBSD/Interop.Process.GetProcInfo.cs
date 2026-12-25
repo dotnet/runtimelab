@@ -3,13 +3,12 @@
 
 using System;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-
-#pragma warning disable CA1823 // analyzer incorrectly flags fixed buffer length const (https://github.com/dotnet/roslyn/issues/37593)
 
 internal static partial class Interop
 {
-    internal static partial class Process
+    internal static partial class FreeBSDProcess
     {
         // Constants from sys/user.h
         private const int TDNAMLEN = 16;
@@ -34,9 +33,9 @@ internal static partial class Interop
 
         // From sys/_sigset.h
         [StructLayout(LayoutKind.Sequential)]
-        internal unsafe struct @sigset_t
+        internal struct @sigset_t
         {
-            private fixed int bits[4];
+            private InlineArray4<int> bits;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -87,18 +86,18 @@ internal static partial class Interop
 
         // From  sys/user.h
         [StructLayout(LayoutKind.Sequential)]
-        public unsafe struct @kinfo_proc
+        public struct @kinfo_proc
         {
             public int ki_structsize;                   /* size of this structure */
             private int ki_layout;                      /* reserved: layout identifier */
-            private void* ki_args;                      /* address of command arguments */
-            private void* ki_paddr;                     /* address of proc */
-            private void* ki_addr;                      /* kernel virtual addr of u-area */
-            private vnode* ki_tracep;                   /* pointer to trace file */
-            private vnode* ki_textvp;                   /* pointer to executable file */
-            private void* ki_fd;                        /* pointer to open file info */
-            private void* ki_vmspace;                   /* pointer to kernel vmspace struct */
-            private void* ki_wchan;                     /* sleep address */
+            private unsafe void* ki_args;                      /* address of command arguments */
+            private unsafe void* ki_paddr;                     /* address of proc */
+            private unsafe void* ki_addr;                      /* kernel virtual addr of u-area */
+            private unsafe vnode* ki_tracep;                   /* pointer to trace file */
+            private unsafe vnode* ki_textvp;                   /* pointer to executable file */
+            private unsafe void* ki_fd;                        /* pointer to open file info */
+            private unsafe void* ki_vmspace;                   /* pointer to kernel vmspace struct */
+            private unsafe void* ki_wchan;                     /* sleep address */
             public int ki_pid;                          /* Process identifier */
             public int ki_ppid;                         /* parent process id */
             private int ki_pgid;                        /* process group id */
@@ -119,7 +118,7 @@ internal static partial class Interop
             private gid_t ki_svgid;                     /* Saved effective group id */
             private short ki_ngroups;                   /* number of groups */
             private short ki_spare_short2;              /* unused (just here for alignment) */
-            private fixed uint ki_groups[KI_NGROUPS];   /* groups */
+            private GroupsBuffer ki_groups;   /* groups */
             public ulong ki_size;                       /* virtual size */
             public long ki_rssize;                      /* current resident set size in pages */
             private long ki_swrss;                      /* resident set size before last swap */
@@ -140,20 +139,20 @@ internal static partial class Interop
             private long ki_kiflag;                     /* KI_* flags (below) */
             private int ki_traceflag;                   /* Kernel trace points */
             private byte ki_stat;                       /* S* process status */
-            public byte ki_nice;                        /* Process "nice" value */
+            public sbyte ki_nice;                       /* Process "nice" value */
             private byte ki_lock;                       /* Process lock (prevent swap) count */
             private byte ki_rqindex;                    /* Run queue index */
             private byte ki_oncpu_old;                  /* Which cpu we are on (legacy) */
             private byte ki_lastcpu_old;                /* Last cpu we were on (legacy) */
-            public fixed byte ki_tdname[TDNAMLEN + 1];    /* thread name */
-            private fixed byte ki_wmesg[WMESGLEN + 1];    /* wchan message */
-            private fixed byte ki_login[LOGNAMELEN + 1];  /* setlogin name */
-            private fixed byte ki_lockname[LOCKNAMELEN + 1]; /* lock name */
-            public fixed byte ki_comm[COMMLEN + 1];       /* command name */
-            private fixed byte ki_emul[KI_EMULNAMELEN + 1]; /* emulation name */
-            private fixed byte ki_loginclass[LOGINCLASSLEN + 1]; /* login class */
-            private fixed byte ki_sparestrings[50];     /* spare string space */
-            private fixed int ki_spareints[KI_NSPARE_INT]; /* spare room for growth */
+            public TdNameBuffer ki_tdname;              /* thread name */
+            private WmesgBuffer ki_wmesg;    /* wchan message */
+            private LoginBuffer ki_login;  /* setlogin name */
+            private LocknameBuffer ki_lockname; /* lock name */
+            public CommBuffer ki_comm;                  /* command name */
+            private EmulNameBuffer ki_emul; /* emulation name */
+            private LoginClassBuffer ki_loginclass; /* login class */
+            private SpareStringsBuffer ki_sparestrings;     /* spare string space */
+            private SpareIntsBuffer ki_spareints; /* spare room for growth */
             private int ki_oncpu;                       /* Which cpu we are on */
             private int ki_lastcpu;                     /* Last cpu we were on */
             private int ki_tracer;                      /* Pid of tracing process */
@@ -163,17 +162,95 @@ internal static partial class Interop
             private int ki_jid;                         /* Process jail ID */
             public int ki_numthreads;                   /* XXXKSE number of threads in total */
             public int ki_tid;                          /* XXXKSE thread id */
-            private fixed byte ki_pri[4];               /* process priority */
+            private PriBuffer ki_pri;               /* process priority */
             public rusage ki_rusage;                    /* process rusage statistics */
             /* XXX - most fields in ki_rusage_ch are not (yet) filled in */
             private rusage ki_rusage_ch;                /* rusage of children processes */
-            private void* ki_pcb;                       /* kernel virtual addr of pcb */
-            private void* ki_kstack;                    /* kernel virtual addr of stack */
-            private void* ki_udata;                     /* User convenience pointer */
-            public void* ki_tdaddr;                     /* address of thread */
+            private unsafe void* ki_pcb;                       /* kernel virtual addr of pcb */
+            private unsafe void* ki_kstack;                    /* kernel virtual addr of stack */
+            private unsafe void* ki_udata;                     /* User convenience pointer */
+            public unsafe void* ki_tdaddr;                     /* address of thread */
 
-            private fixed long ki_spareptrs[KI_NSPARE_PTR];     /* spare room for growth */
-            private fixed long ki_sparelongs[KI_NSPARE_LONG];   /* spare room for growth */
+            private SparePtrsBuffer ki_spareptrs;     /* spare room for growth */
+            private SpareLongsBuffer ki_sparelongs;   /* spare room for growth */
+
+            [InlineArray(KI_NGROUPS)]
+            private struct GroupsBuffer
+            {
+                private uint _element0;
+            }
+
+            [InlineArray(TDNAMLEN + 1)]
+            internal struct TdNameBuffer
+            {
+                private byte _element0;
+            }
+
+            [InlineArray(COMMLEN + 1)]
+            internal struct CommBuffer
+            {
+                private byte _element0;
+            }
+
+            [InlineArray(WMESGLEN + 1)]
+            private struct WmesgBuffer
+            {
+                private byte _element0;
+            }
+
+            [InlineArray(LOCKNAMELEN + 1)]
+            private struct LocknameBuffer
+            {
+                private byte _element0;
+            }
+
+            [InlineArray(KI_NSPARE_INT)]
+            private struct SpareIntsBuffer
+            {
+                private int _element0;
+            }
+
+            [InlineArray(4)]
+            private struct PriBuffer
+            {
+                private byte _element0;
+            }
+
+            [InlineArray(KI_NSPARE_PTR)]
+            private struct SparePtrsBuffer
+            {
+                private long _element0;
+            }
+
+            [InlineArray(KI_NSPARE_LONG)]
+            private struct SpareLongsBuffer
+            {
+                private long _element0;
+            }
+
+            [InlineArray(LOGNAMELEN + 1)]
+            private struct LoginBuffer
+            {
+                private byte _element0;
+            }
+
+            [InlineArray(KI_EMULNAMELEN + 1)]
+            private struct EmulNameBuffer
+            {
+                private byte _element0;
+            }
+
+            [InlineArray(LOGINCLASSLEN + 1)]
+            private struct LoginClassBuffer
+            {
+                private byte _element0;
+            }
+
+            [InlineArray(50)]
+            private struct SpareStringsBuffer
+            {
+                private byte _element0;
+            }
             private long ki_sflag;                              /* PS_* flags */
             private long ki_tdflags;                            /* XXXKSE kthread flag */
         }
@@ -184,21 +261,30 @@ internal static partial class Interop
         /// <param name="pid">The PID of the process. If PID is 0, this will return all processes</param>
         /// <param name="threads">Whether to include thread information.</param>
         /// <param name="count">The number of kinfo_proc entries returned.</param>
-        public static unsafe kinfo_proc* GetProcInfo(int pid, bool threads, out int count)
+        /// <param name="allowMissingProcess">Whether to return no entries if the specified process no longer exists.</param>
+        public static unsafe kinfo_proc* GetProcInfo(int pid, bool threads, out int count, bool allowMissingProcess = false)
         {
             ReadOnlySpan<int> sysctlName = pid == 0 ?
                 [CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0] : // get all processes
                 [CTL_KERN, KERN_PROC, KERN_PROC_PID | (threads ? KERN_PROC_INC_THREAD : 0), pid]; // get specific process, possibly with threads
 
             byte* pBuffer = null;
-            int bytesLength = 0;
-            Interop.Sys.Sysctl(sysctlName, ref pBuffer, ref bytesLength);
+            uint bytesLength = 0;
+            // SAFETY: To be audited
+            unsafe
+            {
+                Interop.Sys.Sysctl(sysctlName, ref pBuffer, ref bytesLength, allowMissingProcess: pid != 0 && allowMissingProcess);
+            }
 
             kinfo_proc* kinfo = (kinfo_proc*)pBuffer;
 
-            Debug.Assert(kinfo->ki_structsize == sizeof(kinfo_proc));
+            // SAFETY: To be audited
+            unsafe
+            {
+                Debug.Assert(bytesLength == 0 || kinfo->ki_structsize == sizeof(kinfo_proc));
+            }
 
-            count = (int)bytesLength / sizeof(kinfo_proc);
+            count = (int)(bytesLength / sizeof(kinfo_proc));
 
             // Buffer ownership transferred to the caller
             return kinfo;

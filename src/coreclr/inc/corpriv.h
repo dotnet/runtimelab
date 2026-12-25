@@ -7,34 +7,24 @@
 
 #ifndef _CORPRIV_H_
 #define _CORPRIV_H_
-#if _MSC_VER >= 1000
-#pragma once
-#endif // _MSC_VER >= 1000
 
-// %%Includes: ---------------------------------------------------------------
-// avoid taking DLL import hit on intra-DLL calls
-#define NODLLIMPORT
 #include <daccess.h>
 #include "cor.h"
 #include "corimage.h"
 #include "metadata.h"
-#include <sstring.h>
-//
 
-interface IAssemblyName;
+// Creation function to get IMetaDataDispenser(Ex) interface.
+STDAPI CreateMetaDataDispenser(
+    REFIID riid,
+    void ** pMetaDataDispenserOut);
 
-class UTSemReadWrite;
-
-// Helper function to get a pointer to the Dispenser interface.
-STDAPI MetaDataGetDispenser(            // Return HRESULT
-    REFCLSID    rclsid,                 // The class to desired.
-    REFIID      riid,                   // Interface wanted on class factory.
-    LPVOID FAR  *ppv);                  // Return interface pointer here.
-
-BOOL RuntimeFileNotFound(HRESULT hr);
+#ifdef FEATURE_ISYM_READER
+// Helper function to get a do-nothing IMetaDataImport2 instance for DIA.
+IMetaDataImport2* GetNoopMetaDataImport2();
+#endif // FEATURE_ISYM_READER
 
 // Helper function to get an Internal interface with an in-memory metadata section
-STDAPI  GetMetaDataInternalInterface(
+STDAPI  GetMDInternalInterface(
     LPVOID      pData,                  // [IN] in memory metadata section
     ULONG       cbData,                 // [IN] size of the metadata section
     DWORD       flags,                  // [IN] CorOpenFlags
@@ -42,13 +32,13 @@ STDAPI  GetMetaDataInternalInterface(
     void        **ppv);                 // [OUT] returned interface
 
 // Helper function to get an internal scopeless interface given a scope.
-STDAPI  GetMetaDataInternalInterfaceFromPublic(
+STDAPI  GetMDInternalInterfaceFromPublic(
     IUnknown    *pv,                    // [IN] Given interface
     REFIID      riid,                   // [IN] desired interface
     void        **ppv);                 // [OUT] returned interface
 
 // Helper function to get an internal scopeless interface given a scope.
-STDAPI  GetMetaDataPublicInterfaceFromInternal(
+STDAPI  GetMDPublicInterfaceFromInternal(
     void        *pv,                    // [IN] Given interface
     REFIID      riid,                   // [IN] desired interface
     void        **ppv);                 // [OUT] returned interface
@@ -60,16 +50,12 @@ STDAPI ConvertMDInternalImport(         // S_OK or error.
     IMDInternalImport *pIMD,            // [IN] The metadata to be updated.
     IMDInternalImport **ppIMD);         // [OUT] Put RW interface here.
 
-STDAPI GetAssemblyMDInternalImport(     // Return code.
-    LPCWSTR     szFileName,             // [IN] The scope to open.
-    REFIID      riid,                   // [IN] The interface desired.
-    IUnknown    **ppIUnk);              // [OUT] Return interface on success.
-
-STDAPI GetAssemblyMDInternalImportByStream( // Return code.
-    IStream     *pIStream,              // [IN] The IStream for the file
-    UINT64      AssemblyId,             // [IN] Unique Id for the assembly
-    REFIID      riid,                   // [IN] The interface desired.
-    IUnknown    **ppIUnk);              // [OUT] Return interface on success.
+// Update an existing metadata importer with a buffer
+STDAPI MDReOpenMetaDataWithMemory(
+    void        *pImport,               // [IN] Given scope. public interfaces
+    LPCVOID     pData,                  // [in] Location of scope data.
+    ULONG       cbData,                 // [in] Size of the data pointed to by pData.
+    DWORD       dwReOpenFlags);         // [in] ReOpen flags
 
 
 enum MDInternalImportFlags
@@ -80,36 +66,6 @@ enum MDInternalImportFlags
     // unused                           = 4,
     MDInternalImport_OnlyLookInCache    =0x20, // Only look in the cache. (If the cache does not have the image already loaded, return NULL)
 };  // enum MDInternalImportFlags
-
-
-
-STDAPI GetAssemblyMDInternalImportEx(     // Return code.
-    LPCWSTR     szFileName,             // [IN] The scope to open.
-    REFIID      riid,                   // [IN] The interface desired.
-    MDInternalImportFlags flags,        // [in] Flags to control opening the assembly
-    IUnknown    **ppIUnk,               // [OUT] Return interface on success.
-    HANDLE      hFile = INVALID_HANDLE_VALUE);
-
-STDAPI GetAssemblyMDInternalImportByStreamEx( // Return code.
-    IStream     *pIStream,              // [IN] The IStream for the file
-    UINT64      AssemblyId,             // [IN] Unique Id for the assembly
-    REFIID      riid,                   // [IN] The interface desired.
-    MDInternalImportFlags flags,        // [in] Flags to control opening the assembly
-    IUnknown    **ppIUnk);              // [OUT] Return interface on success.
-
-
-// Returns part of the "Zap string" which describes the properties of a native image
-
-__success(SUCCEEDED(return))
-STDAPI GetNativeImageDescription(
-    _In_z_ LPCWSTR wzCustomString,                     // [IN] Custom string of the native image
-    DWORD dwConfigMask,                         // [IN] Config mask of the native image
-    _Out_writes_to_opt_(*pdwLength,*pdwLength) LPWSTR pwzZapInfo,// [OUT] The description string. Can be NULL to find the size of buffer to allocate
-    LPDWORD pdwLength);                         // [IN/OUT] Length of the pwzZapInfo buffer on IN.
-                                                //          Number of WCHARs (including termintating NULL) on OUT
-
-
-class CQuickBytes;
 
 
 // predefined constant for parent token for global functions
@@ -155,58 +111,10 @@ DECLARE_INTERFACE_(IMetaDataHelper, IUnknown)
 
     STDMETHOD_(IUnknown *, GetCachedInternalInterface)(BOOL fWithLock) PURE;    // S_OK or error
     STDMETHOD(SetCachedInternalInterface)(IUnknown * pUnk) PURE;    // S_OK or error
-    STDMETHOD_(UTSemReadWrite*, GetReaderWriterLock)() PURE;   // return the reader writer lock
-    STDMETHOD(SetReaderWriterLock)(UTSemReadWrite * pSem) PURE;
+    STDMETHOD_(minipal_rwlock*, GetReaderWriterLock)() PURE;   // return the reader writer lock
+    STDMETHOD(SetReaderWriterLock)(minipal_rwlock * pLock) PURE;
 };  // IMetaDataHelper
 
-
-EXTERN_GUID(IID_IMetaDataEmitHelper, 0x5c240ae4, 0x1e09, 0x11d3, 0x94, 0x24, 0x0, 0x0, 0xf8, 0x8, 0x34, 0x60);
-
-#undef  INTERFACE
-#define INTERFACE IMetaDataEmitHelper
-DECLARE_INTERFACE_(IMetaDataEmitHelper, IUnknown)
-{
-    // emit helper functions
-    STDMETHOD(DefineMethodSemanticsHelper)(
-        mdToken     tkAssociation,          // [IN] property or event token
-        DWORD       dwFlags,                // [IN] semantics
-        mdMethodDef md) PURE;               // [IN] method to associated with
-
-    STDMETHOD(SetFieldLayoutHelper)(                // Return hresult.
-        mdFieldDef  fd,                     // [IN] field to associate the layout info
-        ULONG       ulOffset) PURE;         // [IN] the offset for the field
-
-    STDMETHOD(DefineEventHelper) (
-        mdTypeDef   td,                     // [IN] the class/interface on which the event is being defined
-        LPCWSTR     szEvent,                // [IN] Name of the event
-        DWORD       dwEventFlags,           // [IN] CorEventAttr
-        mdToken     tkEventType,            // [IN] a reference (mdTypeRef or mdTypeRef) to the Event class
-        mdEvent     *pmdEvent) PURE;        // [OUT] output event token
-
-    STDMETHOD(AddDeclarativeSecurityHelper) (
-        mdToken     tk,                     // [IN] Parent token (typedef/methoddef)
-        DWORD       dwAction,               // [IN] Security action (CorDeclSecurity)
-        void const  *pValue,                // [IN] Permission set blob
-        DWORD       cbValue,                // [IN] Byte count of permission set blob
-        mdPermission*pmdPermission) PURE;   // [OUT] Output permission token
-
-    STDMETHOD(SetResolutionScopeHelper)(    // Return hresult.
-        mdTypeRef   tr,                     // [IN] TypeRef record to update
-        mdToken     rs) PURE;               // [IN] new ResolutionScope
-
-    STDMETHOD(SetManifestResourceOffsetHelper)(  // Return hresult.
-        mdManifestResource mr,              // [IN] The manifest token
-        ULONG       ulOffset) PURE;         // [IN] new offset
-
-    STDMETHOD(SetTypeParent)(               // Return hresult.
-        mdTypeDef   td,                     // [IN] Type definition
-        mdToken     tkExtends) PURE;        // [IN] parent type
-
-    STDMETHOD(AddInterfaceImpl)(            // Return hresult.
-        mdTypeDef   td,                     // [IN] Type definition
-        mdToken     tkInterface) PURE;      // [IN] interface type
-
-};  // IMetaDataEmitHelper
 
 //////////////////////////////////////////////////////////////////////////////
 // enum CorElementTypeZapSig defines some additional internal ELEMENT_TYPE's
@@ -287,158 +195,13 @@ typedef enum CorOpenFlagsInternal
 #define COR_MODULE_CLASS    "<Module>"
 #define COR_WMODULE_CLASS   W("<Module>")
 
-//*****************************************************************************
-//*****************************************************************************
-//
-// CeeGen interfaces for generating in-memory Common Language Runtime files
-//
-//*****************************************************************************
-//*****************************************************************************
-
-typedef void* HCEESECTION;
-
-typedef enum {
-    sdNone = 0,
-    sdReadOnly = IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_INITIALIZED_DATA,
-    sdReadWrite = sdReadOnly | IMAGE_SCN_MEM_WRITE,
-    sdExecute = IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE
-} CeeSectionAttr;
-
-//
-// Relocation types.
-//
-
-typedef enum {
-    // generate only a section-relative reloc, nothing into .reloc section
-    srRelocAbsolute,
-
-    // generate a .reloc for a pointer sized location,
-    // This is transformed into BASED_HIGHLOW or BASED_DIR64 based on the platform
-    srRelocHighLow = 3,
-
-    // generate a .reloc for the top 16-bits of a 32 bit number, where the
-    // bottom 16 bits are included in the next word in the .reloc table
-    srRelocHighAdj,     // Never Used
-
-    // generate a token map relocation, nothing into .reloc section
-    srRelocMapToken,
-
-    // relative address fixup
-    srRelocRelative,
-
-    // Generate only a section-relative reloc, nothing into .reloc
-    // section.  This reloc is relative to the file position of the
-    // section, not the section's virtual address.
-    srRelocFilePos,
-
-    // code relative address fixup
-    srRelocCodeRelative,
-
-    // generate a .reloc for a 64 bit address
-    srRelocDir64,
-
-    // generate a 30-bit section-relative reloc, used for tagged pointer values
-    srRelocAbsoluteTagged,
-
-
-    // A sentinel value to help ensure any additions to this enum are reflected
-    // in PEWriter.cpp's RelocName array.
-    srRelocSentinel,
-
-    // Flags that can be used with the above reloc types
-
-    // do not emit base reloc
-    srNoBaseReloc = 0x4000,
-
-    // pre-fixup contents of memory are ptr rather than a section offset
-    srRelocPtr = 0x8000,
-
-    // legal enums which include the Ptr flag
-    srRelocAbsolutePtr = srRelocPtr + srRelocAbsolute,
-    srRelocHighLowPtr = srRelocPtr + srRelocHighLow,
-    srRelocRelativePtr = srRelocPtr + srRelocRelative,
-    srRelocDir64Ptr = srRelocPtr + srRelocDir64,
-
-} CeeSectionRelocType;
-
-typedef union {
-    USHORT highAdj;
-} CeeSectionRelocExtra;
-
-//-------------------------------------
-//--- ICeeGenInternal
-//-------------------------------------
-// {8C26FC02-BE39-476D-B835-E17EDD120246}
-EXTERN_GUID(IID_ICeeGenInternal, 0x8c26fc02, 0xbe39, 0x476d, 0xb8, 0x35, 0xe1, 0x7e, 0xdd, 0x12, 0x2, 0x46);
-#undef  INTERFACE
-#define INTERFACE ICeeGenInternal
-DECLARE_INTERFACE_(ICeeGenInternal, IUnknown)
-{
-    STDMETHOD(EmitString) (
-        _In_
-        LPWSTR lpString,                    // [IN] String to emit
-        ULONG * RVA) PURE;                   // [OUT] RVA for string emitted string
-
-    STDMETHOD(GetString) (
-        ULONG RVA,                          // [IN] RVA for string to return
-        _Out_opt_
-        LPWSTR * lpString) PURE;             // [OUT] Returned string
-
-    STDMETHOD(AllocateMethodBuffer) (
-        ULONG cchBuffer,                    // [IN] Length of buffer to create
-        UCHAR * *lpBuffer,                   // [OUT] Returned buffer
-        ULONG * RVA) PURE;                   // [OUT] RVA for method
-
-    STDMETHOD(GetMethodBuffer) (
-        ULONG RVA,                          // [IN] RVA for method to return
-        UCHAR * *lpBuffer) PURE;             // [OUT] Returned buffer
-
-    STDMETHOD(GenerateCeeFile) () PURE;
-
-    STDMETHOD(GetIlSection) (
-        HCEESECTION * section) PURE;
-
-    STDMETHOD(GetStringSection) (
-        HCEESECTION * section) PURE;
-
-    STDMETHOD(AddSectionReloc) (
-        HCEESECTION section,
-        ULONG offset,
-        HCEESECTION relativeTo,
-        CeeSectionRelocType relocType) PURE;
-
-    // use these only if you have special section requirements not handled
-    // by other APIs
-    STDMETHOD(GetSectionCreate) (
-        const char* name,
-        DWORD flags,
-        HCEESECTION * section) PURE;
-
-    STDMETHOD(GetSectionDataLen) (
-        HCEESECTION section,
-        ULONG * dataLen) PURE;
-
-    STDMETHOD(GetSectionBlock) (
-        HCEESECTION section,
-        ULONG len,
-        ULONG align = 1,
-        void** ppBytes = 0) PURE;
-
-    STDMETHOD(ComputePointer) (
-        HCEESECTION section,
-        ULONG RVA,                          // [IN] RVA for method to return
-        UCHAR * *lpBuffer) PURE;             // [OUT] Returned buffer
-
-    STDMETHOD(SetInitialGrowth) (DWORD growth) PURE;
-};
-
 //
 // IGetIMDInternalImport
 //
 // Private interface exposed by
 //    AssemblyMDInternalImport - gives us access to the internally stored IMDInternalImport*.
 //
-//    RegMeta - supports the internal GetMetaDataInternalInterfaceFromPublic() "api".
+//    RegMeta - supports the internal GetMDInternalInterfaceFromPublic() "api".
 //
 // {92B2FEF9-F7F5-420d-AD42-AECEEE10A1EF}
 EXTERN_GUID(IID_IGetIMDInternalImport, 0x92b2fef9, 0xf7f5, 0x420d, 0xad, 0x42, 0xae, 0xce, 0xee, 0x10, 0xa1, 0xef);
@@ -452,4 +215,3 @@ DECLARE_INTERFACE_(IGetIMDInternalImport, IUnknown)
 };
 
 #endif  // _CORPRIV_H_
-

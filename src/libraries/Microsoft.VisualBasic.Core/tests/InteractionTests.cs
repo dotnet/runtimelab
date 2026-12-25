@@ -139,7 +139,6 @@ namespace Microsoft.VisualBasic.Tests
         }
         
         [Fact]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/2139", TestRuntimes.Mono)]
         public void DeleteSetting()
         {
             if (!PlatformDetection.IsInAppContainer)
@@ -209,7 +208,6 @@ namespace Microsoft.VisualBasic.Tests
         }
 
         [Fact]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/2139", TestRuntimes.Mono)]
         public void GetAllSettings()
         {
             if (!PlatformDetection.IsInAppContainer)
@@ -224,7 +222,6 @@ namespace Microsoft.VisualBasic.Tests
         }
 
         [Fact]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/2139", TestRuntimes.Mono)]
         public void GetSetting()
         {
             if (!PlatformDetection.IsInAppContainer)
@@ -307,7 +304,6 @@ namespace Microsoft.VisualBasic.Tests
         }
 
         [Fact]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/2139", TestRuntimes.Mono)]
         public void SaveSetting()
         {
             if (!PlatformDetection.IsInAppContainer)
@@ -334,7 +330,7 @@ namespace Microsoft.VisualBasic.Tests
         [InlineData(new object[] { true, "red", false, "green", false, "blue" }, "red")]
         [InlineData(new object[] { false, "red", true, "green", false, "blue" }, "green")]
         [InlineData(new object[] { false, "red", false, "green", true, "blue" }, "blue")]
-        public void Switch(object[] VarExpr, object expected)
+        public void Switch(object[]? VarExpr, object? expected)
         {
             Assert.Equal(expected, Interaction.Switch(VarExpr));
         }

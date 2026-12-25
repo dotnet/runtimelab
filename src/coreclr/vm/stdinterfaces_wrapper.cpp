@@ -43,7 +43,7 @@ struct IEnumConnectionPoints;
 
 // IUnknown is part of IDispatch
 // Common vtables for well-known COM interfaces
-// shared by all COM+ callable wrappers.
+// shared by all CLR callable wrappers.
 
 //-------------------------------------------------------------------------
 // IUnknown methods
@@ -236,7 +236,7 @@ ULONG STDMETHODCALLTYPE Unknown_ReleaseSpecial_IErrorInfo(IUnknown* pUnk)
 // ---------------------------------------------------------------------------
 //  Interface IDispatch
 //
-//      IDispatch methods for COM+ objects. These methods dispatch's to the
+//      IDispatch methods for CLR objects. These methods dispatch's to the
 //      appropriate implementation based on the flags of the class that
 //      implements them.
 
@@ -321,9 +321,7 @@ HRESULT STDMETHODCALLTYPE Dispatch_Invoke_Wrapper(IDispatch* pDisp, DISPID dispi
 
     CONTRACTL
     {
-        THROWS; // Dispatch_Invoke_CallBack can throw
-        GC_TRIGGERS;
-        MODE_PREEMPTIVE;
+        STANDARD_VM_CHECK; // Dispatch_Invoke_CallBack can throw
         PRECONDITION(CheckPointer(pDisp));
         PRECONDITION(CheckPointer(pdispparams, NULL_OK));
         PRECONDITION(CheckPointer(pvarResult, NULL_OK));
@@ -856,7 +854,7 @@ namespace
 
 
     //------------------------------------------------------------------------------------------
-    //      IObjectSafety methods for COM+ objects
+    //      IObjectSafety methods for CLR objects
 
     HRESULT STDMETHODCALLTYPE ObjectSafety_GetInterfaceSafetyOptions_Wrapper(IUnknown* pUnk, REFIID riid,
                                                    DWORD *pdwSupportedOptions, DWORD *pdwEnabledOptions)
@@ -895,10 +893,10 @@ namespace
     }
 }
 
-// All Com+ created vtables have well known IUnknown methods, which is used to identify
+// All CLR created vtables have well known IUnknown methods, which is used to identify
 // the type of the interface
-// For e.g. all com+ created tear-offs have the same QI method in their IUnknown portion
-//          Unknown_QueryInterface is the QI method for all the tear-offs created from COM+
+// For e.g. all CLR created tear-offs have the same QI method in their IUnknown portion
+//          Unknown_QueryInterface is the QI method for all the tear-offs created from CLR
 //
 //  Tearoff interfaces created for std. interfaces such as IProvideClassInfo, IErrorInfo etc.
 //  have the AddRef & Release function point to Unknown_AddRefSpecial & Unknown_ReleaseSpecial
@@ -1033,3 +1031,7 @@ const StdInterfaceDesc<3> g_IAgileObject =
         (UINT_PTR*)Unknown_ReleaseSpecial
     }
 };
+
+const TADDR g_cdacTearOffAddRef        = (TADDR)(void*)Unknown_AddRef;
+const TADDR g_cdacTearOffAddRefSimple  = (TADDR)(void*)Unknown_AddRefSpecial;
+const TADDR g_cdacTearOffAddRefSimpleInner = (TADDR)(void*)Unknown_AddRefInner;

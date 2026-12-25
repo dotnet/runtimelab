@@ -10,7 +10,16 @@
   .publickeytoken = (B0 3F 5F 7F 11 D5 0A 3A )
 }
 
-.assembly InvalidCSharp { }
+.assembly InvalidCSharp
+{
+    // These intentionally invalid callbacks cannot have statically generated WebAssembly thunks.
+    .custom instance void [System.Runtime]System.Runtime.Versioning.UnsupportedOSPlatformAttribute::.ctor(string) = (
+        01 00 07 62 72 6F 77 73 65 72 00 00
+    ) // Workaround for https://github.com/dotnet/runtime/issues/131811
+    .custom instance void [System.Runtime]System.Runtime.Versioning.UnsupportedOSPlatformAttribute::.ctor(string) = (
+        01 00 04 77 61 73 69 00 00
+    ) // Workaround for https://github.com/dotnet/runtime/issues/131811
+}
 
 .class public auto ansi beforefieldinit InvalidCSharp.GenericClass`1<T>
     extends [System.Runtime]System.Object
@@ -98,47 +107,6 @@
         .maxstack 8
         ldarg.0
         call instance void [System.Runtime]System.Object::.ctor()
-        ret
-    }
-
-    .method public hidebysig static
-    int32 ManagedDoubleCallback (
-        int32 n
-    ) cil managed
-    {
-        .custom instance void [System.Runtime.InteropServices]System.Runtime.InteropServices.UnmanagedCallersOnlyAttribute::.ctor() = (
-            01 00 00 00
-        )
-        .maxstack 1
-
-        nop
-        ldarg.0
-        call int32 InvalidCSharp.CallingUnmanagedCallersOnlyDirectly::DoubleImpl(int32)
-        ret
-    }
-
-    .method private hidebysig static
-        int32 DoubleImpl (
-            int32 n
-        ) cil managed
-    {
-        .maxstack 2
-
-        nop
-        ldc.i4.2
-        ldarg.0
-        mul
-        ret
-    }
-
-    .method public hidebysig static
-    class [System.Runtime]System.Func`2<int32, int32> GetDoubleDelegate () cil managed
-    {
-        .maxstack 8
-
-        ldnull
-        ldftn int32 InvalidCSharp.CallingUnmanagedCallersOnlyDirectly::ManagedDoubleCallback(int32)
-        newobj instance void class [System.Runtime]System.Func`2<int32, int32>::.ctor(object, native int)
         ret
     }
 
@@ -295,6 +263,44 @@
         int32 GenericStructWithObjectField (
             valuetype InvalidCSharp.MaybeBlittable`1<object> param
         ) cil managed
+    {
+        .custom instance void [System.Runtime.InteropServices]System.Runtime.InteropServices.UnmanagedCallersOnlyAttribute::.ctor() = (
+            01 00 00 00
+        )
+        .maxstack 8
+
+        IL_0000: ldc.i4.0
+        IL_0001: ret
+    }
+}
+
+.class public auto ansi beforefieldinit InvalidCSharp.RuntimeAsyncUnmanagedCallersOnly
+    extends [System.Runtime]System.Object
+{
+    .method public hidebysig specialname rtspecialname
+        instance void .ctor () cil managed
+    {
+        .maxstack 8
+        ldarg.0
+        call instance void [System.Runtime]System.Object::.ctor()
+        ret
+    }
+
+    .method public hidebysig static
+        class [System.Runtime]System.Threading.Tasks.Task AsyncMethodReturningTask (
+        ) cil managed async
+    {
+        .custom instance void [System.Runtime.InteropServices]System.Runtime.InteropServices.UnmanagedCallersOnlyAttribute::.ctor() = (
+            01 00 00 00
+        )
+        .maxstack 8
+
+        IL_0001: ret
+    }
+
+    .method public hidebysig static
+        int32 AsyncMethodWithBlittableReturnType (
+        ) cil managed async
     {
         .custom instance void [System.Runtime.InteropServices]System.Runtime.InteropServices.UnmanagedCallersOnlyAttribute::.ctor() = (
             01 00 00 00

@@ -6,6 +6,12 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
+#if SYSTEM_PRIVATE_CORELIB
+using static System.Numerics.BitOperations;
+#else
+using System.Security.Cryptography;
+#endif
+
 namespace System
 {
     internal static partial class Marvin
@@ -14,11 +20,19 @@ namespace System
         /// Compute a Marvin hash and collapse it into a 32-bit hash.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int ComputeHash32(ReadOnlySpan<byte> data, ulong seed) => ComputeHash32(ref MemoryMarshal.GetReference(data), (uint)data.Length, (uint)seed, (uint)(seed >> 32));
+        public static int ComputeHash32(ReadOnlySpan<byte> data, ulong seed)
+        {
+            // SAFETY: To be audited
+            unsafe
+            {
+                return ComputeHash32(ref MemoryMarshal.GetReference(data), (uint)data.Length, (uint)seed, (uint)(seed >> 32));
+            }
+        }
 
         /// <summary>
         /// Compute a Marvin hash and collapse it into a 32-bit hash.
         /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static int ComputeHash32(ref byte data, uint count, uint p0, uint p1)
         {
             // Control flow of this method generally flows top-to-bottom, trying to
@@ -55,23 +69,27 @@ namespace System
                 // layout of String instances means the starting data is never 8-byte aligned when
                 // running in a 64-bit process.
 
-                p0 += Unsafe.ReadUnaligned<uint>(ref data);
-                uint nextUInt32 = Unsafe.ReadUnaligned<uint>(ref Unsafe.AddByteOffset(ref data, 4));
+                // SAFETY: To be audited
+                unsafe
+                {
+                    p0 += Unsafe.ReadUnaligned<uint>(ref data);
+                    uint nextUInt32 = Unsafe.ReadUnaligned<uint>(ref Unsafe.AddByteOffset(ref data, 4));
 
-                // One block round for each of the 32-bit integers we just read, 2x rounds total.
+                    // One block round for each of the 32-bit integers we just read, 2x rounds total.
 
-                Block(ref p0, ref p1);
-                p0 += nextUInt32;
-                Block(ref p0, ref p1);
+                    Block(ref p0, ref p1);
+                    p0 += nextUInt32;
+                    Block(ref p0, ref p1);
 
-                // Bump the data reference pointer and decrement the loop count.
+                    // Bump the data reference pointer and decrement the loop count.
 
-                // Decrementing by 1 every time and comparing against zero allows the JIT to produce
-                // better codegen compared to a standard 'for' loop with an incrementing counter.
-                // Requires https://github.com/dotnet/runtime/issues/6794 to be addressed first
-                // before we can realize the full benefits of this.
+                    // Decrementing by 1 every time and comparing against zero allows the JIT to produce
+                    // better codegen compared to a standard 'for' loop with an incrementing counter.
+                    // Requires https://github.com/dotnet/runtime/issues/6794 to be addressed first
+                    // before we can realize the full benefits of this.
 
-                data = ref Unsafe.AddByteOffset(ref data, 8);
+                    data = ref Unsafe.AddByteOffset(ref data, 8);
+                }
             } while (--loopCount > 0);
 
             // n.b. We've not been updating the original 'count' parameter, so its actual value is
@@ -92,7 +110,11 @@ namespace System
 
             Debug.Assert(count >= 4, "Only should've gotten here if the original count was >= 4.");
 
-            p0 += Unsafe.ReadUnaligned<uint>(ref data);
+            // SAFETY: To be audited
+            unsafe
+            {
+                p0 += Unsafe.ReadUnaligned<uint>(ref data);
+            }
             Block(ref p0, ref p1);
 
         DoFinalPartialRead:
@@ -107,7 +129,12 @@ namespace System
 
             // Read the last 4 bytes of the buffer.
 
-            uint partialResult = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref Unsafe.AddByteOffset(ref data, (nuint)count & 7), -4));
+            uint partialResult;
+            // SAFETY: To be audited
+            unsafe
+            {
+                partialResult = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref Unsafe.AddByteOffset(ref data, (nuint)count & 7), -4));
+            }
 
             // The 'partialResult' local above contains any data we have yet to read, plus some number
             // of bytes which we've already read from the buffer. An example of this is given below
@@ -173,7 +200,11 @@ namespace System
                 // [ AA          ]  -> 0x0000_80AA / 0xAA80_0000
                 // [ AA BB CC    ]  -> 0x0000_80CC / 0xCC80_0000
 
-                partialResult = Unsafe.AddByteOffset(ref data, (nuint)count & 2);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    partialResult = Unsafe.AddByteOffset(ref data, (nuint)count & 2);
+                }
 
                 if (BitConverter.IsLittleEndian)
                 {
@@ -199,12 +230,20 @@ namespace System
                 if (BitConverter.IsLittleEndian)
                 {
                     partialResult <<= 16;
-                    partialResult |= (uint)Unsafe.ReadUnaligned<ushort>(ref data);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        partialResult |= (uint)Unsafe.ReadUnaligned<ushort>(ref data);
+                    }
                 }
                 else
                 {
-                    partialResult |= (uint)Unsafe.ReadUnaligned<ushort>(ref data);
-                    partialResult = BitOperations.RotateLeft(partialResult, 16);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        partialResult |= (uint)Unsafe.ReadUnaligned<ushort>(ref data);
+                    }
+                    partialResult = RotateLeft(partialResult, 16);
                 }
             }
 
@@ -216,33 +255,57 @@ namespace System
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void Block(ref uint rp0, ref uint rp1)
         {
-            // Intrinsified in mono interpreter
             uint p0 = rp0;
             uint p1 = rp1;
 
             p1 ^= p0;
-            p0 = BitOperations.RotateLeft(p0, 20);
+            p0 = RotateLeft(p0, 20);
 
             p0 += p1;
-            p1 = BitOperations.RotateLeft(p1, 9);
+            p1 = RotateLeft(p1, 9);
 
             p1 ^= p0;
-            p0 = BitOperations.RotateLeft(p0, 27);
+            p0 = RotateLeft(p0, 27);
 
             p0 += p1;
-            p1 = BitOperations.RotateLeft(p1, 19);
+            p1 = RotateLeft(p1, 19);
 
             rp0 = p0;
             rp1 = p1;
         }
 
-        public static ulong DefaultSeed { get; } = GenerateSeed();
+        public static ulong DefaultSeed { get; } = /* SAFETY: To be audited */ unsafe(GenerateSeed());
 
         private static unsafe ulong GenerateSeed()
         {
             ulong seed;
+#if SYSTEM_PRIVATE_CORELIB
             Interop.GetRandomBytes((byte*)&seed, sizeof(ulong));
+#else
+            byte[] seedBytes = new byte[sizeof(ulong)];
+            using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
+            {
+                rng.GetBytes(seedBytes);
+                fixed (byte* b = seedBytes)
+                {
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        seed = *(ulong*)b;
+                    }
+                }
+            }
+#endif
             return seed;
         }
+
+#if !SYSTEM_PRIVATE_CORELIB
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint RotateLeft(uint value, int shift)
+        {
+            // This is expected to be optimized into a single rol (or ror with negated shift value) instruction
+            return (value << shift) | (value >> (32 - shift));
+        }
+#endif
     }
 }

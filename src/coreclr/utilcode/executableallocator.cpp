@@ -1,9 +1,112 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+#ifdef FEATURE_PORTABLE_ENTRYPOINTS
+
+#include "executableallocator.h"
+
+ExecutableAllocator* ExecutableAllocator::g_instance = nullptr;
+ExecutableAllocator::FatalErrorHandler ExecutableAllocator::g_fatalErrorHandler = nullptr;
+
+ExecutableAllocator* ExecutableAllocator::Instance() noexcept
+{
+    LIMITED_METHOD_CONTRACT;
+    return g_instance;
+}
+
+HRESULT ExecutableAllocator::StaticInitialize(FatalErrorHandler fatalErrorHandler)
+{
+    LIMITED_METHOD_CONTRACT;
+
+    g_fatalErrorHandler = fatalErrorHandler;
+    g_instance = new (nothrow) ExecutableAllocator();
+    return g_instance != nullptr ? S_OK : E_OUTOFMEMORY;
+}
+
+ExecutableAllocator::~ExecutableAllocator() = default;
+
+bool ExecutableAllocator::IsWXORXEnabled()
+{
+    LIMITED_METHOD_CONTRACT;
+    return false;
+}
+
+void ExecutableAllocator::InitLazyPreferredRange(size_t, size_t, int)
+{
+    LIMITED_METHOD_CONTRACT;
+}
+
+void ExecutableAllocator::ResetLazyPreferredRangeHint()
+{
+    LIMITED_METHOD_CONTRACT;
+}
+
+void ExecutableAllocator::InitPreferredRange()
+{
+    LIMITED_METHOD_CONTRACT;
+}
+
+bool ExecutableAllocator::IsPreferredExecutableRange(void*)
+{
+    LIMITED_METHOD_CONTRACT;
+    return false;
+}
+
+void* ExecutableAllocator::Reserve(size_t size)
+{
+    LIMITED_METHOD_CONTRACT;
+    return VMToOSInterface::AllocateMemory(nullptr, size, VMToOSInterface::MemoryProtection::ReadWrite);
+}
+
+void* ExecutableAllocator::ReserveWithinRange(size_t size, const void*, const void*)
+{
+    LIMITED_METHOD_CONTRACT;
+    return Reserve(size);
+}
+
+void* ExecutableAllocator::Commit(void* pStart, size_t, bool)
+{
+    LIMITED_METHOD_CONTRACT;
+    return pStart;
+}
+
+void ExecutableAllocator::Release(void* address, size_t size) noexcept
+{
+    LIMITED_METHOD_CONTRACT;
+    if (!VMToOSInterface::ReleaseMemoryReservation(address, size))
+    {
+        g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("Releasing the memory reservation failed"));
+    }
+}
+
+void* ExecutableAllocator::MapRW(void* address, size_t, CacheableMapping)
+{
+    LIMITED_METHOD_CONTRACT;
+    return address;
+}
+
+void ExecutableAllocator::UnmapRW(void*) noexcept
+{
+    LIMITED_METHOD_CONTRACT;
+}
+
+#else // FEATURE_PORTABLE_ENTRYPOINTS
+
 #include "pedecoder.h"
 #include "executableallocator.h"
 #include <configuration.h>
+
+#if defined(HOST_UNIX) && defined(FEATURE_DYNAMIC_CODE_COMPILED)
+// On Unix-like platforms, memory that may written to
+// and later marked with executable protections at the same address
+// at some point may need to be mapped with specific flags like MAP_JIT
+// when initially mapped per OS security rules.
+// On platforms where we don't generate new code (only map existing executable pages as executable),
+// there's no requirement as the memory has always been RX-only.
+static constexpr bool ExecutableBackingRequired = true;
+#else
+static constexpr bool ExecutableBackingRequired = false;
+#endif
 
 #if USE_LAZY_PREFERRED_RANGE
 // Preferred region to allocate the code in.
@@ -68,7 +171,7 @@ public:
 
 void ExecutableAllocator::LogUsage(const char* source, int line, const char* function)
 {
-    CRITSEC_Holder csh(s_LoggerCriticalSection);
+    CRITSEC_Holder csh = ClrTakeCriticalSection(s_LoggerCriticalSection);
 
     for (int i = 0; i < s_logMaxIndex; i++)
     {
@@ -89,32 +192,32 @@ void ExecutableAllocator::LogUsage(const char* source, int line, const char* fun
 
 void ExecutableAllocator::DumpHolderUsage()
 {
-    CRITSEC_Holder csh(s_LoggerCriticalSection);
+    CRITSEC_Holder csh = ClrTakeCriticalSection(s_LoggerCriticalSection);
 
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
 
-    fprintf(stderr, "Map time with lock sum: %lldms\n", g_mapTimeWithLockSum / (freq.QuadPart / 1000));
-    fprintf(stderr, "Map time sum: %lldms\n", g_mapTimeSum / (freq.QuadPart / 1000));
-    fprintf(stderr, "Map find RX time sum: %lldms\n", g_mapFindRXTimeSum / (freq.QuadPart / 1000));
-    fprintf(stderr, "Map create time sum: %lldms\n", g_mapCreateTimeSum / (freq.QuadPart / 1000));
-    fprintf(stderr, "Unmap time with lock sum: %lldms\n", g_unmapTimeWithLockSum / (freq.QuadPart / 1000));
-    fprintf(stderr, "Unmap time sum: %lldms\n", g_unmapTimeSum / (freq.QuadPart / 1000));
+    minipal_log_print_info("Map time with lock sum: %lldms\n", g_mapTimeWithLockSum / (freq.QuadPart / 1000));
+    minipal_log_print_info("Map time sum: %lldms\n", g_mapTimeSum / (freq.QuadPart / 1000));
+    minipal_log_print_info("Map find RX time sum: %lldms\n", g_mapFindRXTimeSum / (freq.QuadPart / 1000));
+    minipal_log_print_info("Map create time sum: %lldms\n", g_mapCreateTimeSum / (freq.QuadPart / 1000));
+    minipal_log_print_info("Unmap time with lock sum: %lldms\n", g_unmapTimeWithLockSum / (freq.QuadPart / 1000));
+    minipal_log_print_info("Unmap time sum: %lldms\n", g_unmapTimeSum / (freq.QuadPart / 1000));
 
-    fprintf(stderr, "Reserve count: %lld\n", g_reserveCount);
-    fprintf(stderr, "Release count: %lld\n", g_releaseCount);
+    minipal_log_print_info("Reserve count: %lld\n", g_reserveCount);
+    minipal_log_print_info("Release count: %lld\n", g_releaseCount);
 
-    fprintf(stderr, "g_MapRW_Calls: %lld\n", g_MapRW_Calls);
-    fprintf(stderr, "g_MapRW_CallsWithCacheMiss: %lld\n", g_MapRW_CallsWithCacheMiss);
-    fprintf(stderr, "g_MapRW_LinkedListWalkDepth: %lld\n", g_MapRW_LinkedListWalkDepth);
-    fprintf(stderr, "g_MapRW_LinkedListAverageDepth: %f\n", (double)g_MapRW_LinkedListWalkDepth/(double)g_MapRW_CallsWithCacheMiss);
-    fprintf(stderr, "g_LinkedListTotalDepth: %lld\n", g_LinkedListTotalDepth);
+    minipal_log_print_info("g_MapRW_Calls: %lld\n", g_MapRW_Calls);
+    minipal_log_print_info("g_MapRW_CallsWithCacheMiss: %lld\n", g_MapRW_CallsWithCacheMiss);
+    minipal_log_print_info("g_MapRW_LinkedListWalkDepth: %lld\n", g_MapRW_LinkedListWalkDepth);
+    minipal_log_print_info("g_MapRW_LinkedListAverageDepth: %f\n", (double)g_MapRW_LinkedListWalkDepth/(double)g_MapRW_CallsWithCacheMiss);
+    minipal_log_print_info("g_LinkedListTotalDepth: %lld\n", g_LinkedListTotalDepth);
 
-    fprintf(stderr, "ExecutableWriterHolder usage:\n");
+    minipal_log_print_info("ExecutableWriterHolder usage:\n");
 
     for (int i = 0; i < s_logMaxIndex; i++)
     {
-        fprintf(stderr, "Count: %d at %s:%d in %s\n", s_usageLog[i].count, s_usageLog[i].source, s_usageLog[i].line, s_usageLog[i].function);
+        minipal_log_print_info("Count: %d at %s:%d in %s\n", s_usageLog[i].count, s_usageLog[i].source, s_usageLog[i].line, s_usageLog[i].function);
     }
 }
 
@@ -124,7 +227,7 @@ bool ExecutableAllocator::IsDoubleMappingEnabled()
 {
     LIMITED_METHOD_CONTRACT;
 
-#if defined(HOST_OSX) && defined(HOST_ARM64)
+#if defined(HOST_APPLE) && defined(HOST_ARM64)
     return false;
 #else
     return g_isWXorXEnabled;
@@ -135,7 +238,7 @@ bool ExecutableAllocator::IsWXORXEnabled()
 {
     LIMITED_METHOD_CONTRACT;
 
-#if defined(HOST_OSX) && defined(HOST_ARM64)
+#if defined(HOST_APPLE) && defined(HOST_ARM64)
     return true;
 #else
     return g_isWXorXEnabled;
@@ -190,7 +293,7 @@ void ExecutableAllocator::InitLazyPreferredRange(size_t base, size_t size, int r
     }
 
     // Randomize the address space
-    pStart += GetOsPageSize() * randomPageOffset;
+    pStart += minipal_getpagesize() * randomPageOffset;
 
     g_lazyPreferredRangeStart = pStart;
     g_lazyPreferredRangeHint = pStart;
@@ -201,7 +304,7 @@ void ExecutableAllocator::InitPreferredRange()
 {
 #ifdef TARGET_UNIX
     void *start, *end;
-    PAL_GetExecutableMemoryAllocatorPreferredRange(&start, &end);
+    VMToOSInterface::GetExecutableMemoryAllocatorPreferredRange(&start, &end);
     g_preferredRangeMin = (BYTE *)start;
     g_preferredRangeMax = (BYTE *)end;
 #endif
@@ -223,7 +326,7 @@ bool ExecutableAllocator::IsPreferredExecutableRange(void * p)
     return g_preferredRangeMin <= (BYTE *)p && (BYTE *)p < g_preferredRangeMax;
 }
 
-ExecutableAllocator* ExecutableAllocator::Instance()
+ExecutableAllocator* ExecutableAllocator::Instance() noexcept
 {
     LIMITED_METHOD_CONTRACT;
     return g_instance;
@@ -251,10 +354,10 @@ HRESULT ExecutableAllocator::StaticInitialize(FatalErrorHandler fatalErrorHandle
         {
             if ((customCacheSize > ARRAY_SIZE(m_cachedMapping)) || (customCacheSize <= 0))
             {
-                printf("Invalid value in 'EXECUTABLE_ALLOCATOR_CACHE_SIZE' environment variable'\n");
+                minipal_log_print_error("Invalid value in 'EXECUTABLE_ALLOCATOR_CACHE_SIZE' environment variable'\n");
                 return E_FAIL;
             }
-            
+
             g_cachedMappingSize = customCacheSize;
         }
     }
@@ -395,13 +498,9 @@ bool ExecutableAllocator::AddRWBlock(void* baseRW, void* baseRX, size_t size, Ca
 {
     LIMITED_METHOD_CONTRACT;
 
-    // The new "nothrow" below failure is handled as fail fast since it is not recoverable
-    PERMANENT_CONTRACT_VIOLATION(FaultViolation, ReasonContractInfrastructure);
-
     BlockRW* pBlockRW = new (nothrow) BlockRW();
     if (pBlockRW == NULL)
     {
-        g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("The RW block metadata cannot be allocated"));
         return false;
     }
 
@@ -498,11 +597,22 @@ void* ExecutableAllocator::Commit(void* pStart, size_t size, bool isExecutable)
     }
     else
     {
-        return ClrVirtualAlloc(pStart, size, MEM_COMMIT, isExecutable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
+        VMToOSInterface::MemoryProtection protection;
+#if !defined(FEATURE_DYNAMIC_CODE_COMPILED)
+        protection = VMToOSInterface::MemoryProtection::ReadWrite;
+#else
+        protection = isExecutable ? VMToOSInterface::MemoryProtection::ExecuteReadWrite : VMToOSInterface::MemoryProtection::ReadWrite;
+#endif
+        return VMToOSInterface::CommitReservedMemory(pStart, size, protection);
     }
 }
 
-void ExecutableAllocator::Release(void* pRX)
+void ExecutableAllocator::Release(void* pRX, size_t size) noexcept
+{
+    ReleaseWorker(pRX, size, false /* this is the standard Release of normally allocated memory */);
+}
+
+void ExecutableAllocator::ReleaseWorker(void* pRX, size_t size, bool releaseTemplate) noexcept
 {
     LIMITED_METHOD_CONTRACT;
 
@@ -512,7 +622,7 @@ void ExecutableAllocator::Release(void* pRX)
 
     if (IsDoubleMappingEnabled())
     {
-        CRITSEC_Holder csh(m_CriticalSection);
+        CRITSEC_Holder csh = ClrTakeCriticalSection(m_CriticalSection);
 
         // Locate the RX block corresponding to the pRX and remove it from the linked list
         BlockRX* pBlock;
@@ -548,9 +658,19 @@ void ExecutableAllocator::Release(void* pRX)
                 cachedMappingThatOverlaps = FindOverlappingCachedMapping(pBlock);
             }
 
-            if (!VMToOSInterface::ReleaseDoubleMappedMemory(m_doubleMemoryMapperHandle, pRX, pBlock->offset, pBlock->size))
+            if (releaseTemplate)
             {
-                g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("Releasing the double mapped memory failed"));
+                if (!VMToOSInterface::FreeThunksFromTemplate(pRX, pBlock->size / 2))
+                {
+                    g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("Releasing the template mapped memory failed"));
+                }
+            }
+            else
+            {
+                if (!VMToOSInterface::ReleaseDoubleMappedMemory(m_doubleMemoryMapperHandle, pRX, pBlock->offset, pBlock->size))
+                {
+                    g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("Releasing the double mapped memory failed"));
+                }
             }
             // Put the released block into the free block list
             pBlock->baseRX = NULL;
@@ -567,7 +687,7 @@ void ExecutableAllocator::Release(void* pRX)
     }
     else
     {
-        ClrVirtualFree(pRX, 0, MEM_RELEASE);
+        VMToOSInterface::ReleaseMemoryReservation(pRX, size);
     }
 }
 
@@ -669,7 +789,7 @@ void* ExecutableAllocator::ReserveWithinRange(size_t size, const void* loAddress
     _ASSERTE((size & (Granularity() - 1)) == 0);
     if (IsDoubleMappingEnabled())
     {
-        CRITSEC_Holder csh(m_CriticalSection);
+        CRITSEC_Holder csh = ClrTakeCriticalSection(m_CriticalSection);
 
         bool isFreeBlock;
         BlockRX* block = AllocateBlock(size, &isFreeBlock);
@@ -694,14 +814,7 @@ void* ExecutableAllocator::ReserveWithinRange(size_t size, const void* loAddress
     }
     else
     {
-        DWORD allocationType = MEM_RESERVE;
-#ifdef HOST_UNIX
-        // Tell PAL to use the executable memory allocator to satisfy this request for virtual memory.
-        // This will allow us to place JIT'ed code close to the coreclr library
-        // and thus improve performance by avoiding jump stubs in managed code.
-        allocationType |= MEM_RESERVE_EXECUTABLE;
-#endif
-        return ClrVirtualAllocWithinRange((const BYTE*)loAddress, (const BYTE*)hiAddress, size, allocationType, PAGE_NOACCESS);
+        return VMToOSInterface::ReserveMemoryWithinRange(loAddress, hiAddress, size, ExecutableBackingRequired);
     }
 }
 
@@ -761,7 +874,7 @@ void* ExecutableAllocator::Reserve(size_t size)
     {
         if (IsDoubleMappingEnabled())
         {
-            CRITSEC_Holder csh(m_CriticalSection);
+            CRITSEC_Holder csh = ClrTakeCriticalSection(m_CriticalSection);
 
             bool isFreeBlock;
             BlockRX* block = AllocateBlock(size, &isFreeBlock);
@@ -784,61 +897,11 @@ void* ExecutableAllocator::Reserve(size_t size)
         }
         else
         {
-            DWORD allocationType = MEM_RESERVE;
-#ifdef HOST_UNIX
-            // Tell PAL to use the executable memory allocator to satisfy this request for virtual memory.
-            // This will allow us to place JIT'ed code close to the coreclr library
-            // and thus improve performance by avoiding jump stubs in managed code.
-            allocationType |= MEM_RESERVE_EXECUTABLE;
-#endif
-            result = (BYTE*)ClrVirtualAlloc(NULL, size, allocationType, PAGE_NOACCESS);
+            result = static_cast<BYTE*>(VMToOSInterface::ReserveMemory(size, ExecutableBackingRequired));
         }
     }
 
     return result;
-}
-
-// Reserve a block of executable memory at the specified virtual address. If it is not
-// possible, the method returns NULL.
-void* ExecutableAllocator::ReserveAt(void* baseAddressRX, size_t size)
-{
-    LIMITED_METHOD_CONTRACT;
-
-#ifdef LOG_EXECUTABLE_ALLOCATOR_STATISTICS
-    InterlockedIncrement64(&g_reserveCount);
-#endif
-
-    _ASSERTE((size & (Granularity() - 1)) == 0);
-
-    if (IsDoubleMappingEnabled())
-    {
-        CRITSEC_Holder csh(m_CriticalSection);
-
-        bool isFreeBlock;
-        BlockRX* block = AllocateBlock(size, &isFreeBlock);
-        if (block == NULL)
-        {
-            return NULL;
-        }
-
-        void* result = VMToOSInterface::ReserveDoubleMappedMemory(m_doubleMemoryMapperHandle, block->offset, size, baseAddressRX, baseAddressRX);
-
-        if (result != NULL)
-        {
-            block->baseRX = result;
-            AddRXBlock(block);
-        }
-        else
-        {
-            BackoutBlock(block, isFreeBlock);
-        }
-
-        return result;
-    }
-    else
-    {
-        return VirtualAlloc(baseAddressRX, size, MEM_RESERVE, PAGE_NOACCESS);
-    }
 }
 
 // Map an executable memory block as writeable. If there is already a mapping
@@ -857,7 +920,7 @@ void* ExecutableAllocator::MapRW(void* pRX, size_t size, CacheableMapping cacheM
     StopWatch swAll(&g_mapTimeWithLockSum);
 #endif
 
-    CRITSEC_Holder csh(m_CriticalSection);
+    CRITSEC_Holder csh = ClrTakeCriticalSection(m_CriticalSection);
 #ifdef LOG_EXECUTABLE_ALLOCATOR_STATISTICS
     ExecutableAllocator::g_MapRW_Calls++;
 #endif
@@ -905,10 +968,17 @@ void* ExecutableAllocator::MapRW(void* pRX, size_t size, CacheableMapping cacheM
 
             if (pRW == NULL)
             {
+                csh.Free();
                 g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("Failed to create RW mapping for RX memory. This can be caused by insufficient memory or hitting the limit of memory mappings on Linux (vm.map_max_count)."));
+                return nullptr;
             }
 
-            AddRWBlock(pRW, (BYTE*)pBlock->baseRX + mapOffset, mapSize, cacheMapping);
+            if (!AddRWBlock(pRW, (BYTE*)pBlock->baseRX + mapOffset, mapSize, cacheMapping))
+            {
+                csh.Free();
+                g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("The RW block metadata cannot be allocated"));
+                return nullptr;
+            }
 
             return (void*)((size_t)pRW + (offset - mapOffset));
         }
@@ -929,7 +999,7 @@ void* ExecutableAllocator::MapRW(void* pRX, size_t size, CacheableMapping cacheM
 
 // Unmap writeable mapping at the specified address. The address must be an address
 // returned by the MapRW method.
-void ExecutableAllocator::UnmapRW(void* pRW)
+void ExecutableAllocator::UnmapRW(void* pRW) noexcept
 {
     LIMITED_METHOD_CONTRACT;
 
@@ -942,7 +1012,7 @@ void ExecutableAllocator::UnmapRW(void* pRW)
         return;
     }
 
-    CRITSEC_Holder csh(m_CriticalSection);
+    CRITSEC_Holder csh = ClrTakeCriticalSection(m_CriticalSection);
     _ASSERTE(pRW != NULL);
 
 #ifdef LOG_EXECUTABLE_ALLOCATOR_STATISTICS
@@ -962,3 +1032,63 @@ void ExecutableAllocator::UnmapRW(void* pRW)
         g_fatalErrorHandler(COR_E_EXECUTIONENGINE, W("Releasing the RW mapping failed"));
     }
 }
+
+void* ExecutableAllocator::AllocateThunksFromTemplate(void *pTemplate, size_t templateSize, void (*dataPageGenerator)(uint8_t* pageBase, size_t size))
+{
+    if (IsDoubleMappingEnabled() && VMToOSInterface::AllocateThunksFromTemplateRespectsStartAddress())
+    {
+        CRITSEC_Holder csh = ClrTakeCriticalSection(m_CriticalSection);
+
+        bool isFreeBlock;
+        BlockRX* block = AllocateBlock(templateSize * 2, &isFreeBlock);
+        if (block == NULL)
+        {
+            return NULL;
+        }
+
+        void* result = VMToOSInterface::ReserveDoubleMappedMemory(m_doubleMemoryMapperHandle, block->offset, templateSize * 2, 0, 0);
+
+        if (result != NULL)
+        {
+            block->baseRX = result;
+            AddRXBlock(block);
+        }
+        else
+        {
+            BackoutBlock(block, isFreeBlock);
+            return NULL;
+        }
+
+        void *pTemplateAddressAllocated = VMToOSInterface::AllocateThunksFromTemplate(pTemplate, templateSize, block->baseRX, dataPageGenerator);
+
+        if (pTemplateAddressAllocated == NULL)
+        {
+            ReleaseWorker(block->baseRX, 0, false);
+        }
+
+        return pTemplateAddressAllocated;
+    }
+    else
+    {
+        return VMToOSInterface::AllocateThunksFromTemplate(pTemplate, templateSize, NULL, dataPageGenerator);
+    }
+}
+
+void ExecutableAllocator::FreeThunksFromTemplate(void *pThunks, size_t templateSize)
+{
+    if (IsDoubleMappingEnabled() && VMToOSInterface::AllocateThunksFromTemplateRespectsStartAddress())
+    {
+        ReleaseWorker(pThunks, 0, true /* This is a release of template allocated memory */);
+    }
+    else
+    {
+        VMToOSInterface::FreeThunksFromTemplate(pThunks, templateSize);
+    }
+}
+
+void* ExecutableAllocator::CreateTemplate(void* templateInImage, size_t templateSize, void (*codePageGenerator)(uint8_t* pageBase, uint8_t* pageBaseRX, size_t size))
+{
+    return VMToOSInterface::CreateTemplate(templateInImage, templateSize, codePageGenerator);
+}
+
+#endif // FEATURE_PORTABLE_ENTRYPOINTS

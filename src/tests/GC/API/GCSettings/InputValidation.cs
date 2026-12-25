@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime;
 using Xunit;
+using TestLibrary;
 
 //Testing what GC Latency Modes can be set, depending on what is the original GC setting
 public class InputValidation

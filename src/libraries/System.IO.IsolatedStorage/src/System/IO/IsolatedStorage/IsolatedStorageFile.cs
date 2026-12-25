@@ -360,7 +360,7 @@ namespace System.IO.IsolatedStorage
             }
             catch (DirectoryNotFoundException)
             {
-                throw new DirectoryNotFoundException(SR.Format(SR.PathNotFound_Path, sourceDirectoryName));
+                throw new DirectoryNotFoundException(SR.Format(SR.PathNotFound_Path, sourceDirectoryName), sourceDirectoryName);
             }
             catch (PathTooLongException)
             {
@@ -470,7 +470,7 @@ namespace System.IO.IsolatedStorage
 
         public static IsolatedStorageFile GetUserStoreForSite()
         {
-            // .NET Framework and Mono both throw for this method
+            // This method is not supported on desktop.
             throw new NotSupportedException(SR.IsolatedStorage_NotValidOnDesktop);
         }
 

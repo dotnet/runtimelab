@@ -3,71 +3,11 @@
 
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
-
-#if NET
-using System.Runtime.Intrinsics;
-#endif
 
 namespace System.Text.Encodings.Web
 {
     internal sealed partial class OptimizedInboxTextEncoder
     {
-        /// <summary>
-        /// A bitmap which represents allowed ASCII code points.
-        /// </summary>
-        [StructLayout(LayoutKind.Explicit)]
-        private unsafe partial struct AllowedAsciiCodePoints
-        {
-            [FieldOffset(0)] // ensure same offset with AsVector field
-            private fixed byte AsBytes[16];
-
-#if NET
-#if !TARGET_BROWSER
-            [FieldOffset(0)] // ensure same offset with AsBytes field
-            internal Vector128<byte> AsVector;
-#else
-            // This member shouldn't be accessed from browser-based code paths.
-            // All call sites should be trimmed away, which will also trim this member
-            // and the type hierarchy it links to.
-#pragma warning disable CA1822
-            internal Vector128<byte> AsVector => throw new PlatformNotSupportedException();
-#pragma warning restore CA1822
-#endif
-#endif
-
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            internal readonly bool IsAllowedAsciiCodePoint(uint codePoint)
-            {
-                if (codePoint > 0x7F)
-                {
-                    return false; // non-ASCII
-                }
-
-                uint mask = AsBytes[codePoint & 0xF];
-                if ((mask & (0x1u << (int)(codePoint >> 4))) == 0)
-                {
-                    return false; // ASCII but disallowed
-                }
-
-                return true;
-            }
-
-            internal void PopulateAllowedCodePoints(in AllowedBmpCodePointsBitmap allowedBmpCodePoints)
-            {
-                this = default; // clear all existing data
-
-                // we only care about ASCII non-control chars; all control chars and non-ASCII chars are disallowed
-                for (int i = 0x20; i < 0x7F; i++)
-                {
-                    if (allowedBmpCodePoints.IsCharAllowed((char)i))
-                    {
-                        AsBytes[i & 0xF] |= (byte)(1 << (i >> 4));
-                    }
-                }
-            }
-        }
-
         /// <summary>
         /// A bitmap which represents the 64-bit pre-escaped form of the ASCII code points.
         /// A pre-escaped code point has the form [ WW 00 FF EE DD CC BB AA ],
@@ -79,9 +19,19 @@ namespace System.Text.Encodings.Web
         /// 0x30_00_00_00_00_30_34_25. Iterate over the least significant bytes one-by-one
         /// to reconstruct the escaped representation, stopping when you hit a null byte.
         /// </summary>
-        private unsafe struct AsciiPreescapedData
+        private struct AsciiPreescapedData
         {
-            private fixed ulong Data[128];
+#if NET
+            [InlineArray(128)]
+            private struct DataBuffer
+            {
+                private ulong _element0;
+            }
+
+            private DataBuffer Data;
+#else
+            private unsafe fixed ulong Data[128];
+#endif
 
             internal void PopulatePreescapedData(in AllowedBmpCodePointsBitmap allowedCodePointsBmp, ScalarEscaperBase innerEncoder)
             {
@@ -114,7 +64,11 @@ namespace System.Text.Encodings.Web
                         }
                     }
 
-                    Data[i] = thisPreescapedData | ((ulong)(uint)encodedCharCount << 56);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Data[i] = thisPreescapedData | ((ulong)(uint)encodedCharCount << 56);
+                    }
                 }
             }
 
@@ -123,7 +77,11 @@ namespace System.Text.Encodings.Web
             {
                 if (codePoint <= 0x7F)
                 {
-                    preescapedData = Data[codePoint];
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        preescapedData = Data[(int)codePoint];
+                    }
                     return true;
                 }
                 else

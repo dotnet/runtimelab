@@ -36,7 +36,7 @@ namespace System.Reflection.Runtime.Assemblies.NativeFormat
                 case HandleType.TypeForwarder:
                     {
                         TypeForwarder typeForwarder = typeDefOrForwarderHandle.ToTypeForwarderHandle(reader).GetTypeForwarder(reader);
-                        ScopeReferenceHandle destinationScope = typeForwarder.Scope;
+                        ScopeReferenceHandle destinationScope = typeForwarder.Namespace.GetNamespaceReference(reader).Scope;
                         RuntimeAssemblyName destinationAssemblyName = destinationScope.ToRuntimeAssemblyName(reader);
                         RuntimeAssemblyInfo destinationAssembly = RuntimeAssemblyInfo.GetRuntimeAssemblyIfExists(destinationAssemblyName);
                         if (destinationAssembly == null)
@@ -72,37 +72,29 @@ namespace System.Reflection.Runtime.Assemblies.NativeFormat
 
             LowLevelDictionary<string, QHandle> dict = new LowLevelDictionary<string, QHandle>();
 
-            foreach (QScopeDefinition scope in AllScopes)
+            MetadataReader reader = Scope.Reader;
+            ScopeDefinition scopeDefinition = Scope.ScopeDefinition;
+            foreach (TypeDefinitionHandle typeDefinitionHandle in scopeDefinition.TypeDefinitions)
             {
-                MetadataReader reader = scope.Reader;
-                ScopeDefinition scopeDefinition = scope.ScopeDefinition;
-                IEnumerable<NamespaceDefinitionHandle> topLevelNamespaceHandles = new NamespaceDefinitionHandle[] { scopeDefinition.RootNamespaceDefinition };
-                IEnumerable<NamespaceDefinitionHandle> allNamespaceHandles = reader.GetTransitiveNamespaces(topLevelNamespaceHandles);
-                foreach (NamespaceDefinitionHandle namespaceHandle in allNamespaceHandles)
+                TypeDefinition typeDefinition = typeDefinitionHandle.GetTypeDefinition(reader);
+                NamespaceDefinitionHandle namespaceHandle = typeDefinition.NamespaceOrEnclosingType.ToNamespaceDefinitionHandle(reader);
+                string ns = namespaceHandle.ToNamespaceName(reader);
+                if (ns.Length != 0)
+                    ns += ".";
+                string fullName = (ns + typeDefinition.Name.GetString(reader)).ToLowerInvariant();
+                if (!dict.TryGetValue(fullName, out _))
                 {
-                    string ns = namespaceHandle.ToNamespaceName(reader);
-                    if (ns.Length != 0)
-                        ns += ".";
-                    ns = ns.ToLowerInvariant();
+                    dict.Add(fullName, new QHandle(reader, typeDefinitionHandle));
+                }
+            }
 
-                    NamespaceDefinition namespaceDefinition = namespaceHandle.GetNamespaceDefinition(reader);
-                    foreach (TypeDefinitionHandle typeDefinitionHandle in namespaceDefinition.TypeDefinitions)
-                    {
-                        string fullName = ns + typeDefinitionHandle.GetTypeDefinition(reader).Name.GetString(reader).ToLowerInvariant();
-                        if (!dict.TryGetValue(fullName, out _))
-                        {
-                            dict.Add(fullName, new QHandle(reader, typeDefinitionHandle));
-                        }
-                    }
-
-                    foreach (TypeForwarderHandle typeForwarderHandle in namespaceDefinition.TypeForwarders)
-                    {
-                        string fullName = ns + typeForwarderHandle.GetTypeForwarder(reader).Name.GetString(reader).ToLowerInvariant();
-                        if (!dict.TryGetValue(fullName, out _))
-                        {
-                            dict.Add(fullName, new QHandle(reader, typeForwarderHandle));
-                        }
-                    }
+            foreach (TypeForwarderHandle typeForwarderHandle in scopeDefinition.TypeForwarders)
+            {
+                TypeForwarder typeForwarder = typeForwarderHandle.GetTypeForwarder(reader);
+                string fullName = typeForwarder.Namespace.ToFullyQualifiedTypeName(typeForwarder.Name.GetString(reader), reader).ToLowerInvariant();
+                if (!dict.TryGetValue(fullName, out _))
+                {
+                    dict.Add(fullName, new QHandle(reader, typeForwarderHandle));
                 }
             }
 

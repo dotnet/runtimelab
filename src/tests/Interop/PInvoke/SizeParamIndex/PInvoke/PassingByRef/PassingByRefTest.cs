@@ -3,7 +3,9 @@
 
 using System;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using Xunit;
+using TestLibrary;
 
 namespace SizeParamIndex.PInvoke;
 
@@ -53,6 +55,7 @@ public class PassingByRefTest
         ref ulong arrSize, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] ref ulong[] arrUlong);
 
     [DllImport("PInvokePassingByRefNative")]
+    [SupportedOSPlatform("windows")]
     private static extern bool MarshalCStyleArrayString_AsByRef_AsSizeParamIndex(
         ref int arrSize, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0, ArraySubType = UnmanagedType.BStr)] ref string[] arrStr,
         [MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0, ArraySubType = UnmanagedType.LPStr)] ref string[] arrStr2);
@@ -240,7 +243,6 @@ public class PassingByRefTest
     }
 
     [Fact]
-    [SkipOnMono("needs triage")]
     [ActiveIssue("https://github.com/dotnet/runtime/issues/91388", typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
     public static int TestEntryPoint()
     {

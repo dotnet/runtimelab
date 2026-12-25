@@ -979,7 +979,7 @@ namespace System.Security.Cryptography
             return writer.TryEncode(destination, out bytesWritten);
         }
 
-        private unsafe AsnWriter WritePkcs8()
+        private AsnWriter WritePkcs8()
         {
             DSAParameters dsaParameters = ExportParameters(true);
 
@@ -1002,7 +1002,7 @@ namespace System.Security.Cryptography
             return DSAKeyFormatHelper.WriteSubjectPublicKeyInfo(dsaParameters);
         }
 
-        public override unsafe void ImportEncryptedPkcs8PrivateKey(
+        public override void ImportEncryptedPkcs8PrivateKey(
             ReadOnlySpan<byte> passwordBytes,
             ReadOnlySpan<byte> source,
             out int bytesRead)
@@ -1028,7 +1028,7 @@ namespace System.Security.Cryptography
             bytesRead = localRead;
         }
 
-        public override unsafe void ImportEncryptedPkcs8PrivateKey(
+        public override void ImportEncryptedPkcs8PrivateKey(
             ReadOnlySpan<char> password,
             ReadOnlySpan<byte> source,
             out int bytesRead)
@@ -1054,7 +1054,7 @@ namespace System.Security.Cryptography
             bytesRead = localRead;
         }
 
-        public override unsafe void ImportPkcs8PrivateKey(
+        public override void ImportPkcs8PrivateKey(
             ReadOnlySpan<byte> source,
             out int bytesRead)
         {

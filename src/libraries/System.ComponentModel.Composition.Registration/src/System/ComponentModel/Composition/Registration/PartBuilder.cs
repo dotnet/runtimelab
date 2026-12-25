@@ -11,7 +11,6 @@ namespace System.ComponentModel.Composition.Registration
     public class PartBuilder
     {
         private static readonly List<Attribute> s_importingConstructorList = new List<Attribute>() { new ImportingConstructorAttribute() };
-        private static readonly Type s_exportAttributeType = typeof(ExportAttribute);
         private readonly List<ExportBuilder> _typeExportBuilders;
         private bool _setCreationPolicy;
         private CreationPolicy _creationPolicy;
@@ -99,10 +98,7 @@ namespace System.ComponentModel.Composition.Registration
         public PartBuilder ExportInterfaces(Predicate<Type> interfaceFilter,
             Action<Type, ExportBuilder> exportConfiguration)
         {
-            if (interfaceFilter is null)
-            {
-                throw new ArgumentNullException(nameof(interfaceFilter));
-            }
+            ArgumentNullException.ThrowIfNull(interfaceFilter);
 
             _interfaceExports.Add(Tuple.Create(interfaceFilter, exportConfiguration));
 
@@ -112,10 +108,7 @@ namespace System.ComponentModel.Composition.Registration
         // Choose a property to export then configure it
         public PartBuilder ExportProperties(Predicate<PropertyInfo> propertyFilter)
         {
-            if (propertyFilter is null)
-            {
-                throw new ArgumentNullException(nameof(propertyFilter));
-            }
+            ArgumentNullException.ThrowIfNull(propertyFilter);
 
             return ExportProperties(propertyFilter, null);
         }
@@ -123,10 +116,7 @@ namespace System.ComponentModel.Composition.Registration
         public PartBuilder ExportProperties(Predicate<PropertyInfo> propertyFilter,
             Action<PropertyInfo, ExportBuilder> exportConfiguration)
         {
-            if (propertyFilter is null)
-            {
-                throw new ArgumentNullException(nameof(propertyFilter));
-            }
+            ArgumentNullException.ThrowIfNull(propertyFilter);
 
             _propertyExports.Add(Tuple.Create(propertyFilter, exportConfiguration, default(Type)));
 
@@ -136,10 +126,7 @@ namespace System.ComponentModel.Composition.Registration
         // Choose a property to export then configure it
         public PartBuilder ExportProperties<T>(Predicate<PropertyInfo> propertyFilter)
         {
-            if (propertyFilter is null)
-            {
-                throw new ArgumentNullException(nameof(propertyFilter));
-            }
+            ArgumentNullException.ThrowIfNull(propertyFilter);
 
             return ExportProperties<T>(propertyFilter, null);
         }
@@ -147,10 +134,7 @@ namespace System.ComponentModel.Composition.Registration
         public PartBuilder ExportProperties<T>(Predicate<PropertyInfo> propertyFilter,
             Action<PropertyInfo, ExportBuilder> exportConfiguration)
         {
-            if (propertyFilter is null)
-            {
-                throw new ArgumentNullException(nameof(propertyFilter));
-            }
+            ArgumentNullException.ThrowIfNull(propertyFilter);
 
             _propertyExports.Add(Tuple.Create(propertyFilter, exportConfiguration, typeof(T)));
 
@@ -160,10 +144,7 @@ namespace System.ComponentModel.Composition.Registration
         // Choose a property to export then configure it
         public PartBuilder ImportProperties(Predicate<PropertyInfo> propertyFilter)
         {
-            if (propertyFilter is null)
-            {
-                throw new ArgumentNullException(nameof(propertyFilter));
-            }
+            ArgumentNullException.ThrowIfNull(propertyFilter);
 
             return ImportProperties(propertyFilter, null);
         }
@@ -171,10 +152,7 @@ namespace System.ComponentModel.Composition.Registration
         public PartBuilder ImportProperties(Predicate<PropertyInfo> propertyFilter,
             Action<PropertyInfo, ImportBuilder> importConfiguration)
         {
-            if (propertyFilter is null)
-            {
-                throw new ArgumentNullException(nameof(propertyFilter));
-            }
+            ArgumentNullException.ThrowIfNull(propertyFilter);
 
             _propertyImports.Add(Tuple.Create(propertyFilter, importConfiguration, default(Type)));
             return this;
@@ -183,10 +161,7 @@ namespace System.ComponentModel.Composition.Registration
         // Choose a property to export then configure it
         public PartBuilder ImportProperties<T>(Predicate<PropertyInfo> propertyFilter)
         {
-            if (propertyFilter is null)
-            {
-                throw new ArgumentNullException(nameof(propertyFilter));
-            }
+            ArgumentNullException.ThrowIfNull(propertyFilter);
 
             return ImportProperties<T>(propertyFilter, null);
         }
@@ -194,10 +169,7 @@ namespace System.ComponentModel.Composition.Registration
         public PartBuilder ImportProperties<T>(Predicate<PropertyInfo> propertyFilter,
             Action<PropertyInfo, ImportBuilder> importConfiguration)
         {
-            if (propertyFilter is null)
-            {
-                throw new ArgumentNullException(nameof(propertyFilter));
-            }
+            ArgumentNullException.ThrowIfNull(propertyFilter);
 
             _propertyImports.Add(Tuple.Create(propertyFilter, importConfiguration, typeof(T)));
             return this;
@@ -238,7 +210,7 @@ namespace System.ComponentModel.Composition.Registration
                 {
                     Type attrType = attr.GetType();
                     // Perf optimization, relies on short circuit evaluation, often a property attribute is an ExportAttribute
-                    if (attrType != s_exportAttributeType && attrType.IsDefined(typeof(MetadataAttributeAttribute), true))
+                    if (attrType != typeof(ExportAttribute) && attrType.IsDefined(typeof(MetadataAttributeAttribute), true))
                     {
                         return true;
                     }

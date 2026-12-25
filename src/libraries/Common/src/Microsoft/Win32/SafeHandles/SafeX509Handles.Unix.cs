@@ -13,8 +13,10 @@ namespace Microsoft.Win32.SafeHandles
         private static readonly bool s_captureTrace =
             Environment.GetEnvironmentVariable("DEBUG_SAFEX509HANDLE_FINALIZATION") != null;
 
-        private readonly StackTrace? _stacktrace =
-            s_captureTrace ? new StackTrace(fNeedFileInfo: true) : null;
+        // Using reflection to avoid a hard dependency on System.Diagnostics.StackTrace, which prevents
+        // System.IO.Compression from referencing this assembly.
+        private readonly object? _stacktrace =
+            s_captureTrace ? Activator.CreateInstance(Type.GetType("System.Diagnostics.StackTrace")!, true) : null;
 
         ~SafeX509Handle()
         {
@@ -34,7 +36,11 @@ namespace Microsoft.Win32.SafeHandles
 
         protected override bool ReleaseHandle()
         {
-            Interop.Crypto.X509Destroy(handle);
+            // SAFETY: To be audited
+            unsafe
+            {
+                Interop.Crypto.X509Destroy(handle);
+            }
             SetHandle(IntPtr.Zero);
             return true;
         }
@@ -54,7 +60,11 @@ namespace Microsoft.Win32.SafeHandles
 
         protected override bool ReleaseHandle()
         {
-            Interop.Crypto.X509CrlDestroy(handle);
+            // SAFETY: To be audited
+            unsafe
+            {
+                Interop.Crypto.X509CrlDestroy(handle);
+            }
             SetHandle(IntPtr.Zero);
             return true;
         }
@@ -74,7 +84,11 @@ namespace Microsoft.Win32.SafeHandles
 
         protected override bool ReleaseHandle()
         {
-            Interop.Crypto.X509StoreDestroy(handle);
+            // SAFETY: To be audited
+            unsafe
+            {
+                Interop.Crypto.X509StoreDestroy(handle);
+            }
             SetHandle(IntPtr.Zero);
             return true;
         }

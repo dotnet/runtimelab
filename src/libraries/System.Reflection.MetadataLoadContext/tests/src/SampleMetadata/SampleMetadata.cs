@@ -92,20 +92,20 @@ namespace SampleMetadata
         public enum GenericEnum : short { }
     }
 
-    public unsafe class ClassWithFields1<T>
+    public class ClassWithFields1<T>
     {
         public int Field1;
         protected GenericClass2<int, string> Field2;
         private Interface1 Field3;
         internal int[] Field4;
-        protected internal int* Field5;
+        protected internal unsafe int* Field5;
         private protected T Field6;
 
         public static byte SField1;
         protected static GenericClass2<int, T> SField2;
         private static Interface1 SField3;
         internal static int[,] SField4;
-        protected internal static int* SField5;
+        protected internal static unsafe int* SField5;
         private protected static T SField6;
 
         private readonly IEnumerable<int> ReadOnlyField1;
@@ -318,49 +318,49 @@ namespace SampleMetadata
     public class DllImportHolders
     {
         [DllImport("Foo.dll")]
-        public static extern void Foo1();
+        public static extern unsafe void Foo1();
 
         [DllImport("Foo.dll", CharSet = CharSet.Ansi)]
-        public static extern void Foo2();
+        public static extern unsafe void Foo2();
 
         [DllImport("Foo.dll", CharSet = CharSet.Auto)]
-        public static extern void Foo3();
+        public static extern unsafe void Foo3();
 
         [DllImport("Foo.dll", CharSet = CharSet.Unicode)]
-        public static extern void Foo4();
+        public static extern unsafe void Foo4();
 
         [DllImport("Foo.dll", EntryPoint = "GoHereInstead")]
-        public static extern void Foo5();
+        public static extern unsafe void Foo5();
 
         [DllImport("Foo.dll", CallingConvention = CallingConvention.Cdecl)]
-        public static extern void Foo6();
+        public static extern unsafe void Foo6();
 
         [DllImport("Foo.dll", CallingConvention = CallingConvention.FastCall)]
-        public static extern void Foo7();
+        public static extern unsafe void Foo7();
 
         [DllImport("Foo.dll", CallingConvention = CallingConvention.StdCall)]
-        public static extern void Foo8();
+        public static extern unsafe void Foo8();
 
         [DllImport("Foo.dll", CallingConvention = CallingConvention.ThisCall)]
-        public static extern void Foo9();
+        public static extern unsafe void Foo9();
 
         [DllImport("Foo.dll", CallingConvention = CallingConvention.Winapi)]
-        public static extern void Foo10();
+        public static extern unsafe void Foo10();
 
         [DllImport("Foo.dll", EntryPoint = "GoHereInstead", ExactSpelling = true)]
-        public static extern void Foo11();
+        public static extern unsafe void Foo11();
 
         [DllImport("Foo.dll", EntryPoint = "GoHereInstead", PreserveSig = false)]
-        public static extern void Foo12();
+        public static extern unsafe void Foo12();
 
         [DllImport("Foo.dll", EntryPoint = "GoHereInstead", SetLastError = true)]
-        public static extern void Foo13();
+        public static extern unsafe void Foo13();
 
         [DllImport("Foo.dll", EntryPoint = "GoHereInstead", ThrowOnUnmappableChar = true)]
-        public static extern void Foo14();
+        public static extern unsafe void Foo14();
 
         [DllImport("Foo.dll", EntryPoint = "GoHereInstead", BestFitMapping = true)]
-        public static extern void Foo15();
+        public static extern unsafe void Foo15();
     }
 
     public class MarshalAsHolders
@@ -433,10 +433,10 @@ namespace SampleMetadata
     public struct ExplicitFieldOffsets
     {
         [FieldOffset(42)]
-        public int X;
+        public unsafe int X;
 
         [FieldOffset(65)]
-        public int Y;
+        public unsafe int Y;
     }
 
     public struct MyUdt { }
@@ -525,6 +525,33 @@ namespace SampleMetadata
     }
 
     public class DerivedFromPropertyHolder1<T> : PropertyHolder1<T> { }
+
+    public class PropertyWithNonPublicAccessors
+    {
+        // Property with public setter but private getter - should be considered public
+        public string? PublicSetterPrivateGetter { private get; set; }
+        
+        // Property with both public getter and setter - should be considered public  
+        public string? PublicGetterPublicSetter { get; set; }
+        
+        // Property with only public setter (no getter) - should be considered public
+        public string? OnlyPublicSetter { set { } }
+        
+        // Property with both private getter and setter - should not be considered public
+        private string? PrivateGetterPrivateSetter { get; set; }
+        
+        // Property with both internal getter and setter - should not be considered public
+        internal string? InternalGetterInternalSetter { get; set; }
+        
+        // Property with public getter but internal setter - should be considered public
+        public string? PublicGetterInternalSetter { get; internal set; }
+        
+        // Property with internal getter but public setter - should be considered public  
+        public string? InternalGetterPublicSetter { internal get; set; }
+        
+        // Property with internal getter but public init - should be considered public (just like public setter as they are the same from Reflection's perspective)  
+        public string? InternalGetterPublicInit { internal get; init; }
+    }
 
     public class EventHolder1<T>
     {

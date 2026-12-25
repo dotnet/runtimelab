@@ -57,6 +57,8 @@
 #ifndef _VOLATILE_H_
 #define _VOLATILE_H_
 
+#include <minipal/intrinsics.h>
+
 //
 // This code is extremely compiler- and CPU-specific, and will need to be altered to
 // support new compilers and/or CPUs.  Here we enforce that we can only compile using
@@ -66,7 +68,7 @@
 #error The Volatile type is currently only defined for Visual C++ and GNU C++
 #endif
 
-#if defined(__GNUC__) && !defined(HOST_X86) && !defined(HOST_AMD64) && !defined(HOST_ARM) && !defined(HOST_ARM64) && !defined(HOST_LOONGARCH64) && !defined(HOST_WASM) && !defined(HOST_RISCV64)
+#if defined(__GNUC__) && !defined(HOST_X86) && !defined(HOST_AMD64) && !defined(HOST_ARM) && !defined(HOST_ARM64) && !defined(HOST_LOONGARCH64) && !defined(HOST_WASMARCH) && !defined(HOST_RISCV64)
 #error The Volatile type is currently only defined for GCC when targeting x86, AMD64, ARM, ARM64, LOONGARCH64, Wasm, RISCV64
 #endif
 
@@ -90,14 +92,14 @@
 // Please do not use this macro outside of this file.  It is subject to change or removal without
 // notice.
 //
-#define VOLATILE_MEMORY_BARRIER() asm volatile ("" : : : "memory")
+#define VOLATILE_MEMORY_BARRIER() __atomic_signal_fence(__ATOMIC_SEQ_CST)
 #endif // HOST_ARM || HOST_ARM64
 #elif (defined(HOST_ARM) || defined(HOST_ARM64)) && _ISO_VOLATILE
 // ARM & ARM64 have a very weak memory model and very few tools to control that model. We're forced to perform a full
 // memory barrier to preserve the volatile semantics. Technically this is only necessary on MP systems but we
 // currently don't have a cheap way to determine the number of CPUs from this header file. Revisit this if it
 // turns out to be a performance issue for the uni-proc case.
-#define VOLATILE_MEMORY_BARRIER() MemoryBarrier()
+#define VOLATILE_MEMORY_BARRIER() minipal_memory_barrier()
 #else
 //
 // On VC++, reorderings at the compiler and machine level are prevented by the use of the
@@ -190,6 +192,11 @@ T VolatileLoad(T const * pt)
 template<typename T>
 inline
 T VolatileLoadWithoutBarrier(T const * pt)
+#ifndef DACCESS_COMPILE
+    noexcept(noexcept(T(*(T volatile const*)pt)))
+#else
+    noexcept(noexcept(T(*pt)))
+#endif
 {
 #ifndef DACCESS_COMPILE
     T val = *(T volatile const *)pt;
@@ -268,6 +275,11 @@ void VolatileStore(T* pt, T val)
 template<typename T>
 inline
 void VolatileStoreWithoutBarrier(T* pt, T val)
+#ifndef DACCESS_COMPILE
+    noexcept(noexcept(*(T volatile*)pt = val))
+#else
+    noexcept(noexcept(*pt = val))
+#endif
 {
 #ifndef DACCESS_COMPILE
     *(T volatile *)pt = val;
@@ -286,12 +298,6 @@ void VolatileStoreWithoutBarrier(T* pt, T val)
 // You must instead cast to an int, then to a float.  Or you can call Load on the Volatile<int>, and
 // cast the result to a float.  In general, calling Load or Store explicitly will work around
 // any problems that can't be solved by operator overloading.
-//
-// @TODO: it's not clear that we actually *want* any operator overloading here.  It's in here primarily
-// to ease the task of converting all of the old uses of the volatile keyword, but in the long
-// run it's probably better if users of this class are forced to call Load() and Store() explicitly.
-// This would make it much more clear where the memory barriers are, and which operations are actually
-// being performed, but it will have to wait for another cleanup effort.
 //
 template <typename T>
 class Volatile
@@ -336,6 +342,9 @@ public:
     // Loads the value of the volatile variable atomically without erecting the memory barrier.
     //
     inline T LoadWithoutBarrier() const
+#ifndef DACCESS_COMPILE
+        noexcept(noexcept(T((volatile T&)m_val)))
+#endif
     {
         return ((volatile T &)m_val);
     }
@@ -354,6 +363,9 @@ public:
     // Stores a new value to the volatile variable atomically without erecting the memory barrier.
     //
     inline void StoreWithoutBarrier(const T& val) const
+#ifndef DACCESS_COMPILE
+        noexcept(noexcept(((volatile T&)m_val) = val))
+#endif
     {
         ((volatile T &)m_val) = val;
     }
@@ -364,7 +376,7 @@ public:
     // accessed without using Load and Store, but it is necessary for passing Volatile<T> to APIs like
     // InterlockedIncrement.
     //
-    inline volatile T* GetPointer() { return (volatile T*)&m_val; }
+    inline constexpr volatile T* GetPointer() { return (volatile T*)&m_val; }
 
 
     //
@@ -394,46 +406,7 @@ public:
     // a pointer to a volatile T here, so we cannot accidentally pass this pointer to an API that
     // expects a normal pointer.
     //
-    inline T volatile * operator&() {return this->GetPointer();}
-    inline T volatile const * operator&() const {return this->GetPointer();}
-
-    //
-    // Comparison operators
-    //
-    template<typename TOther>
-    inline bool operator==(const TOther& other) const {return this->Load() == other;}
-
-    template<typename TOther>
-    inline bool operator!=(const TOther& other) const {return this->Load() != other;}
-
-    //
-    // Miscellaneous operators.  Add more as necessary.
-    //
-	inline Volatile<T>& operator+=(T val) {Store(this->Load() + val); return *this;}
-	inline Volatile<T>& operator-=(T val) {Store(this->Load() - val); return *this;}
-    inline Volatile<T>& operator|=(T val) {Store(this->Load() | val); return *this;}
-    inline Volatile<T>& operator&=(T val) {Store(this->Load() & val); return *this;}
-    inline bool operator!() const { return !this->Load();}
-
-    //
-    // Prefix increment
-    //
-    inline Volatile& operator++() {this->Store(this->Load()+1); return *this;}
-
-    //
-    // Postfix increment
-    //
-    inline T operator++(int) {T val = this->Load(); this->Store(val+1); return val;}
-
-    //
-    // Prefix decrement
-    //
-    inline Volatile& operator--() {this->Store(this->Load()-1); return *this;}
-
-    //
-    // Postfix decrement
-    //
-    inline T operator--(int) {T val = this->Load(); this->Store(val-1); return val;}
+    inline constexpr T volatile * operator&() {return this->GetPointer();}
 };
 
 //
@@ -468,6 +441,16 @@ public:
     inline VolatilePtr(const VolatilePtr& other) : Volatile<P>(other)
     {
     }
+
+    //
+    // Bring the base class operator= into scope.
+    //
+    using Volatile<P>::operator=;
+
+    //
+    // Copy assignment operator.
+    //
+    inline VolatilePtr<T,P>& operator=(const VolatilePtr<T,P>& other) {this->Store(other.Load()); return *this;}
 
     //
     // Cast to the pointer type

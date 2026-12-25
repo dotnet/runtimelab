@@ -7,6 +7,7 @@ using System.Text;
 using Xunit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using TestLibrary;
 
 unsafe class ThisCallNative
 {
@@ -16,7 +17,9 @@ unsafe class ThisCallNative
 
 public unsafe class EmptyThisCallTest
 {
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/124219", typeof(PlatformDetection), nameof(PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
     [Fact]
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/131811", typeof(PlatformDetection), nameof(PlatformDetection.IsCoreCLR), nameof(PlatformDetection.IsWasm))]
     public static int TestEntryPoint()
     {
         try
@@ -45,7 +48,7 @@ public unsafe class EmptyThisCallTest
         return 100;
     }
 
-    [UnmanagedCallersOnly(CallConvs = new [] {typeof(CallConvThiscall)})]
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvThiscall)])]
     private static int Foo(void* a)
     {
         return 0;

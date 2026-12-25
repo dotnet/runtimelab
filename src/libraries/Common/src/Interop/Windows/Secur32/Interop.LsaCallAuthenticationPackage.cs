@@ -15,8 +15,9 @@ internal static partial class Interop
             public LUID logonId;
         }
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Secur32)]
-        internal static partial uint LsaCallAuthenticationPackage(
+        internal static unsafe partial uint LsaCallAuthenticationPackage(
             LsaLogonProcessSafeHandle lsaHandle,
             int authenticationPackage,
             in NegotiateCallerNameRequest protocolSubmitBuffer,

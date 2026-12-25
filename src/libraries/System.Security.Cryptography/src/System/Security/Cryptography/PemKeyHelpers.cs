@@ -7,7 +7,7 @@ using System.Security.Cryptography;
 
 namespace System.Security.Cryptography
 {
-    internal static class PemKeyHelpers
+    internal static partial class PemKeyHelpers
     {
         public delegate bool TryExportKeyAction<T>(T arg, Span<byte> destination, out int bytesWritten);
         public delegate bool TryExportEncryptedKeyAction<T, TPassword>(
@@ -17,7 +17,7 @@ namespace System.Security.Cryptography
             Span<byte> destination,
             out int bytesWritten);
 
-        public static unsafe bool TryExportToEncryptedPem<T, TPassword>(
+        public static bool TryExportToEncryptedPem<T, TPassword>(
             T arg,
             ReadOnlySpan<TPassword> password,
             PbeParameters pbeParameters,
@@ -54,7 +54,7 @@ namespace System.Security.Cryptography
             }
         }
 
-        public static unsafe bool TryExportToPem<T>(
+        public static bool TryExportToPem<T>(
             T arg,
             string label,
             TryExportKeyAction<T> exporter,

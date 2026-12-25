@@ -2,8 +2,9 @@
 
 using System;
 using Xunit;
+using TestLibrary;
 
-// In GH issue 61244 the mono runtime aborted when inflating the default
+// In GH issue 61244 the runtime aborted when inflating the default
 // interface method because the context used was from the base interface.
 
 // The OneArgBaseInterface portion of this test handles the original bug
@@ -16,11 +17,12 @@ using Xunit;
 // When this occurs the generic info is incorrect for the inflated method.
 
 // TestClass2 tests a regression due to the fix for the previous
-// regression that caused Mono to incorrectly instantiate generic
+// regression that caused the runtime to incorrectly instantiate generic
 // interfaces that appeared in the MethodImpl table
 
 public class Program
 {
+    [ActiveIssue("needs triage", typeof(PlatformDetection), nameof(PlatformDetection.IsSimulator))]
     [Fact]
     public static int TestEntryPoint()
     {

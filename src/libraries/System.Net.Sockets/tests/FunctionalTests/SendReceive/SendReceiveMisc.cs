@@ -10,7 +10,7 @@ namespace System.Net.Sockets.Tests
 {
     public class SendReceiveMisc
     {
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         public void SendRecvIovMaxTcp_Success()
         {
             // sending/receiving more than IOV_MAX segments causes EMSGSIZE on some platforms.
@@ -76,7 +76,7 @@ namespace System.Net.Sockets.Tests
             }
         }
 
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         public void SendIovMaxUdp_SuccessOrMessageSize()
         {
             // sending more than IOV_MAX segments causes EMSGSIZE on some platforms.
@@ -117,7 +117,7 @@ namespace System.Net.Sockets.Tests
             }
         }
 
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         public async Task ReceiveIovMaxUdp_SuccessOrMessageSize()
         {
             // receiving more than IOV_MAX segments causes EMSGSIZE on some platforms.
@@ -190,7 +190,7 @@ namespace System.Net.Sockets.Tests
             await receiveTask;
         }
 
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         [SkipOnPlatform(TestPlatforms.Windows, "All data is sent, even when very large (100M).")]
         public void SocketSendWouldBlock_ReturnsBytesSent()
         {
@@ -219,7 +219,7 @@ namespace System.Net.Sockets.Tests
             }
         }
 
-        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
         [PlatformSpecific(TestPlatforms.AnyUnix)]
         public async Task Socket_ReceiveFlags_Success()
         {
@@ -284,39 +284,41 @@ namespace System.Net.Sockets.Tests
             }
         }
 
-        [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsThreadingSupported))]
-        [InlineData(true)]
-        [InlineData(false)]
-        public void ReceiveFrom_MultipleRounds_Success(bool async)
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMultithreadingSupported))]
+        public void ReceiveFrom_MultipleRounds_Success()
         {
             using (var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
             {
-                socket.ReceiveTimeout = 100;
+                socket.ReceiveTimeout = TestSettings.FailingTestTimeout;
                 socket.BindToAnonymousPort(IPAddress.Loopback);
 
                 var address = new SocketAddress(AddressFamily.InterNetwork);
                 var buffer = new byte[100];
-                int receivedLength;
-
                 for (int i = 0; i < 5; i++)
                 {
                     try
                     {
-                        if (async)
-                        {
-                            using var cts = new CancellationTokenSource();
-                            cts.CancelAfter(100);
-                            receivedLength = socket.ReceiveFromAsync(buffer, SocketFlags.None, address, cts.Token).AsTask().GetAwaiter().GetResult();
-                        }
-                        else
-                        {
-                            receivedLength = socket.ReceiveFrom(buffer, SocketFlags.None, address);
-                        }
-                        Assert.Equal(0, receivedLength);
+                        Assert.Equal(0, socket.ReceiveFrom(buffer, SocketFlags.None, address));
                     }
                     catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut) { }
-                    catch (OperationCanceledException) { }
                 }
+            }
+        }
+
+        [Fact]
+        public async Task ReceiveFromAsync_MultipleCanceledRounds_Success()
+        {
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            socket.BindToAnonymousPort(IPAddress.Loopback);
+
+            var address = new SocketAddress(AddressFamily.InterNetwork);
+            var buffer = new byte[100];
+            for (int i = 0; i < 5; i++)
+            {
+                using var cts = new CancellationTokenSource(TestSettings.FailingTestTimeout);
+                await AssertExtensions.CanceledAsync(cts.Token,
+                    socket.ReceiveFromAsync(buffer, SocketFlags.None, address, cts.Token).AsTask())
+                    .WaitAsync(TestSettings.PassingTestTimeout);
             }
         }
     }

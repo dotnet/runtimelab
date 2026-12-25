@@ -1,15 +1,9 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
-//
 
-//
 ////////////////////////////////////////////////////////////////////////////////
 // This module defines a Utility Class used by reflection
-//
-//
-
 ////////////////////////////////////////////////////////////////////////////////
-
 
 #ifndef __INVOKEUTIL_H__
 #define __INVOKEUTIL_H__
@@ -41,32 +35,15 @@ struct InterfaceMapData
 
 #include <poppack.h>
 
-class ArgDestination;
-
-// This class abstracts the functionality which creats the
-//  parameters on the call stack and deals with the return type
-//  inside reflection.
-//
+// Helpers for reflection field access, primitive conversions, and exception wrapping.
 class InvokeUtil
 {
 
 public:
-    static void CopyArg(TypeHandle th, PVOID argRef, ArgDestination *argDest);
-
-    // Given a type, this routine will convert an return value representing that
-    //  type into an ObjectReference.  If the type is a primitive, the
-    //  value is wrapped in one of the Value classes.
-    static OBJECTREF CreateObjectAfterInvoke(TypeHandle th, void * pValue);
-
     // This is a special purpose Exception creation function.  It
     //  creates the TargetInvocationException placing the passed
     //  exception into it.
     static OBJECTREF CreateTargetExcept(OBJECTREF* except);
-
-    // This is a special purpose Exception creation function.  It
-    //  creates the ReflectionClassLoadException placing the passed
-    //  classes array and exception array into it.
-    static OBJECTREF CreateClassLoadExcept(OBJECTREF* classes,OBJECTREF* except);
 
     // Validate that the field can be widened for Set
     static void ValidField(TypeHandle th, OBJECTREF* value);
@@ -138,9 +115,9 @@ public:
     // SetValidField
     // Given an target object, a value object and a field this method will set the field
     //  on the target object.  The field must be validate before calling this.
-    static void SetValidField(CorElementType fldType, TypeHandle fldTH, FieldDesc* pField, OBJECTREF* target, OBJECTREF* value, TypeHandle declaringType, CLR_BOOL *pIsClassInitialized);
+    static void SetValidField(CorElementType fldType, TypeHandle fldTH, FieldDesc* pField, OBJECTREF* target, OBJECTREF* value, TypeHandle declaringType, BOOL *pIsClassInitialized);
 
-    static OBJECTREF GetFieldValue(FieldDesc* pField, TypeHandle fieldType, OBJECTREF* target, TypeHandle declaringType, CLR_BOOL *pIsClassInitialized);
+    static OBJECTREF GetFieldValue(FieldDesc* pField, TypeHandle fieldType, OBJECTREF* target, TypeHandle declaringType, BOOL *pIsClassInitialized);
 
     // ValidateObjectTarget
     // This method will validate the Object/Target relationship

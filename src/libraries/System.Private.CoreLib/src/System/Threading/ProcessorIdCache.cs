@@ -22,11 +22,15 @@ namespace System.Threading
         // We will not adjust higher than this though.
         private const int MaxIdRefreshRate = 5000;
 
+        // a speed check will determine refresh rate of the cache and will report if caching is not advisable.
+        // we will record that in a readonly static so that it could become a JIT constant and bypass caching entirely.
+        private static readonly bool s_isProcessorNumberReallyFast = ProcessorIdCache.ProcessorNumberSpeedCheck();
+
         private static int RefreshCurrentProcessorId()
         {
             int currentProcessorId = Thread.GetCurrentProcessorNumber();
 
-            // On Unix, GetCurrentProcessorNumber() is implemented in terms of sched_getcpu, which
+            // On Unix, GetCurrentProcessorNumber() is implemented in terms of sched_getcpu or pthread_cpu_number_np, which
             // doesn't exist on all platforms.  On those it doesn't exist on, GetCurrentProcessorNumber()
             // returns -1.  As a fallback in that case and to spread the threads across the buckets
             // by default, we use the current managed thread ID as a proxy.
@@ -44,6 +48,9 @@ namespace System.Threading
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static int GetCurrentProcessorId()
         {
+            if (s_isProcessorNumberReallyFast)
+                return Thread.GetCurrentProcessorNumber();
+
             int currentProcessorIdCache = t_currentProcessorIdCache--;
             if ((currentProcessorIdCache & ProcessorIdCacheCountDownMask) == 0)
             {

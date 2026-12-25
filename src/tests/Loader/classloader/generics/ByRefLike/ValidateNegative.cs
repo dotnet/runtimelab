@@ -8,11 +8,11 @@ using System.Runtime.InteropServices;
 using InvalidCSharpNegative;
 
 using Xunit;
+using TestLibrary;
 
 public class ValidateNegative
 {
     [Fact]
-    [SkipOnMono("https://github.com/dotnet/runtime/issues/99820")]
     public static void AllowByRefLike_Substituted_For_NonByRefLike_Invalid()
     {
         Console.WriteLine($"{nameof(AllowByRefLike_Substituted_For_NonByRefLike_Invalid)}...");
@@ -20,7 +20,6 @@ public class ValidateNegative
         Assert.Throws<TypeLoadException>(() => { Exec.TypeSubstitutionInterfaceImplementationAllowByRefLikeIntoNonByRefLike(); });
         Assert.Throws<TypeLoadException>(() => { Exec.OverrideMethodNotByRefLike(); });
     }
-
     [Fact]
     public static void AllowByRefLike_Substituted_For_NonByRefLike_Invalid_Class()
     {

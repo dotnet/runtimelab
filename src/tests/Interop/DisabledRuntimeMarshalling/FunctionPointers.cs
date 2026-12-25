@@ -5,8 +5,10 @@ using System;
 using System.Runtime.InteropServices;
 using Xunit;
 using static DisabledRuntimeMarshallingNative;
+using TestLibrary;
 
 namespace DisabledRuntimeMarshalling;
+
 
 [ActiveIssue("https://github.com/dotnet/runtime/issues/91388", typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
 public unsafe class FunctionPointers

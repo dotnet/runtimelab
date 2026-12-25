@@ -8,9 +8,10 @@ internal static partial class Interop
 {
     internal static partial class Crypt32
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Crypt32, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        public static partial bool CertSaveStore(
+        public static unsafe partial bool CertSaveStore(
             SafeCertStoreHandle hCertStore,
             CertEncodingType dwMsgAndCertEncodingType,
             CertStoreSaveAs dwSaveAs,

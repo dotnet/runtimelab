@@ -33,7 +33,7 @@ namespace System.Net.Security
     public delegate bool RemoteCertificateValidationCallback(object sender, X509Certificate? certificate, X509Chain? chain, SslPolicyErrors sslPolicyErrors);
 
     // A user delegate used to select local SSL certificate.
-    public delegate X509Certificate LocalCertificateSelectionCallback(object sender, string targetHost, X509CertificateCollection localCertificates, X509Certificate? remoteCertificate, string[] acceptableIssuers);
+    public delegate X509Certificate? LocalCertificateSelectionCallback(object sender, string targetHost, X509CertificateCollection localCertificates, X509Certificate? remoteCertificate, string[] acceptableIssuers);
 
     public delegate X509Certificate ServerCertificateSelectionCallback(object sender, string? hostName);
 
@@ -220,6 +220,11 @@ namespace System.Net.Security
             _sslAuthenticationOptions.SslStreamProxy = new SslStream.JavaProxy(sslStream: this);
 #endif
 
+#if !TARGET_WINDOWS && !SYSNETSECURITY_NO_OPENSSL
+            _sslAuthenticationOptions.SslStream = this;
+            _sslAuthenticationOptions.RemoteCertificateValidator = VerifyRemoteCertificate;
+#endif
+
             if (NetEventSource.Log.IsEnabled()) NetEventSource.Log.SslStreamCtor(this, innerStream);
         }
 
@@ -228,14 +233,14 @@ namespace System.Net.Security
         //
         public virtual IAsyncResult BeginAuthenticateAsClient(string targetHost, AsyncCallback? asyncCallback, object? asyncState)
         {
-            return BeginAuthenticateAsClient(targetHost, null, SecurityProtocol.SystemDefaultSecurityProtocols, false,
+            return BeginAuthenticateAsClient(targetHost, null, SslProtocols.None, false,
                                            asyncCallback, asyncState);
         }
 
         public virtual IAsyncResult BeginAuthenticateAsClient(string targetHost, X509CertificateCollection? clientCertificates,
                                                             bool checkCertificateRevocation, AsyncCallback? asyncCallback, object? asyncState)
         {
-            return BeginAuthenticateAsClient(targetHost, clientCertificates, SecurityProtocol.SystemDefaultSecurityProtocols, checkCertificateRevocation, asyncCallback, asyncState);
+            return BeginAuthenticateAsClient(targetHost, clientCertificates, SslProtocols.None, checkCertificateRevocation, asyncCallback, asyncState);
         }
 
         public virtual IAsyncResult BeginAuthenticateAsClient(string targetHost, X509CertificateCollection? clientCertificates,
@@ -265,7 +270,7 @@ namespace System.Net.Security
         public virtual IAsyncResult BeginAuthenticateAsServer(X509Certificate serverCertificate, AsyncCallback? asyncCallback, object? asyncState)
 
         {
-            return BeginAuthenticateAsServer(serverCertificate, false, SecurityProtocol.SystemDefaultSecurityProtocols, false,
+            return BeginAuthenticateAsServer(serverCertificate, false, SslProtocols.None, false,
                                                           asyncCallback,
                                                           asyncState);
         }
@@ -273,7 +278,7 @@ namespace System.Net.Security
         public virtual IAsyncResult BeginAuthenticateAsServer(X509Certificate serverCertificate, bool clientCertificateRequired,
                                                             bool checkCertificateRevocation, AsyncCallback? asyncCallback, object? asyncState)
         {
-            return BeginAuthenticateAsServer(serverCertificate, clientCertificateRequired, SecurityProtocol.SystemDefaultSecurityProtocols, checkCertificateRevocation, asyncCallback, asyncState);
+            return BeginAuthenticateAsServer(serverCertificate, clientCertificateRequired, SslProtocols.None, checkCertificateRevocation, asyncCallback, asyncState);
         }
 
         public virtual IAsyncResult BeginAuthenticateAsServer(X509Certificate serverCertificate, bool clientCertificateRequired,
@@ -307,12 +312,12 @@ namespace System.Net.Security
         #region Synchronous methods
         public virtual void AuthenticateAsClient(string targetHost)
         {
-            AuthenticateAsClient(targetHost, null, SecurityProtocol.SystemDefaultSecurityProtocols, false);
+            AuthenticateAsClient(targetHost, null, SslProtocols.None, false);
         }
 
         public virtual void AuthenticateAsClient(string targetHost, X509CertificateCollection? clientCertificates, bool checkCertificateRevocation)
         {
-            AuthenticateAsClient(targetHost, clientCertificates, SecurityProtocol.SystemDefaultSecurityProtocols, checkCertificateRevocation);
+            AuthenticateAsClient(targetHost, clientCertificates, SslProtocols.None, checkCertificateRevocation);
         }
 
         public virtual void AuthenticateAsClient(string targetHost, X509CertificateCollection? clientCertificates, SslProtocols enabledSslProtocols, bool checkCertificateRevocation)
@@ -341,12 +346,12 @@ namespace System.Net.Security
 
         public virtual void AuthenticateAsServer(X509Certificate serverCertificate)
         {
-            AuthenticateAsServer(serverCertificate, false, SecurityProtocol.SystemDefaultSecurityProtocols, false);
+            AuthenticateAsServer(serverCertificate, false, SslProtocols.None, false);
         }
 
         public virtual void AuthenticateAsServer(X509Certificate serverCertificate, bool clientCertificateRequired, bool checkCertificateRevocation)
         {
-            AuthenticateAsServer(serverCertificate, clientCertificateRequired, SecurityProtocol.SystemDefaultSecurityProtocols, checkCertificateRevocation);
+            AuthenticateAsServer(serverCertificate, clientCertificateRequired, SslProtocols.None, checkCertificateRevocation);
         }
 
         public virtual void AuthenticateAsServer(X509Certificate serverCertificate, bool clientCertificateRequired, SslProtocols enabledSslProtocols, bool checkCertificateRevocation)
@@ -375,7 +380,7 @@ namespace System.Net.Security
         #region Task-based async public methods
         public virtual Task AuthenticateAsClientAsync(string targetHost) => AuthenticateAsClientAsync(targetHost, null, false);
 
-        public virtual Task AuthenticateAsClientAsync(string targetHost, X509CertificateCollection? clientCertificates, bool checkCertificateRevocation) => AuthenticateAsClientAsync(targetHost, clientCertificates, SecurityProtocol.SystemDefaultSecurityProtocols, checkCertificateRevocation);
+        public virtual Task AuthenticateAsClientAsync(string targetHost, X509CertificateCollection? clientCertificates, bool checkCertificateRevocation) => AuthenticateAsClientAsync(targetHost, clientCertificates, SslProtocols.None, checkCertificateRevocation);
 
         public virtual Task AuthenticateAsClientAsync(string targetHost, X509CertificateCollection? clientCertificates, SslProtocols enabledSslProtocols, bool checkCertificateRevocation)
         {
@@ -401,7 +406,7 @@ namespace System.Net.Security
         }
 
         public virtual Task AuthenticateAsServerAsync(X509Certificate serverCertificate) =>
-            AuthenticateAsServerAsync(serverCertificate, false, SecurityProtocol.SystemDefaultSecurityProtocols, false);
+            AuthenticateAsServerAsync(serverCertificate, false, SslProtocols.None, false);
 
         public virtual Task AuthenticateAsServerAsync(X509Certificate serverCertificate, bool clientCertificateRequired, bool checkCertificateRevocation)
         {
@@ -580,6 +585,7 @@ namespace System.Net.Security
             }
         }
 
+        [Obsolete(Obsoletions.TlsCipherAlgorithmEnumsMessage, DiagnosticId = Obsoletions.TlsCipherAlgorithmEnumsDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
         public virtual CipherAlgorithmType CipherAlgorithm
         {
             get
@@ -589,6 +595,7 @@ namespace System.Net.Security
             }
         }
 
+        [Obsolete(Obsoletions.TlsCipherAlgorithmEnumsMessage, DiagnosticId = Obsoletions.TlsCipherAlgorithmEnumsDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
         public virtual int CipherStrength
         {
             get
@@ -598,6 +605,7 @@ namespace System.Net.Security
             }
         }
 
+        [Obsolete(Obsoletions.TlsCipherAlgorithmEnumsMessage, DiagnosticId = Obsoletions.TlsCipherAlgorithmEnumsDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
         public virtual HashAlgorithmType HashAlgorithm
         {
             get
@@ -607,6 +615,7 @@ namespace System.Net.Security
             }
         }
 
+        [Obsolete(Obsoletions.TlsCipherAlgorithmEnumsMessage, DiagnosticId = Obsoletions.TlsCipherAlgorithmEnumsDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
         public virtual int HashStrength
         {
             get
@@ -616,6 +625,7 @@ namespace System.Net.Security
             }
         }
 
+        [Obsolete(Obsoletions.TlsCipherAlgorithmEnumsMessage, DiagnosticId = Obsoletions.TlsCipherAlgorithmEnumsDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
         public virtual ExchangeAlgorithmType KeyExchangeAlgorithm
         {
             get
@@ -625,6 +635,7 @@ namespace System.Net.Security
             }
         }
 
+        [Obsolete(Obsoletions.TlsCipherAlgorithmEnumsMessage, DiagnosticId = Obsoletions.TlsCipherAlgorithmEnumsDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
         public virtual int KeyExchangeStrength
         {
             get
@@ -724,13 +735,21 @@ namespace System.Net.Security
             // we get null when called for the first-time, or concurrent read or write operation
             var manager = Interlocked.Exchange(ref field, null) ?? new PoolingPointerMemoryManager();
 
-            manager.Reset(pointer, length);
+            // SAFETY: To be audited
+            unsafe
+            {
+                manager.Reset(pointer, length);
+            }
             return manager;
         }
 
-        private static unsafe void ReturnPointerMemoryManager(ref PoolingPointerMemoryManager? field, PoolingPointerMemoryManager manager)
+        private static void ReturnPointerMemoryManager(ref PoolingPointerMemoryManager? field, PoolingPointerMemoryManager manager)
         {
-            manager.Reset(null, 0);
+            // SAFETY: To be audited
+            unsafe
+            {
+                manager.Reset(null, 0);
+            }
             field = manager;
         }
 
@@ -770,27 +789,33 @@ namespace System.Net.Security
             return bytesRead == 1 ? oneByte : -1;
         }
 
-        public override unsafe int Read(Span<byte> buffer)
+        /// <inheritdoc />
+        public override int Read(Span<byte> buffer)
         {
             ThrowIfExceptionalOrNotAuthenticated();
 
-            fixed (byte* ptr = &MemoryMarshal.GetReference(buffer))
+            // SAFETY: To be audited
+            unsafe
             {
-                PoolingPointerMemoryManager memoryManager = RentPointerMemoryManager(ref _readPointerMemoryManager, ptr, buffer.Length);
+                fixed (byte* ptr = &MemoryMarshal.GetReference(buffer))
+                {
+                    PoolingPointerMemoryManager memoryManager = RentPointerMemoryManager(ref _readPointerMemoryManager, ptr, buffer.Length);
 
-                try
-                {
-                    ValueTask<int> vt = ReadAsyncInternal<SyncReadWriteAdapter>(memoryManager.Memory, default(CancellationToken));
-                    Debug.Assert(vt.IsCompleted, "Sync operation must have completed synchronously");
-                    return vt.GetAwaiter().GetResult();
-                }
-                finally
-                {
-                    ReturnPointerMemoryManager(ref _readPointerMemoryManager, memoryManager);
+                    try
+                    {
+                        ValueTask<int> vt = ReadAsyncInternal<SyncReadWriteAdapter>(memoryManager.Memory, default(CancellationToken));
+                        Debug.Assert(vt.IsCompleted, "Sync operation must have completed synchronously");
+                        return vt.GetAwaiter().GetResult();
+                    }
+                    finally
+                    {
+                        ReturnPointerMemoryManager(ref _readPointerMemoryManager, memoryManager);
+                    }
                 }
             }
         }
 
+        /// <inheritdoc />
         public override int Read(byte[] buffer, int offset, int count)
         {
             ThrowIfExceptionalOrNotAuthenticated();
@@ -800,31 +825,38 @@ namespace System.Net.Security
             return vt.GetAwaiter().GetResult();
         }
 
+        /// <inheritdoc />
         public override void WriteByte(byte value) => Write(new ReadOnlySpan<byte>(ref value));
 
-        public override unsafe void Write(ReadOnlySpan<byte> buffer)
+        /// <inheritdoc />
+        public override void Write(ReadOnlySpan<byte> buffer)
         {
             ThrowIfExceptionalOrNotAuthenticated();
 
-            fixed (byte* ptr = &MemoryMarshal.GetReference(buffer))
+            // SAFETY: To be audited
+            unsafe
             {
-                PoolingPointerMemoryManager memoryManager = RentPointerMemoryManager(ref _writePointerMemoryManager, ptr, buffer.Length);
+                fixed (byte* ptr = &MemoryMarshal.GetReference(buffer))
+                {
+                    PoolingPointerMemoryManager memoryManager = RentPointerMemoryManager(ref _writePointerMemoryManager, ptr, buffer.Length);
 
-                try
-                {
-                    ValueTask vt = WriteAsyncInternal<SyncReadWriteAdapter>(memoryManager.Memory, default(CancellationToken));
-                    Debug.Assert(vt.IsCompleted, "Sync operation must have completed synchronously");
-                    vt.GetAwaiter().GetResult();
-                }
-                finally
-                {
-                    ReturnPointerMemoryManager(ref _writePointerMemoryManager, memoryManager);
+                    try
+                    {
+                        ValueTask vt = WriteAsyncInternal<SyncReadWriteAdapter>(memoryManager.Memory, default(CancellationToken));
+                        Debug.Assert(vt.IsCompleted, "Sync operation must have completed synchronously");
+                        vt.GetAwaiter().GetResult();
+                    }
+                    finally
+                    {
+                        ReturnPointerMemoryManager(ref _writePointerMemoryManager, memoryManager);
+                    }
                 }
             }
         }
 
         public void Write(byte[] buffer) => Write(buffer, 0, buffer.Length);
 
+        /// <inheritdoc />
         public override void Write(byte[] buffer, int offset, int count)
         {
             ThrowIfExceptionalOrNotAuthenticated();
@@ -921,7 +953,8 @@ namespace System.Net.Security
         {
             ThrowIfExceptional();
 
-            if (!IsAuthenticated)
+            // if the Protocol is set then rest of the ConnectionInfo is valid
+            if (_connectionInfo.Protocol == 0)
             {
                 ThrowNotAuthenticated();
             }
@@ -958,30 +991,42 @@ namespace System.Net.Security
         // (non-generic) copy of the PointerMemoryManager<T> which supports resetting the stored
         // pointer to allow pooling its instances instead of allocating a new one per Read/Write call.
         // The memory ponted to by the intenal poiner is assumed to be externally pinned (or naive memory).
-        internal sealed unsafe class PoolingPointerMemoryManager : MemoryManager<byte>
+        internal sealed class PoolingPointerMemoryManager : MemoryManager<byte>
         {
-            private byte* _pointer;
+            private unsafe byte* _pointer;
             private int _length;
 
             protected override void Dispose(bool disposing)
             {
             }
 
-            public void Reset(byte* pointer, int length)
+            public unsafe void Reset(byte* pointer, int length)
             {
-                _pointer = pointer;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    _pointer = pointer;
+                }
                 _length = length;
             }
 
             public override Span<byte> GetSpan()
             {
-                return new Span<byte>(_pointer, _length);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    return new Span<byte>(_pointer, _length);
+                }
             }
 
             public override MemoryHandle Pin(int elementIndex = 0)
             {
                 // memory assumed to be pinned already
-                return new MemoryHandle(_pointer + elementIndex, default, null);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    return new MemoryHandle(_pointer + elementIndex, default, null);
+                }
             }
 
             public override void Unpin()

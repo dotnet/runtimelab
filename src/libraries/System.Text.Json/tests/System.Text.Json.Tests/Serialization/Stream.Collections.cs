@@ -19,7 +19,6 @@ namespace System.Text.Json.Serialization.Tests
         public class Witness<T> { }
 
         [Theory]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/35927", typeof(PlatformDetection), nameof(PlatformDetection.IsMonoInterpreter))]
         [ActiveIssue("https://github.com/dotnet/runtime/issues/35927", TestPlatforms.Browser)]
         [ActiveIssue("https://github.com/dotnet/runtime/issues/59678", typeof(PlatformDetection), nameof(PlatformDetection.IsOSX), nameof(PlatformDetection.IsX64Process))]
         [MemberData(nameof(GetTestedCollectionData))]
@@ -369,11 +368,11 @@ namespace System.Text.Json.Serialization.Tests
         [InlineData("}")]
         [InlineData("[")]
         [InlineData("]")]
-        public void DeserializeDictionaryStartsWithInvalidJson(string json)
+        public async Task DeserializeDictionaryStartsWithInvalidJson(string json)
         {
             foreach (Type type in CollectionTestTypes.DictionaryTypes<string>())
             {
-                Assert.ThrowsAsync<JsonException>(async () =>
+                await Assert.ThrowsAsync<JsonException>(async () =>
                 {
                     using (var memoryStream = new MemoryStream(Encoding.UTF8.GetBytes(json)))
                     {
@@ -403,7 +402,7 @@ namespace System.Text.Json.Serialization.Tests
 
             foreach (Type type in ObjectNotationTypes<int>())
             {
-                Assert.Equal(@"{""Key"":0,""Value"":0}", JsonSerializer.Serialize(GetEmptyCollection<int>(type)));
+                Assert.Equal("""{"Key":0,"Value":0}""", JsonSerializer.Serialize(GetEmptyCollection<int>(type)));
             }
         }
     }

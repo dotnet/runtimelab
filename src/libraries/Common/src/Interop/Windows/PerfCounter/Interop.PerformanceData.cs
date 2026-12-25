@@ -9,12 +9,13 @@ internal static partial class Interop
 {
     internal static partial class PerfCounter
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Advapi32)]
-        internal static partial uint PerfStopProvider(
+        internal static unsafe partial uint PerfStopProvider(
             IntPtr hProvider
         );
 
-        internal unsafe delegate uint PERFLIBREQUEST(
+        internal delegate uint PERFLIBREQUEST(
             uint RequestCode,
             void* Buffer,
             uint BufferSize
@@ -53,13 +54,15 @@ internal static partial class Interop
             internal uint InstanceNameSize;
         }
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Advapi32)]
-        internal static partial uint PerfStartProvider(
+        internal static unsafe partial uint PerfStartProvider(
             ref Guid ProviderGuid,
             PERFLIBREQUEST ControlCallback,
             out SafePerfProviderHandle phProvider
         );
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Advapi32, SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         internal static unsafe partial PerfCounterSetInstanceStruct* PerfCreateInstance(
             SafePerfProviderHandle hProvider,
@@ -68,6 +71,7 @@ internal static partial class Interop
             uint dwInstance
         );
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Advapi32)]
         internal static unsafe partial uint PerfSetCounterSetInfo(
             SafePerfProviderHandle hProvider,
@@ -75,12 +79,14 @@ internal static partial class Interop
             uint dwTemplateSize
         );
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Advapi32)]
         internal static unsafe partial uint PerfDeleteInstance(
             SafePerfProviderHandle hProvider,
             PerfCounterSetInstanceStruct* InstanceBlock
         );
 
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Advapi32)]
         internal static unsafe partial uint PerfSetCounterRefValue(
             SafePerfProviderHandle hProvider,

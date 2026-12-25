@@ -20,29 +20,13 @@ Linux/macOS:
 
 ## Running
 
-The `corerun` binary accepts a `dotenv` file format. The following environment variables are recommended to run the interpreter.
-
-The following environment variables can be pasted into a file and passed to the `corerun` binary using the `-e` flag.
+The `corerun` binary accepts a `dotenv` file format. The following environment variable can be pasted into a file and passed to the `corerun` binary using the `-e` flag. It runs everything in the interpreter, without falling back to ReadyToRun code or the JIT.
 
 ```
-DOTNET_TieredCompilation=0
-DOTNET_ReadyToRun=0
-DOTNET_InterpreterDoLoopMethods=1
-DOTNET_InterpreterFallback=0
-DOTNET_ForceInterpreter=1
-DOTNET_InterpreterUseCaching=0
-DOTNET_InterpreterHWIntrinsicsIsSupportedFalse=1
+DOTNET_InterpMode=3
 ```
 
-The following are helpful in debugging hangs and the "current state" of the interpreter.
-
-```
-DOTNET_TraceInterpreterEntries=1
-DOTNET_TraceInterpreterIL=1
-```
-
-Many verification steps assume the following is disabled.
-`DOTNET_InterpreterLooseRules=0`
+See `src/coreclr/interpreter/interpconfigvalues.h` for the other modes, and for the settings that select, list and dump interpreted methods.
 
 ## Running IL scenarios
 

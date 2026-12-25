@@ -15,10 +15,6 @@
 #include "mdlog.h"
 #include "importhelper.h"
 
-#ifdef _MSC_VER
-#pragma warning(disable: 4102)
-#endif
-
 //*******************************************************************************
 // Get the properties for the given Assembly token.
 //*******************************************************************************
@@ -198,7 +194,7 @@ STDMETHODIMP RegMeta::GetExportedTypeProps(   // S_OK or error.
         LPCSTR  szTypeName;
 
         IfFailGo(pMiniMd->getTypeNamespaceOfExportedType(pRecord, &szTypeNamespace));
-        PREFIX_ASSUME(szTypeNamespace != NULL);
+        _ASSERTE(szTypeNamespace != NULL);
         MAKE_WIDEPTR_FROMUTF8_NOTHROW(wzTypeNamespace, szTypeNamespace);
         IfNullGo(wzTypeNamespace);
 
@@ -378,34 +374,12 @@ STDMETHODIMP RegMeta::EnumExportedTypes(           // S_OK or error
         // instantiate a new ENUM.
         CMiniMdRW       *pMiniMd = &(m_pStgdb->m_MiniMd);
 
-        if (pMiniMd->HasDelete() &&
-            ((m_OptionValue.m_ImportOption & MDImportOptionAllExportedTypes) == 0))
-        {
-            IfFailGo( HENUMInternal::CreateDynamicArrayEnum( mdtExportedType, &pEnum) );
-
-            // add all Types to the dynamic array if name is not _Delete
-            for (ULONG index = 1; index <= pMiniMd->getCountExportedTypes(); index ++ )
-            {
-                ExportedTypeRec *pRec;
-                IfFailGo(pMiniMd->GetExportedTypeRecord(index, &pRec));
-                LPCSTR szTypeName;
-                IfFailGo(pMiniMd->getTypeNameOfExportedType(pRec, &szTypeName));
-                if (IsDeletedName(szTypeName))
-                {
-                    continue;
-                }
-                IfFailGo( HENUMInternal::AddElementToEnum(pEnum, TokenFromRid(index, mdtExportedType) ) );
-            }
-        }
-        else
-        {
-            // create the enumerator.
-            IfFailGo(HENUMInternal::CreateSimpleEnum(
-                mdtExportedType,
-                1,
-                pMiniMd->getCountExportedTypes() + 1,
-                &pEnum) );
-        }
+        // create the enumerator.
+        IfFailGo(HENUMInternal::CreateSimpleEnum(
+            mdtExportedType,
+            1,
+            pMiniMd->getCountExportedTypes() + 1,
+            &pEnum) );
 
         // set the output parameter.
         *ppmdEnum = pEnum;
@@ -572,7 +546,7 @@ ErrExit:
 }   // RegMeta::FindManifestResourceByName
 
 //*******************************************************************************
-// Used to find assemblies either in Fusion cache or on disk at build time.
+// Used to find assemblies either on disk at build time.
 //*******************************************************************************
 STDMETHODIMP RegMeta::FindAssembliesByName( // S_OK or error
         LPCWSTR  szAppBase,           // [IN] optional - can be NULL
@@ -582,10 +556,5 @@ STDMETHODIMP RegMeta::FindAssembliesByName( // S_OK or error
         ULONG    cMax,                // [IN] The max number to put
         ULONG    *pcAssemblies)       // [OUT] The number of assemblies returned.
 {
-#ifdef FEATURE_METADATA_IN_VM
-    return COR_E_NOTSUPPORTED;
-#else //!FEATURE_METADATA_IN_VM
-    // Calls to fusion are not supported outside VM
     return E_NOTIMPL;
-#endif //!FEATURE_METADATA_IN_VM
 } // RegMeta::FindAssembliesByName

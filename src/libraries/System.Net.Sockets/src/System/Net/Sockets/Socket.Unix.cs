@@ -37,7 +37,9 @@ namespace System.Net.Sockets
             set => _handle.PreferInlineCompletions = value;
         }
 
-        partial void ValidateForMultiConnect(bool isMultiEndpoint)
+        internal bool CanProceedWithMultiConnect => !_handle.ExposedHandleOrUntrackedConfiguration;
+
+        partial void ValidateForMultiConnect()
         {
             // ValidateForMultiConnect is called before any {Begin}Connect{Async} call,
             // regardless of whether it's targeting an endpoint with multiple addresses.
@@ -47,7 +49,7 @@ namespace System.Net.Sockets
             // only targeting a single address, but it already experienced a failure in a
             // previous connect call, then this is logically part of a multi endpoint connect,
             // and the same logic applies.  Either way, in such a situation we throw.
-            if (_handle.ExposedHandleOrUntrackedConfiguration && (isMultiEndpoint || _handle.LastConnectFailed))
+            if (_handle.ExposedHandleOrUntrackedConfiguration && _handle.LastConnectFailed)
             {
                 ThrowMultiConnectNotSupported();
             }
@@ -58,14 +60,19 @@ namespace System.Net.Sockets
             Debug.Assert(!_handle.LastConnectFailed);
         }
 
-        private static unsafe void LoadSocketTypeFromHandle(
+        private static void LoadSocketTypeFromHandle(
             SafeSocketHandle handle, out AddressFamily addressFamily, out SocketType socketType, out ProtocolType protocolType, out bool blocking, out bool isListening, out bool isSocket)
         {
             if (OperatingSystem.IsWasi())
             {
                 // FIXME: Unify with unix after https://github.com/WebAssembly/wasi-libc/issues/537
                 blocking = false;
-                Interop.Error e = Interop.Sys.GetSocketType(handle, out addressFamily, out socketType, out protocolType, out isListening);
+                Interop.Error e;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    e = Interop.Sys.GetSocketType(handle, out addressFamily, out socketType, out protocolType, out isListening);
+                }
                 if (e == Interop.Error.ENOTSOCK)
                 {
                     throw new SocketException((int)SocketError.NotSocket);
@@ -74,9 +81,14 @@ namespace System.Net.Sockets
                 return;
             }
 
-            if (Interop.Sys.FStat(handle, out Interop.Sys.FileStatus stat) == -1)
+            Interop.Sys.FileStatus stat;
+            // SAFETY: To be audited
+            unsafe
             {
-                throw new SocketException((int)SocketError.NotSocket);
+                if (Interop.Sys.FStat(handle, out stat) == -1)
+                {
+                    throw new SocketException((int)SocketError.NotSocket);
+                }
             }
             isSocket = (stat.Mode & Interop.Sys.FileTypes.S_IFSOCK) == Interop.Sys.FileTypes.S_IFSOCK;
 
@@ -88,7 +100,12 @@ namespace System.Net.Sockets
                 // address family, socket type, and protocol type, respectively.  On macOS, this will only succeed
                 // in getting the socket type, and the others will be unknown.  Subsequently the Socket ctor
                 // can use getsockname to retrieve the address family as part of trying to get the local end point.
-                Interop.Error e = Interop.Sys.GetSocketType(handle, out addressFamily, out socketType, out protocolType, out isListening);
+                Interop.Error e;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    e = Interop.Sys.GetSocketType(handle, out addressFamily, out socketType, out protocolType, out isListening);
+                }
                 Debug.Assert(e == Interop.Error.SUCCESS, e.ToString());
             }
             else
@@ -107,7 +124,12 @@ namespace System.Net.Sockets
             // wasn't one, Socket.Blocking will end up reflecting the actual state of the socket even if the
             // developer didn't set Blocking = false.
             bool nonBlocking;
-            int rv = Interop.Sys.Fcntl.GetIsNonBlocking(handle, out nonBlocking);
+            int rv;
+            // SAFETY: To be audited
+            unsafe
+            {
+                rv = Interop.Sys.Fcntl.GetIsNonBlocking(handle, out nonBlocking);
+            }
             blocking = !nonBlocking;
             Debug.Assert(rv == 0 || blocking); // ignore failures
         }
@@ -128,28 +150,30 @@ namespace System.Net.Sockets
             _handle.LastConnectFailed = false;
         }
 
+        // On platforms that lack IPv6 dual-mode support (e.g. OpenBSD), a socket created for one address
+        // family cannot connect to an address of the other. When the socket has not yet connected, re-create
+        // its handle for the requested family so a pending connect attempt can use it. Returns false if the
+        // family is unchanged or the handle could not be replaced.
+        internal bool TryReplaceHandleForAddressFamily(AddressFamily addressFamily)
+        {
+            if (_addressFamily == addressFamily)
+            {
+                return false;
+            }
+
+            _addressFamily = addressFamily;
+            return ReplaceHandle() == SocketError.Success;
+        }
+
         internal SocketError ReplaceHandle()
         {
-            // Copy out values from key options. The copied values should be kept in sync with the
-            // handling in SafeSocketHandle.TrackOption.  Note that we copy these values out first, before
-            // we change _handle, so that we can use the helpers on Socket which internally access _handle.
-            // Then once _handle is switched to the new one, we can call the setters to propagate the retrieved
-            // values back out to the new underlying socket.
-            bool broadcast = false, dontFragment = false, noDelay = false;
-            int receiveSize = -1, receiveTimeout = -1, sendSize = -1, sendTimeout = -1;
-            short ttl = -1;
-            LingerOption? linger = null;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.DontFragment)) dontFragment = DontFragment;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.EnableBroadcast)) broadcast = EnableBroadcast;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.LingerState)) linger = LingerState;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.NoDelay)) noDelay = NoDelay;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.ReceiveBufferSize)) receiveSize = ReceiveBufferSize;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.ReceiveTimeout)) receiveTimeout = ReceiveTimeout;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.SendBufferSize)) sendSize = SendBufferSize;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.SendTimeout)) sendTimeout = SendTimeout;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.Ttl)) ttl = Ttl;
+            // Collect values of trackable socket options marked by SafeSocketHandle.TrackSocketOption().
+            // The content of optionValues is uninitialized after creation but GetTrackedSocketOptions should fill the tracked options
+            // and SetTrackedSocketOptions should ignore the ones which are untracked.
+            Span<int> optionValues = stackalloc int[SafeSocketHandle.TrackableOptionCount];
+            _handle.GetTrackedSocketOptions(optionValues, out LingerOption? lingerOption);
 
-            // Then replace the handle with a new one
+            // Replace the handle with a new one.
             SafeSocketHandle oldHandle = _handle;
             SocketError errorCode = SocketPal.CreateSocket(_addressFamily, _socketType, _protocolType, out SafeSocketHandle newHandle);
             Volatile.Write(ref _handle, newHandle);
@@ -167,19 +191,8 @@ namespace System.Net.Sockets
                 throw new ObjectDisposedException(GetType().FullName);
             }
 
-            // And put back the copied settings.  For DualMode, we use the value stored in the _handle
-            // rather than querying the socket itself, as on Unix stacks binding a dual-mode socket to
-            // an IPv6 address may cause the IPv6Only setting to revert to true.
-            if (_handle.IsTrackedOption(TrackedSocketOptions.DualMode)) DualMode = _handle.DualMode;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.DontFragment)) DontFragment = dontFragment;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.EnableBroadcast)) EnableBroadcast = broadcast;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.LingerState)) LingerState = linger!;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.NoDelay)) NoDelay = noDelay;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.ReceiveBufferSize)) ReceiveBufferSize = receiveSize;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.ReceiveTimeout)) ReceiveTimeout = receiveTimeout;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.SendBufferSize)) SendBufferSize = sendSize;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.SendTimeout)) SendTimeout = sendTimeout;
-            if (_handle.IsTrackedOption(TrackedSocketOptions.Ttl)) Ttl = ttl;
+            // Copy the tracked socket options to the new handle.
+            _handle.SetTrackedSocketOptions(optionValues, lingerOption);
 
             return SocketError.Success;
         }

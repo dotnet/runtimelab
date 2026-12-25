@@ -60,7 +60,6 @@ namespace System.Runtime.InteropServices.Tests
             Assert.Equal(42, variant.GetRawDataRef<double>());
         }
 
-#pragma warning disable CS0618 // Type or member is obsolete
         [Fact]
         public void Currency()
         {
@@ -69,7 +68,6 @@ namespace System.Runtime.InteropServices.Tests
             Assert.Equal(42.0m, variant.As<CurrencyWrapper>().WrappedObject);
             Assert.Equal(decimal.ToOACurrency(42.0m), variant.GetRawDataRef<long>());
         }
-#pragma warning restore CS0618 // Type or member is obsolete
 
         [Fact]
         public void Date()
@@ -488,7 +486,7 @@ namespace System.Runtime.InteropServices.Tests
         public void Raw_Int_WrongSize(VarEnum vt)
         {
             // Validate that we follow the spec and map VT_INT and VT_UINT to 4-byte integers
-            // and that we don't allow pointer-sized integers (as built-in interop does in some cases). 
+            // and that we don't allow pointer-sized integers (as built-in interop does in some cases).
             Assert.Throws<ArgumentException>(() => ComVariant.CreateRaw(vt, (nint)42));
         }
     }

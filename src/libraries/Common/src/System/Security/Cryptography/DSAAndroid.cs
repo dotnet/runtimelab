@@ -1,4 +1,4 @@
-// Licensed to the .NET Foundation under one or more agreements.
+﻿// Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Diagnostics;
@@ -114,15 +114,19 @@ namespace System.Security.Cryptography
                 ThrowIfDisposed();
 
                 SafeDsaHandle key;
-                if (!Interop.AndroidCrypto.DsaKeyCreateByExplicitParameters(
-                    out key,
-                    parameters.P, parameters.P.Length,
-                    parameters.Q, parameters.Q.Length,
-                    parameters.G, parameters.G.Length,
-                    parameters.Y, parameters.Y.Length,
-                    parameters.X, parameters.X != null ? parameters.X.Length : 0))
+                // SAFETY: To be audited
+                unsafe
                 {
-                    throw new CryptographicException();
+                    if (!Interop.AndroidCrypto.DsaKeyCreateByExplicitParameters(
+                        out key,
+                        parameters.P, parameters.P.Length,
+                        parameters.Q, parameters.Q.Length,
+                        parameters.G, parameters.G.Length,
+                        parameters.Y, parameters.Y.Length,
+                        parameters.X, parameters.X != null ? parameters.X.Length : 0))
+                    {
+                        throw new CryptographicException();
+                    }
                 }
 
                 SetKey(key);
@@ -177,9 +181,13 @@ namespace System.Security.Cryptography
             {
                 SafeDsaHandle key;
 
-                if (!Interop.AndroidCrypto.DsaGenerateKey(out key, KeySize))
+                // SAFETY: To be audited
+                unsafe
                 {
-                    throw new CryptographicException();
+                    if (!Interop.AndroidCrypto.DsaGenerateKey(out key, KeySize))
+                    {
+                        throw new CryptographicException();
+                    }
                 }
 
                 return key;

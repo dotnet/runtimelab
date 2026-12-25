@@ -3,10 +3,13 @@
 
 using System;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using Xunit;
+using TestLibrary;
 
 namespace MarshalArrayAsParam.Default;
 
+[ActiveIssue("https://github.com/dotnet/runtime/issues/91388", typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
 public class ArrayMarshal
 {
     public struct TestStruct
@@ -62,6 +65,7 @@ public class ArrayMarshal
     private static extern bool CStyle_Array_Bool(bool[] actual, int cActual);
 
     [DllImport("MarshalArrayLPArrayNative")]
+    [SupportedOSPlatform("windows")]
     private static extern bool CStyle_Array_Object(object[] actual, int cActual);
     #endregion
 
@@ -110,6 +114,7 @@ public class ArrayMarshal
     private static extern bool CStyle_Array_Bool_In([In]bool[] actual, int cActual);
 
     [DllImport("MarshalArrayLPArrayNative", EntryPoint = "CStyle_Array_Object")]
+    [SupportedOSPlatform("windows")]
     private static extern bool CStyle_Array_Object_In([In]object[] actual, int cActual);
     #endregion
 
@@ -128,6 +133,7 @@ public class ArrayMarshal
         [In, Out] int[] actual);
 
     [DllImport("MarshalArrayLPArrayNative")]
+    [SupportedOSPlatform("windows")]
     private static extern bool CStyle_Array_Object_InOut(
         [In, Out] object[] actual, int cActual);
 
@@ -195,6 +201,7 @@ public class ArrayMarshal
         [Out] int[] actual);
 
     [DllImport("MarshalArrayLPArrayNative")]
+    [SupportedOSPlatform("windows")]
     private static extern bool CStyle_Array_Object_Out(
         [Out] object[] actual, int cActual);
 
@@ -312,7 +319,8 @@ public class ArrayMarshal
         return array;
     }
 
-    private static void TestMarshalByVal_NoAttributes()
+    [Fact]
+    public static void TestMarshalByVal_NoAttributes()
     {
         Console.WriteLine("ByVal marshaling CLR array as c-style-array no attributes");
 
@@ -345,7 +353,8 @@ public class ArrayMarshal
         }
     }
 
-    private static void TestMarshalByVal_In()
+    [Fact]
+    public static void TestMarshalByVal_In()
     {
         Console.WriteLine("ByVal marshaling  CLR array as c-style-array with InAttribute applied");
 
@@ -381,7 +390,8 @@ public class ArrayMarshal
 
     #region Marshal InOut ByVal
 
-    private static void TestMarshalInOut_ByVal()
+    [Fact]
+    public static void TestMarshalInOut_ByVal()
     {
         Console.WriteLine("By value marshaling CLR array as c-style-array with InAttribute and OutAttribute applied");
         Console.WriteLine("CStyle_Array_Int_InOut");
@@ -545,7 +555,8 @@ public class ArrayMarshal
 
     #region Marshal Out ByVal
 
-    private static void TestMarshalOut_ByVal()
+    [Fact]
+    public static void TestMarshalOut_ByVal()
     {
         Console.WriteLine("By value marshaling CLR array as c-style-array with OutAttribute applied");
 
@@ -641,7 +652,9 @@ public class ArrayMarshal
 
     #endregion
 
-    private static void TestMultidimensional()
+    [Fact]
+    [ActiveIssue("https://github.com/dotnet/runtime/issues/126467", typeof(Utilities), nameof(Utilities.IsNativeAot))]
+    public static void TestMultidimensional()
     {
         Console.WriteLine("================== [Get_Multidimensional_Array_Sum] ============");
         int[,] array = InitMultidimensionalBlittableArray(ROWS, COLUMNS);
@@ -652,29 +665,5 @@ public class ArrayMarshal
         }
 
         Assert.Equal(sum, Get_Multidimensional_Array_Sum(array, ROWS, COLUMNS));
-    }
-
-    [Fact]
-    [SkipOnMono("needs triage")]
-    [ActiveIssue("https://github.com/dotnet/runtime/issues/81674", typeof(TestLibrary.Utilities), nameof(TestLibrary.Utilities.IsNativeAot))]
-    [ActiveIssue("https://github.com/dotnet/runtime/issues/91388", typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.PlatformDoesNotSupportNativeTestAssets))]
-    public static int TestEntryPoint()
-    {
-        try
-        {
-            TestMarshalByVal_NoAttributes();
-            TestMarshalByVal_In();
-            TestMarshalInOut_ByVal();
-            TestMarshalOut_ByVal();
-            TestMultidimensional();
-
-            Console.WriteLine("\nTest PASS.");
-            return 100;
-        }
-        catch (Exception e)
-        {
-            Console.WriteLine($"\nTEST FAIL: {e}");
-            return 101;
-        }
     }
 }

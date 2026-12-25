@@ -4,6 +4,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using Xunit;
+using TestLibrary;
 
 public class Program
 {
@@ -32,7 +33,7 @@ public class Program
     private struct Oper3<T> {}
     private struct Oper4<T> {}
     private struct Oper5<T> {}
-    
+
     [Fact]
     public static void BreadthTest()
     {

@@ -3,8 +3,10 @@
 
 using System.Diagnostics;
 
+using Internal.Runtime;
 using Internal.Text;
 using Internal.TypeSystem;
+using ILCompiler.DependencyAnalysisFramework;
 
 namespace ILCompiler.DependencyAnalysis
 {
@@ -17,6 +19,7 @@ namespace ILCompiler.DependencyAnalysis
         public RuntimeMethodHandleNode(MethodDesc targetMethod)
         {
             Debug.Assert(!targetMethod.IsSharedByGenericInstantiations);
+            Debug.Assert(!targetMethod.IsAsyncVariant());
 
             // IL is allowed to LDTOKEN an uninstantiated thing. Do not check IsRuntimeDetermined for the nonexact thing.
             Debug.Assert((targetMethod.HasInstantiation && targetMethod.IsMethodDefinition)
@@ -44,29 +47,22 @@ namespace ILCompiler.DependencyAnalysis
                 return ObjectNodeSection.DataSection;
         }
 
-        protected override DependencyList ComputeNonRelocationBasedDependencies(NodeFactory factory)
+        protected override void ComputeNonRelocationBasedDependencies(DependencySink sink, NodeFactory factory)
         {
-            DependencyList dependencies = null;
-
             if (!_targetMethod.IsMethodDefinition && !_targetMethod.OwningType.IsGenericDefinition
                 && _targetMethod.HasInstantiation && _targetMethod.IsVirtual)
             {
-                dependencies ??= new DependencyList();
+
                 MethodDesc canonMethod = _targetMethod.GetCanonMethodTarget(CanonicalFormKind.Specific);
-                dependencies.Add(factory.GVMDependencies(canonMethod), "GVM dependencies for runtime method handle");
+                sink.Add(factory.GVMDependencies(canonMethod), "GVM dependencies for runtime method handle");
 
                 // GVM analysis happens on canonical forms, but this is potentially injecting new genericness
                 // into the system. Ensure reflection analysis can still see this.
                 if (_targetMethod.IsAbstract)
-                    factory.MetadataManager.GetDependenciesDueToMethodCodePresence(ref dependencies, factory, canonMethod, methodIL: null);
+                    factory.MetadataManager.GetDependenciesDueToMethodCodePresence(sink, factory, canonMethod, methodIL: null);
             }
-
-            factory.MetadataManager.GetDependenciesDueToLdToken(ref dependencies, factory, _targetMethod);
-
-            return dependencies;
+            factory.MetadataManager.GetDependenciesDueToLdToken(sink, factory, _targetMethod);
         }
-
-        private static readonly Utf8String s_NativeLayoutSignaturePrefix = new Utf8String("__RMHSignature_");
 
         protected override ObjectData GetDehydratableData(NodeFactory factory, bool relocsOnly = false)
         {
@@ -75,8 +71,21 @@ namespace ILCompiler.DependencyAnalysis
             objData.RequireInitialPointerAlignment();
             objData.AddSymbol(this);
 
-            NativeLayoutMethodLdTokenVertexNode ldtokenSigNode = factory.NativeLayout.MethodLdTokenVertex(_targetMethod);
-            objData.EmitPointerReloc(factory.NativeLayout.NativeLayoutSignature(ldtokenSigNode, s_NativeLayoutSignaturePrefix, _targetMethod));
+            int handle = relocsOnly ? 0 : factory.MetadataManager.GetMetadataHandleForMethod(factory, _targetMethod.GetTypicalMethodDefinition());
+
+            objData.EmitPointerReloc(factory.MaximallyConstructableType(_targetMethod.OwningType));
+            objData.EmitInt(handle);
+
+            if (_targetMethod != _targetMethod.GetMethodDefinition())
+            {
+                objData.EmitInt(_targetMethod.Instantiation.Length);
+                foreach (TypeDesc instParam in _targetMethod.Instantiation)
+                    objData.EmitPointerReloc(factory.NecessaryTypeSymbol(instParam));
+            }
+            else
+            {
+                objData.EmitInt(0);
+            }
 
             return objData.ToObjectData();
         }

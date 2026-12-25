@@ -7,6 +7,7 @@
 // Best-scoring single-threaded C# .NET Core version as of 2017-09-01
 
 /* The Computer Language Benchmarks Game
+using TestLibrary;
    http://benchmarksgame.alioth.debian.org/
  *
  * Adapted by Antti Lankila from the earlier Isaac Gouy's implementation
@@ -16,13 +17,15 @@ using System;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using TestLibrary;
 using Xunit;
 
 namespace BenchmarksGame
 {
     public class Mandelbrot_2
     {
-        [Fact]
+        [ActiveIssue("https://github.com/dotnet/runtime/issues/86772", TestPlatforms.Browser | TestPlatforms.iOS | TestPlatforms.tvOS | TestPlatforms.MacCatalyst)]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsMD5Supported))]
         public static int TestEntryPoint()
         {
             return Test(null);

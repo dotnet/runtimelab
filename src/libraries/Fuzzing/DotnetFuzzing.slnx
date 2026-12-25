@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/Solution Items/">
+    <File Path=".gitignore" />
+    <File Path="Directory.Build.props" />
+    <File Path="README.md" />
+  </Folder>
+  <Project Path="../System.Formats.Nrbf/src/System.Formats.Nrbf.csproj" />
+  <Project Path="DotnetFuzzing/DotnetFuzzing.csproj" />
+</Solution>

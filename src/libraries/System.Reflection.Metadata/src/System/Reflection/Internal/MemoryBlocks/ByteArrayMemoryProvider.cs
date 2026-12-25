@@ -34,12 +34,6 @@ namespace System.Reflection.Internal
             return new ByteArrayMemoryBlock(this, start, size);
         }
 
-        public override Stream GetStream(out StreamConstraints constraints)
-        {
-            constraints = new StreamConstraints(null, 0, Size);
-            return new ImmutableMemoryStream(_array);
-        }
-
         internal unsafe byte* Pointer
         {
             get
@@ -55,7 +49,11 @@ namespace System.Reflection.Internal
                     }
                 }
 
-                return _pinned.Pointer;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    return _pinned.Pointer;
+                }
             }
         }
     }

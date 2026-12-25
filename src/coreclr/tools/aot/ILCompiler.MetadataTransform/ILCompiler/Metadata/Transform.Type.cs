@@ -15,19 +15,14 @@ namespace ILCompiler.Metadata
 {
     internal partial class Transform<TPolicy>
     {
+        private const TypeAttributes TypeAttributesExtendedLayout = (TypeAttributes)0x00000018;
+
         internal EntityMap<Cts.TypeDesc, MetadataRecord> _types =
             new EntityMap<Cts.TypeDesc, MetadataRecord>(EqualityComparer<Cts.TypeDesc>.Default);
 
         private Action<Cts.MetadataType, TypeDefinition> _initTypeDef;
         private Action<Cts.MetadataType, TypeReference> _initTypeRef;
-        private Action<Cts.ArrayType, TypeSpecification> _initSzArray;
-        private Action<Cts.ArrayType, TypeSpecification> _initArray;
-        private Action<Cts.ByRefType, TypeSpecification> _initByRef;
-        private Action<Cts.PointerType, TypeSpecification> _initPointer;
-        private Action<Cts.FunctionPointerType, TypeSpecification> _initFunctionPointer;
-        private Action<Cts.TypeDesc, TypeSpecification> _initTypeInst;
-        private Action<Cts.SignatureTypeVariable, TypeSpecification> _initTypeVar;
-        private Action<Cts.SignatureMethodVariable, TypeSpecification> _initMethodVar;
+        private Action<Cts.TypeDesc, TypeSpecification> _initTypeSpec;
 
         public override MetadataRecord HandleType(Cts.TypeDesc type)
         {
@@ -37,54 +32,22 @@ namespace ILCompiler.Metadata
                 return rec;
             }
 
-            switch (type.Category)
+            if (!type.IsDefType || !type.IsTypeDefinition)
             {
-                case Cts.TypeFlags.SzArray:
-                    rec = _types.Create((Cts.ArrayType)type, _initSzArray ??= InitializeSzArray);
-                    break;
-                case Cts.TypeFlags.Array:
-                    rec = _types.Create((Cts.ArrayType)type, _initArray ??= InitializeArray);
-                    break;
-                case Cts.TypeFlags.ByRef:
-                    rec = _types.Create((Cts.ByRefType)type, _initByRef ??= InitializeByRef);
-                    break;
-                case Cts.TypeFlags.Pointer:
-                    rec = _types.Create((Cts.PointerType)type, _initPointer ??= InitializePointer);
-                    break;
-                case Cts.TypeFlags.FunctionPointer:
-                    rec = _types.Create((Cts.FunctionPointerType)type, _initFunctionPointer ??= InitializeFunctionPointer);
-                    break;
-                case Cts.TypeFlags.SignatureTypeVariable:
-                    rec = _types.Create((Cts.SignatureTypeVariable)type, _initTypeVar ??= InitializeTypeVariable);
-                    break;
-                case Cts.TypeFlags.SignatureMethodVariable:
-                    rec = _types.Create((Cts.SignatureMethodVariable)type, _initMethodVar ??= InitializeMethodVariable);
-                    break;
-                default:
-                    {
-                        Debug.Assert(type.IsDefType);
-
-                        if (!type.IsTypeDefinition)
-                        {
-                            // Instantiated generic type
-                            rec = _types.Create(type, _initTypeInst ??= InitializeTypeInstance);
-                        }
-                        else
-                        {
-                            // Type definition
-                            var metadataType = (Cts.MetadataType)type;
-                            if (_policy.GeneratesMetadata(metadataType))
-                            {
-                                Debug.Assert(!_policy.IsBlocked(metadataType));
-                                rec = _types.Create(metadataType, _initTypeDef ??= InitializeTypeDef);
-                            }
-                            else
-                            {
-                                rec = _types.Create(metadataType, _initTypeRef ??= InitializeTypeRef);
-                            }
-                        }
-                    }
-                    break;
+                rec = _types.Create(type, _initTypeSpec ??= InitializeTypeSpecification);
+            }
+            else
+            {
+                var metadataType = (Cts.MetadataType)type;
+                if (_policy.GeneratesMetadata(metadataType))
+                {
+                    Debug.Assert(!_policy.IsBlocked(metadataType));
+                    rec = _types.Create(metadataType, _initTypeDef ??= InitializeTypeDef);
+                }
+                else
+                {
+                    rec = _types.Create(metadataType, _initTypeRef ??= InitializeTypeRef);
+                }
             }
 
             Debug.Assert(rec is TypeDefinition || rec is TypeReference || rec is TypeSpecification);
@@ -92,80 +55,9 @@ namespace ILCompiler.Metadata
             return rec;
         }
 
-        private void InitializeSzArray(Cts.ArrayType entity, TypeSpecification record)
+        private void InitializeTypeSpecification(Cts.TypeDesc entity, TypeSpecification record)
         {
-            record.Signature = new SZArraySignature
-            {
-                ElementType = HandleType(entity.ElementType),
-            };
-        }
-
-        private void InitializeArray(Cts.ArrayType entity, TypeSpecification record)
-        {
-            record.Signature = new ArraySignature
-            {
-                ElementType = HandleType(entity.ElementType),
-                Rank = entity.Rank,
-                // TODO: LowerBounds
-                LowerBounds = Array.Empty<int>(),
-                // TODO: Sizes
-                Sizes = Array.Empty<int>(),
-            };
-        }
-
-        private void InitializeByRef(Cts.ByRefType entity, TypeSpecification record)
-        {
-            record.Signature = new ByReferenceSignature
-            {
-                Type = HandleType(entity.ParameterType)
-            };
-        }
-
-        private void InitializePointer(Cts.PointerType entity, TypeSpecification record)
-        {
-            record.Signature = new PointerSignature
-            {
-                Type = HandleType(entity.ParameterType)
-            };
-        }
-
-        private void InitializeFunctionPointer(Cts.FunctionPointerType entity, TypeSpecification record)
-        {
-            record.Signature = new FunctionPointerSignature
-            {
-                Signature = HandleMethodSignature(entity.Signature)
-            };
-        }
-
-        private void InitializeTypeVariable(Cts.SignatureTypeVariable entity, TypeSpecification record)
-        {
-            record.Signature = new TypeVariableSignature
-            {
-                Number = entity.Index
-            };
-        }
-
-        private void InitializeMethodVariable(Cts.SignatureMethodVariable entity, TypeSpecification record)
-        {
-            record.Signature = new MethodTypeVariableSignature
-            {
-                Number = entity.Index
-            };
-        }
-
-        private void InitializeTypeInstance(Cts.TypeDesc entity, TypeSpecification record)
-        {
-            var sig = new TypeInstantiationSignature
-            {
-                GenericType = HandleType(entity.GetTypeDefinition()),
-            };
-
-            for (int i = 0; i < entity.Instantiation.Length; i++)
-            {
-                sig.GenericTypeArguments.Add(HandleType(entity.Instantiation[i]));
-            }
-
-            record.Signature = sig;
+            WriteTypeSignature(record.Blob, entity);
         }
 
         private TypeReference GetNestedReferenceParent(Cts.MetadataType entity)
@@ -193,16 +85,16 @@ namespace ILCompiler.Metadata
 
             parentReferenceRecord = new TypeReference
             {
-                TypeName = HandleString(containingType.Name),
+                TypeName = HandleString(containingType.GetName()),
             };
 
             if (containingType.ContainingType != null)
             {
-                parentReferenceRecord.ParentNamespaceOrType = GetNestedReferenceParent(containingType);
+                parentReferenceRecord.NamespaceOrEnclosingType = GetNestedReferenceParent(containingType);
             }
             else
             {
-                parentReferenceRecord.ParentNamespaceOrType = HandleNamespaceReference(containingType.Module, containingType.Namespace);
+                parentReferenceRecord.NamespaceOrEnclosingType = HandleNamespaceReference(containingType.Module, containingType.GetNamespace());
             }
 
             return parentReferenceRecord;
@@ -214,14 +106,14 @@ namespace ILCompiler.Metadata
 
             if (entity.ContainingType != null)
             {
-                record.ParentNamespaceOrType = GetNestedReferenceParent(entity);
+                record.NamespaceOrEnclosingType = GetNestedReferenceParent(entity);
             }
             else
             {
-                record.ParentNamespaceOrType = HandleNamespaceReference(entity.Module, entity.Namespace);
+                record.NamespaceOrEnclosingType = HandleNamespaceReference(entity.Module, entity.GetNamespace());
             }
 
-            record.TypeName = HandleString(entity.Name);
+            record.TypeName = HandleString(entity.GetName());
         }
 
         private void InitializeTypeDef(Cts.MetadataType entity, TypeDefinition record)
@@ -232,30 +124,26 @@ namespace ILCompiler.Metadata
             if (containingType != null)
             {
                 var enclosingType = (TypeDefinition)HandleType(containingType);
-                record.EnclosingType = enclosingType;
+                record.NamespaceOrEnclosingType = enclosingType;
                 enclosingType.NestedTypes.Add(record);
-
-                var namespaceDefinition =
-                    HandleNamespaceDefinition(containingType.Module, entity.ContainingType.Namespace);
-                record.NamespaceDefinition = namespaceDefinition;
             }
             else
             {
-                var namespaceDefinition = HandleNamespaceDefinition(entity.Module, entity.Namespace);
-                record.NamespaceDefinition = namespaceDefinition;
+                var namespaceDefinition = HandleNamespaceDefinition(entity.Module, entity.GetNamespace());
+                record.NamespaceOrEnclosingType = namespaceDefinition;
 
                 if (entity.IsModuleType)
                 {
-                    // These don't get added to the global namespace.
+                    // These don't get added to the scope's type definitions.
                     // Instead, they have a dedicated field on the scope record.
                 }
                 else
                 {
-                    namespaceDefinition.TypeDefinitions.Add(record);
+                    HandleScopeDefinition(entity.Module).TypeDefinitions.Add(record);
                 }
             }
 
-            record.Name = HandleString(entity.Name);
+            record.Name = HandleString(entity.GetName());
 
             Cts.ClassLayoutMetadata layoutMetadata = entity.GetClassLayout();
             record.Size = checked((uint)layoutMetadata.Size);
@@ -334,14 +222,14 @@ namespace ILCompiler.Metadata
 
                 foreach (var e in ecmaRecord.GetEvents())
                 {
-                    Event evt = HandleEvent(ecmaEntity.EcmaModule, e);
+                    Event evt = HandleEvent(ecmaEntity.Module, e);
                     if (evt != null)
                         record.Events.Add(evt);
                 }
 
                 foreach (var property in ecmaRecord.GetProperties())
                 {
-                    Property prop = HandleProperty(ecmaEntity.EcmaModule, property);
+                    Property prop = HandleProperty(ecmaEntity.Module, property);
                     if (prop != null)
                         record.Properties.Add(prop);
                 }
@@ -349,21 +237,21 @@ namespace ILCompiler.Metadata
                 Ecma.CustomAttributeHandleCollection customAttributes = ecmaRecord.GetCustomAttributes();
                 if (customAttributes.Count > 0)
                 {
-                    record.CustomAttributes = HandleCustomAttributes(ecmaEntity.EcmaModule, customAttributes);
+                    record.CustomAttributes = HandleCustomAttributes(ecmaEntity.Module, customAttributes);
                 }
 
                 /* COMPLETENESS
                 foreach (var miHandle in ecmaRecord.GetMethodImplementations())
                 {
-                    Ecma.MetadataReader reader = ecmaEntity.EcmaModule.MetadataReader;
+                    Ecma.MetadataReader reader = ecmaEntity.Module.MetadataReader;
 
                     Ecma.MethodImplementation miDef = reader.GetMethodImplementation(miHandle);
 
-                    Cts.MethodDesc methodBody = (Cts.MethodDesc)ecmaEntity.EcmaModule.GetObject(miDef.MethodBody);
+                    Cts.MethodDesc methodBody = (Cts.MethodDesc)ecmaEntity.Module.GetObject(miDef.MethodBody);
                     if (_policy.IsBlocked(methodBody))
                         continue;
 
-                    Cts.MethodDesc methodDecl = (Cts.MethodDesc)ecmaEntity.EcmaModule.GetObject(miDef.MethodDeclaration);
+                    Cts.MethodDesc methodDecl = (Cts.MethodDesc)ecmaEntity.Module.GetObject(miDef.MethodDeclaration);
                     if (_policy.IsBlocked(methodDecl.GetTypicalMethodDefinition()))
                         continue;
 
@@ -379,145 +267,6 @@ namespace ILCompiler.Metadata
 
             static bool HasNestedTypes(Cts.MetadataType entity)
                 => entity.GetNestedTypes().GetEnumerator().MoveNext();
-        }
-
-        private MetadataRecord HandleType(Cts.Ecma.EcmaModule module, ref Ecma.BlobReader reader)
-        {
-            switch (reader.ReadSignatureTypeCode())
-            {
-                case Ecma.SignatureTypeCode.Void:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.Void));
-                case Ecma.SignatureTypeCode.Boolean:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.Boolean));
-                case Ecma.SignatureTypeCode.SByte:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.SByte));
-                case Ecma.SignatureTypeCode.Byte:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.Byte));
-                case Ecma.SignatureTypeCode.Int16:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.Int16));
-                case Ecma.SignatureTypeCode.UInt16:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.UInt16));
-                case Ecma.SignatureTypeCode.Int32:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.Int32));
-                case Ecma.SignatureTypeCode.UInt32:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.UInt32));
-                case Ecma.SignatureTypeCode.Int64:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.Int64));
-                case Ecma.SignatureTypeCode.UInt64:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.UInt64));
-                case Ecma.SignatureTypeCode.Single:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.Single));
-                case Ecma.SignatureTypeCode.Double:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.Double));
-                case Ecma.SignatureTypeCode.Char:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.Char));
-                case Ecma.SignatureTypeCode.String:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.String));
-                case Ecma.SignatureTypeCode.IntPtr:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.IntPtr));
-                case Ecma.SignatureTypeCode.UIntPtr:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.UIntPtr));
-                case Ecma.SignatureTypeCode.Object:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.Object));
-                case Ecma.SignatureTypeCode.TypeHandle:
-                    return HandleType(module.GetType(reader.ReadTypeHandle()));
-                case Ecma.SignatureTypeCode.SZArray:
-                    return new TypeSpecification
-                    {
-                        Signature = new SZArraySignature()
-                        {
-                            ElementType = HandleType(module, ref reader)
-                        }
-                    };
-                case Ecma.SignatureTypeCode.Array:
-                    {
-                        MetadataRecord elementType = HandleType(module, ref reader);
-                        int rank = reader.ReadCompressedInteger();
-
-                        var boundsCount = reader.ReadCompressedInteger();
-                        for (int i = 0; i < boundsCount; i++)
-                            reader.ReadCompressedInteger();
-                        var lowerBoundsCount = reader.ReadCompressedInteger();
-                        for (int j = 0; j < lowerBoundsCount; j++)
-                            reader.ReadCompressedSignedInteger();
-
-                        return new TypeSpecification
-                        {
-                            Signature = new ArraySignature()
-                            {
-                                ElementType = elementType,
-                                Rank = rank,
-                                // TODO: LowerBounds
-                                LowerBounds = Array.Empty<int>(),
-                                // TODO: Sizes
-                                Sizes = Array.Empty<int>(),
-                            }
-                        };
-                    }
-                case Ecma.SignatureTypeCode.ByReference:
-                    return new TypeSpecification
-                    {
-                        Signature = new ByReferenceSignature()
-                        {
-                            Type = HandleType(module, ref reader)
-                        }
-                    };
-                case Ecma.SignatureTypeCode.Pointer:
-                    return new TypeSpecification
-                    {
-                        Signature = new PointerSignature()
-                        {
-                            Type = HandleType(module, ref reader)
-                        }
-                    };
-                case Ecma.SignatureTypeCode.GenericTypeParameter:
-                    return HandleType(module.Context.GetSignatureVariable(reader.ReadCompressedInteger(), false));
-                case Ecma.SignatureTypeCode.GenericMethodParameter:
-                    return HandleType(module.Context.GetSignatureVariable(reader.ReadCompressedInteger(), true));
-                case Ecma.SignatureTypeCode.GenericTypeInstance:
-                    {
-                        var sig = new TypeInstantiationSignature
-                        {
-                            GenericType = HandleType(module, ref reader)
-                        };
-
-                        int count = reader.ReadCompressedInteger();
-                        for (int i = 0; i < count; i++)
-                            sig.GenericTypeArguments.Add(HandleType(module, ref reader));
-
-                        return new TypeSpecification
-                        {
-                            Signature = sig
-                        };
-                    }
-                case Ecma.SignatureTypeCode.TypedReference:
-                    return HandleType(module.Context.GetWellKnownType(Cts.WellKnownType.TypedReference));
-                case Ecma.SignatureTypeCode.FunctionPointer:
-                    return new TypeSpecification
-                    {
-                        Signature = new FunctionPointerSignature
-                        {
-                            Signature = HandleMethodSignature(module, ref reader)
-                        }
-                    };
-                case Ecma.SignatureTypeCode.OptionalModifier:
-                    return new ModifiedType
-                    {
-                        IsOptional = true,
-                        ModifierType = HandleType(module.GetType(reader.ReadTypeHandle())),
-                        Type = HandleType(module, ref reader),
-                    };
-                case Ecma.SignatureTypeCode.RequiredModifier:
-                    return new ModifiedType
-                    {
-                        IsOptional = false,
-                        ModifierType = HandleType(module.GetType(reader.ReadTypeHandle())),
-                        Type = HandleType(module, ref reader),
-                    };
-
-                default:
-                    throw new BadImageFormatException();
-            }
         }
 
         private static TypeAttributes GetTypeAttributes(Cts.MetadataType type)
@@ -538,6 +287,8 @@ namespace ILCompiler.Metadata
                     result |= TypeAttributes.ExplicitLayout;
                 if (type.IsSequentialLayout)
                     result |= TypeAttributes.SequentialLayout;
+                if (type.IsExtendedLayout)
+                    result |= TypeAttributesExtendedLayout;
                 if (type.IsInterface)
                     result |= TypeAttributes.Interface;
                 if (type.IsSealed)

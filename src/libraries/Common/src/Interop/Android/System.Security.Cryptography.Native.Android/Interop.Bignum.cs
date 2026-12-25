@@ -14,14 +14,19 @@ internal static partial class Interop
         private static unsafe partial int BigNumToBinary(SafeBignumHandle a, byte* to);
 
         [LibraryImport(Libraries.AndroidCryptoNative, EntryPoint = "AndroidCryptoNative_GetBigNumBytes")]
-        private static partial int GetBigNumBytes(SafeBignumHandle a);
+        private static unsafe partial int GetBigNumBytes(SafeBignumHandle a);
 
-        internal static unsafe byte[]? ExtractBignum(SafeBignumHandle? bignum, int targetSize)
+        internal static byte[]? ExtractBignum(SafeBignumHandle? bignum, int targetSize)
         {
             if (bignum == null || bignum.IsInvalid)
                 return null;
 
-            int compactSize = GetBigNumBytes(bignum);
+            int compactSize;
+            // SAFETY: To be audited
+            unsafe
+            {
+                compactSize = GetBigNumBytes(bignum);
+            }
             if (targetSize < compactSize)
             {
                 targetSize = compactSize;
@@ -35,11 +40,22 @@ internal static partial class Interop
             // the array with zeroes.
             int offset = targetSize - compactSize;
             byte[] buf = new byte[targetSize];
+            int written;
             fixed (byte* to = buf)
             {
                 byte* start = to + offset;
-                BigNumToBinary(bignum, start);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    written = BigNumToBinary(bignum, start);
+                }
             }
+
+            // A negative result means the native side cleared a pending JNI exception, so the
+            // output must be treated as invalid. Fail loudly rather than returning a buffer that
+            // may be zero-filled or only partially written.
+            if (written < 0)
+                throw new CryptographicException();
 
             return buf;
         }

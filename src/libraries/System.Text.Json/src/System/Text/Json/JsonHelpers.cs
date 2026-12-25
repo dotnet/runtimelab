@@ -8,7 +8,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
-using System.Text.RegularExpressions;
+using System.Text.Json.Nodes;
 
 namespace System.Text.Json
 {
@@ -22,7 +22,7 @@ namespace System.Text.Json
         {
             Debug.Assert(reader.TokenType is JsonTokenType.String or JsonTokenType.PropertyName);
             ReadOnlySpan<byte> span = reader.HasValueSequence ? reader.ValueSequence.ToArray() : reader.ValueSpan;
-            return reader.ValueIsEscaped ? JsonReaderHelper.GetUnescapedSpan(span) : span;
+            return reader.ValueIsEscaped ? JsonReaderHelper.GetUnescaped(span) : span;
         }
 
         /// <summary>
@@ -189,37 +189,12 @@ namespace System.Text.Json
             return reader.TrySkipPartial(reader.CurrentDepth);
         }
 
-        /// <summary>
-        /// Calls Encoding.UTF8.GetString that supports netstandard.
-        /// </summary>
-        /// <param name="bytes">The utf8 bytes to convert.</param>
-        /// <returns></returns>
-        public static string Utf8GetString(ReadOnlySpan<byte> bytes)
-        {
-#if NET
-            return Encoding.UTF8.GetString(bytes);
-#else
-            if (bytes.Length == 0)
-            {
-                return string.Empty;
-            }
-
-            unsafe
-            {
-                fixed (byte* bytesPtr = bytes)
-                {
-                    return Encoding.UTF8.GetString(bytesPtr, bytes.Length);
-                }
-            }
-#endif
-        }
-
         public static bool TryLookupUtf8Key<TValue>(
             this Dictionary<string, TValue> dictionary,
             ReadOnlySpan<byte> utf8Key,
             [MaybeNullWhen(false)] out TValue result)
         {
-#if NET9_0_OR_GREATER
+#if NET
             Debug.Assert(dictionary.Comparer is IAlternateEqualityComparer<ReadOnlySpan<char>, string>);
 
             Dictionary<string, TValue>.AlternateLookup<ReadOnlySpan<char>> spanLookup =
@@ -236,7 +211,7 @@ namespace System.Text.Json
 
             bool success = spanLookup.TryGetValue(decodedKey, out result);
 
-            if (rentedBuffer != null)
+            if (rentedBuffer is not null)
             {
                 decodedKey.Clear();
                 ArrayPool<char>.Shared.Return(rentedBuffer);
@@ -244,9 +219,57 @@ namespace System.Text.Json
 
             return success;
 #else
-            string key = Utf8GetString(utf8Key);
+            string key = Encoding.UTF8.GetString(utf8Key);
             return dictionary.TryGetValue(key, out result);
 #endif
+        }
+
+        public static bool TryLookupUtf8Key<TValue>(
+            this Dictionary<byte[], TValue> dictionary,
+            ReadOnlySpan<byte> utf8Key,
+            [MaybeNullWhen(false)] out TValue result)
+        {
+            Debug.Assert(dictionary.Comparer is ByteArrayOrdinalComparer);
+#if NET
+            Dictionary<byte[], TValue>.AlternateLookup<ReadOnlySpan<byte>> spanLookup =
+                dictionary.GetAlternateLookup<ReadOnlySpan<byte>>();
+
+            return spanLookup.TryGetValue(utf8Key, out result);
+#else
+            return dictionary.TryGetValue(utf8Key.ToArray(), out result);
+#endif
+        }
+
+        /// <summary>Compares byte arrays using ordinal equality.</summary>
+        internal sealed class ByteArrayOrdinalComparer :
+#if NET
+            IAlternateEqualityComparer<ReadOnlySpan<byte>, byte[]>,
+#endif
+            IEqualityComparer<byte[]>
+        {
+            public static readonly ByteArrayOrdinalComparer Instance = new();
+
+            public bool Equals(byte[]? left, byte[]? right) =>
+                ReferenceEquals(left, right) ||
+                (left is not null && right is not null && left.AsSpan().SequenceEqual(right));
+
+            public int GetHashCode(byte[] value) => ComputeHashCode(value);
+
+#if NET
+            byte[] IAlternateEqualityComparer<ReadOnlySpan<byte>, byte[]>.Create(ReadOnlySpan<byte> span) =>
+                span.ToArray();
+
+            bool IAlternateEqualityComparer<ReadOnlySpan<byte>, byte[]>.Equals(
+                ReadOnlySpan<byte> span,
+                byte[] target) =>
+                span.SequenceEqual(target);
+
+            int IAlternateEqualityComparer<ReadOnlySpan<byte>, byte[]>.GetHashCode(ReadOnlySpan<byte> span) =>
+                ComputeHashCode(span);
+#endif
+
+            private static int ComputeHashCode(ReadOnlySpan<byte> value) =>
+                Marvin.ComputeHash32(value, Marvin.DefaultSeed);
         }
 
         /// <summary>
@@ -271,24 +294,6 @@ namespace System.Text.Json
 #endif
         }
 
-        public static bool IsFinite(double value)
-        {
-#if NET
-            return double.IsFinite(value);
-#else
-            return !(double.IsNaN(value) || double.IsInfinity(value));
-#endif
-        }
-
-        public static bool IsFinite(float value)
-        {
-#if NET
-            return float.IsFinite(value);
-#else
-            return !(float.IsNaN(value) || float.IsInfinity(value));
-#endif
-        }
-
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void ValidateInt32MaxArrayLength(uint length)
         {
@@ -298,12 +303,26 @@ namespace System.Text.Json
             }
         }
 
-#if !NET8_0_OR_GREATER
-        public static bool HasAllSet(this BitArray bitArray)
+        /// <summary>
+        /// Recognizes integer representations of enums without parsing their numeric value.
+        /// </summary>
+        public static bool IsInteger(ReadOnlySpan<char> source)
         {
-            for (int i = 0; i < bitArray.Count; i++)
+            source = source.Trim();
+
+            if (!source.IsEmpty && (source[0] == '+' || source[0] == '-'))
             {
-                if (!bitArray[i])
+                source = source.Slice(1);
+            }
+
+            if (source.IsEmpty)
+            {
+                return false;
+            }
+
+            foreach (char c in source)
+            {
+                if (!char.IsAsciiDigit(c))
                 {
                     return false;
                 }
@@ -311,21 +330,6 @@ namespace System.Text.Json
 
             return true;
         }
-#endif
-
-        /// <summary>
-        /// Gets a Regex instance for recognizing integer representations of enums.
-        /// </summary>
-        public static readonly Regex IntegerRegex = CreateIntegerRegex();
-        private const string IntegerRegexPattern = @"^\s*(?:\+|\-)?[0-9]+\s*$";
-        private const int IntegerRegexTimeoutMs = 200;
-
-#if NET
-        [GeneratedRegex(IntegerRegexPattern, RegexOptions.None, matchTimeoutMilliseconds: IntegerRegexTimeoutMs)]
-        private static partial Regex CreateIntegerRegex();
-#else
-        private static Regex CreateIntegerRegex() => new(IntegerRegexPattern, RegexOptions.Compiled, TimeSpan.FromMilliseconds(IntegerRegexTimeoutMs));
-#endif
 
         /// <summary>
         /// Compares two valid UTF-8 encoded JSON numbers for decimal equality.
@@ -346,11 +350,9 @@ namespace System.Text.Json
                 out ReadOnlySpan<byte> rightFractional,
                 out int rightExponent);
 
-            int nDigits;
             if (leftIsNegative != rightIsNegative ||
                 leftExponent != rightExponent ||
-                (nDigits = (leftIntegral.Length + leftFractional.Length)) !=
-                            rightIntegral.Length + rightFractional.Length)
+                leftIntegral.Length + leftFractional.Length != rightIntegral.Length + rightFractional.Length)
             {
                 return false;
             }
@@ -530,43 +532,14 @@ namespace System.Text.Json
 
                 static int IndexOfLastLeadingZero(ReadOnlySpan<byte> span)
                 {
-#if NET
                     int firstNonZero = span.IndexOfAnyExcept((byte)'0');
                     return firstNonZero < 0 ? span.Length - 1 : firstNonZero - 1;
-#else
-                    for (int i = 0; i < span.Length; i++)
-                    {
-                        if (span[i] != '0')
-                        {
-                            return i - 1;
-                        }
-                    }
-
-                    return span.Length - 1;
-#endif
                 }
 
                 static int IndexOfFirstTrailingZero(ReadOnlySpan<byte> span)
                 {
-#if NET
                     int lastNonZero = span.LastIndexOfAnyExcept((byte)'0');
                     return lastNonZero == span.Length - 1 ? -1 : lastNonZero + 1;
-#else
-                    if (span.IsEmpty)
-                    {
-                        return -1;
-                    }
-
-                    for (int i = span.Length - 1; i >= 0; i--)
-                    {
-                        if (span[i] != '0')
-                        {
-                            return i == span.Length - 1 ? -1 : i + 1;
-                        }
-                    }
-
-                    return 0;
-#endif
                 }
             }
         }

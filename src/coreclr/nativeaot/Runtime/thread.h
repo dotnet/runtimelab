@@ -5,7 +5,8 @@
 #define __thread_h__
 
 #include "StackFrameIterator.h"
-#include "slist.h" // DefaultSListTraits
+#include "slist.h" // SListTraits
+#include <minipal/xoshiro128pp.h>
 
 struct gc_alloc_context;
 class RuntimeInstance;
@@ -15,7 +16,7 @@ class Thread;
 class TypeManager;
 
 #ifdef TARGET_UNIX
-#include "UnixContext.h"
+#include "NativeContext.h"
 #endif
 
 // The offsets of some fields in the thread (in particular, m_pTransitionFrame) are known to the compiler and get
@@ -83,28 +84,84 @@ struct InlinedThreadStaticRoot
     TypeManager* m_typeManager;
 };
 
+// This struct allows adding some state that is only visible to the EE onto the standard gc_alloc_context
+struct ee_alloc_context
+{
+    // Any allocation that would overlap combined_limit needs to be handled by the allocation slow path.
+    // combined_limit is the minimum of:
+    //  - gc_alloc_context.alloc_limit (the end of the current AC)
+    //  - the sampling_limit
+    //
+    // In the simple case that randomized sampling is disabled, combined_limit is always equal to alloc_limit.
+    //
+    // There are two different useful interpretations for the sampling_limit. One is to treat the sampling_limit
+    // as an address and when we allocate an object that overlaps that address we should emit a sampling event.
+    // The other is that we can treat (sampling_limit - alloc_ptr) as a budget of how many bytes we can allocate
+    // before emitting a sampling event. If we always allocated objects contiguously in the AC and incremented
+    // alloc_ptr by the size of the object, these two interpretations would be equivalent. However, when objects
+    // don't fit in the AC we allocate them in some other address range. The budget interpretation is more
+    // flexible to handle those cases.
+    //
+    // The sampling limit isn't stored in any separate field explicitly, instead it is implied:
+    // - if combined_limit == alloc_limit there is no sampled byte in the AC. In the budget interpretation
+    //   we can allocate (alloc_limit - alloc_ptr) unsampled bytes. We'll need a new random number after
+    //   that to determine whether future allocated bytes should be sampled.
+    //   This occurs either because the sampling feature is disabled, or because the randomized selection
+    //   of sampled bytes didn't select a byte in this AC.
+    // - if combined_limit < alloc_limit there is a sample limit in the AC. sample_limit = combined_limit.
+    uint8_t* combined_limit;
+    uint8_t m_rgbAllocContextBuffer[SIZEOF_ALLOC_CONTEXT];
+
+    gc_alloc_context* GetGCAllocContext();
+    uint8_t* getCombinedLimit();
+    uint8_t* getAllocPtr();
+    void setAllocPtr(uint8_t* ptr);
+    void UpdateCombinedLimit(bool samplingEnabled);
+    static bool IsRandomizedSamplingEnabled();
+    static uint32_t ComputeGeometricRandom();
+
+    struct PerThreadRandom
+    {
+        minipal_xoshiro128pp random_state;
+
+        PerThreadRandom();
+        double NextDouble();
+    };
+
+    static thread_local PerThreadRandom t_random;
+};
+
+
 struct RuntimeThreadLocals
 {
-    uint8_t                 m_rgbAllocContextBuffer[SIZEOF_ALLOC_CONTEXT];
+    ee_alloc_context        m_eeAllocContext;
     uint32_t volatile       m_ThreadStateFlags;                     // see Thread::ThreadStateFlags enum
     PInvokeTransitionFrame* m_pTransitionFrame;
     PInvokeTransitionFrame* m_pDeferredTransitionFrame;             // see Thread::EnablePreemptiveMode
     PInvokeTransitionFrame* m_pCachedTransitionFrame;
     PTR_Thread              m_pNext;                                // used by ThreadStore's SList<Thread>
-    HANDLE                  m_hPalThread;                           // WARNING: this may legitimately be INVALID_HANDLE_VALUE
 #ifdef FEATURE_HIJACK
     void **                 m_ppvHijackedReturnAddressLocation;
     void *                  m_pvHijackedReturnAddress;
-    uintptr_t               m_uHijackedReturnValueFlags;
+#if defined(TARGET_ARM64)
+    void *                  m_pSpForPacSign;
+#endif
 #endif // FEATURE_HIJACK
     PTR_ExInfo              m_pExInfoStackHead;
-    Object*                 m_threadAbortException;                 // ThreadAbortException instance -set only during thread abort
 #ifdef TARGET_X86
+    uintptr_t               m_uHijackedReturnValueFlags;
     PCODE                   m_LastRedirectIP;
     uint64_t                m_SpinCount;
 #endif
+#ifdef TARGET_WINDOWS
+    HANDLE                  m_hOSThread;                           // WARNING: this may legitimately be INVALID_HANDLE_VALUE
+#else
+    pthread_t               m_hOSThread;
+#endif
+#ifdef FEATURE_MULTITHREADING
     Object*                 m_pThreadLocalStatics;
     InlinedThreadStaticRoot* m_pInlinedThreadLocalStatics;
+#endif // FEATURE_MULTITHREADING
     GCFrameRegistration*    m_pGCFrameRegistrations;
     PTR_VOID                m_pStackLow;
     PTR_VOID                m_pStackHigh;
@@ -114,10 +171,6 @@ struct RuntimeThreadLocals
 #ifdef FEATURE_SUSPEND_REDIRECTION
     uint8_t*                m_redirectionContextBuffer;             // storage for redirection context, allocated on demand
 #endif //FEATURE_SUSPEND_REDIRECTION
-
-#ifdef FEATURE_GC_STRESS
-    uint32_t                m_uRand;                                // current per-thread random number
-#endif // FEATURE_GC_STRESS
 };
 
 struct ReversePInvokeFrame
@@ -129,7 +182,7 @@ struct ReversePInvokeFrame
 class Thread : private RuntimeThreadLocals
 {
     friend class AsmOffsets;
-    friend struct DefaultSListTraits<Thread>;
+    friend struct SListTraits<Thread>;
     friend class ThreadStore;
     IN_DAC(friend class ClrDataAccess;)
 
@@ -138,15 +191,12 @@ public:
     {
         TSF_Unknown             = 0x00000000,       // Threads are created in this state
         TSF_Attached            = 0x00000001,       // Thread was inited by first U->M transition on this thread
-        TSF_Detached            = 0x00000002,       // Thread was detached by DllMain
-        TSF_SuppressGcStress    = 0x00000008,       // Do not allow gc stress on this thread, used in DllMain
-                                                    // ...and on the Finalizer thread
+                                                    // ...Prior to setting this bit the state is TSF_Unknown.
+        TSF_Detached            = 0x00000002,       // Thread was detached and no longer can run managed code.
+                                                    // ...TSF_Attached is cleared when TSF_Detached is set.
         TSF_DoNotTriggerGc      = 0x00000010,       // Do not allow hijacking of this thread, also intended to
                                                     // ...be checked during allocations in debug builds.
         TSF_IsGcSpecialThread   = 0x00000020,       // Set to indicate a GC worker thread used for background GC
-#ifdef FEATURE_GC_STRESS
-        TSF_IsRandSeedSet       = 0x00000040,       // set to indicate the random number generator for GCStress was inited
-#endif // FEATURE_GC_STRESS
 
 #ifdef FEATURE_SUSPEND_REDIRECTION
         TSF_Redirected          = 0x00000080,       // Set to indicate the thread is redirected and will inevitably
@@ -161,6 +211,10 @@ public:
                                                     //
                                                     // On Unix this is an optimization to not queue up more signals when one is
                                                     // still being processed.
+        TSF_Interrupted         = 0x00000200,       // Set to indicate Thread.Interrupt() has been called on this thread
+
+        TSF_SuspensionTrapped   = 0x00000400,       // Set when thread is trapped waiting for suspension to complete
+                                                    // (was in managed code).
     };
 private:
 
@@ -171,9 +225,6 @@ private:
     bool IsStateSet(ThreadStateFlags flags);
 
 #ifdef FEATURE_HIJACK
-    static void HijackCallback(NATIVE_CONTEXT* pThreadContext, void* pThreadToHijack);
-
-    void HijackReturnAddress(PAL_LIMITED_CONTEXT* pSuspendCtx, HijackFunc* pfnHijackFunction);
     void HijackReturnAddress(NATIVE_CONTEXT* pSuspendCtx, HijackFunc* pfnHijackFunction);
     void HijackReturnAddressWorker(StackFrameIterator* frameIterator, HijackFunc* pfnHijackFunction);
     void CrossThreadUnhijack();
@@ -215,9 +266,10 @@ public:
 
     bool                IsInitialized();
 
+    ee_alloc_context *  GetEEAllocContext();
     gc_alloc_context *  GetAllocContext();
 
-    uint64_t            GetPalThreadIdForLogging();
+    uint64_t            GetOSThreadId();
 
     void                GcScanRoots(ScanFunc* pfnEnumCallback, ScanContext * pvCallbackData);
 
@@ -227,22 +279,18 @@ public:
     bool                IsHijacked();
     void*               GetHijackedReturnAddress();
     static bool         IsHijackTarget(void * address);
+
+    static void HijackCallback(NATIVE_CONTEXT* pThreadContext, Thread* pThreadToHijack, bool doInlineSuspend);
 #else // FEATURE_HIJACK
     void                Unhijack() { }
     bool                IsHijacked() { return false; }
     static bool         IsHijackTarget(void * address) { return false; }
 #endif // FEATURE_HIJACK
 
-#ifdef FEATURE_GC_STRESS
-    static void         HijackForGcStress(PAL_LIMITED_CONTEXT * pSuspendCtx);
-#endif // FEATURE_GC_STRESS
-
-    bool                IsSuppressGcStressSet();
-    void                SetSuppressGcStress();
-    void                ClearSuppressGcStress();
     bool                IsWithinStackBounds(PTR_VOID p);
     void                GetStackBounds(PTR_VOID * ppStackLow, PTR_VOID * ppStackHigh);
     void                PushExInfo(ExInfo * pExInfo);
+    void                PopExInfo(ExInfo* pExInfo, uintptr_t resumeSP);
     void                ValidateExInfoPop(ExInfo * pExInfo, void * limitSP);
     void                ValidateExInfoStack();
     bool                IsDoNotTriggerGcSet();
@@ -252,21 +300,18 @@ public:
     bool                IsDetached();
     void                SetDetached();
 
+    bool                IsSuspensionTrapped();
+
     PTR_VOID            GetThreadStressLog() const;
 #ifndef DACCESS_COMPILE
     void                SetThreadStressLog(void * ptsl);
 #endif // DACCESS_COMPILE
-#ifdef FEATURE_GC_STRESS
-    void                SetRandomSeed(uint32_t seed);
-    uint32_t            NextRand();
-    bool                IsRandInited();
-#endif // FEATURE_GC_STRESS
     PTR_ExInfo          GetCurExInfo();
 
     bool                IsCurrentThreadInCooperativeMode();
 
     PInvokeTransitionFrame* GetTransitionFrameForStackTrace();
-    void *              GetCurrentThreadPInvokeReturnAddress();
+    PInvokeTransitionFrame* GetTransitionFrameForSampling();
 
     //
     // The set of operations used to support unmanaged code running in cooperative mode
@@ -274,8 +319,8 @@ public:
     void                EnablePreemptiveMode();
     void                DisablePreemptiveMode();
 
-    // Set the m_pDeferredTransitionFrame field for GC allocation helpers that setup transition frame
-    // in assembly code. Do not use anywhere else.
+    // Record the managed caller's transition frame for GC allocation helpers that remain in
+    // cooperative mode, so the GC can walk the managed stack. Do not use anywhere else.
     void                SetDeferredTransitionFrame(PInvokeTransitionFrame* pTransitionFrame);
 
     // Setup the m_pDeferredTransitionFrame field for GC helpers entered via regular PInvoke.
@@ -305,13 +350,12 @@ public:
     void InlinePInvoke(PInvokeTransitionFrame * pFrame);
     void InlinePInvokeReturn(PInvokeTransitionFrame * pFrame);
 
-    Object* GetThreadAbortException();
-    void SetThreadAbortException(Object *exception);
-
+#ifdef FEATURE_MULTITHREADING
     Object** GetThreadStaticStorage();
 
     InlinedThreadStaticRoot* GetInlinedThreadStaticList();
     void RegisterInlinedThreadStaticRoot(InlinedThreadStaticRoot* newRoot, TypeManager* typeManager);
+#endif // FEATURE_MULTITHREADING
 
     NATIVE_CONTEXT* GetInterruptedContext();
 
@@ -325,10 +369,19 @@ public:
     bool                IsActivationPending();
     void                SetActivationPending(bool isPending);
 
+#ifdef TARGET_WINDOWS
+    HANDLE              GetOSThreadHandle() { return m_hOSThread; }
+#else
+    pthread_t           GetOSThreadHandle() { return m_hOSThread; }
+#endif
+
 #ifdef TARGET_X86
     void                SetPendingRedirect(PCODE eip);
     bool                CheckPendingRedirect(PCODE eip);
 #endif
+
+    void                SetInterrupted(bool isInterrupted);
+    bool                CheckInterrupted();
 };
 
 #ifndef __GCENV_BASE_INCLUDED__

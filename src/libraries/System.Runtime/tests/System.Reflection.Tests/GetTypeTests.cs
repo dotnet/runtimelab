@@ -66,6 +66,39 @@ namespace System.Reflection.Tests
             AssertExtensions.Throws<ArgumentException>("typeName@0", () => m.GetType(aqn, throwOnError: true, ignoreCase: true));
         }
 
+        [Theory]
+        [InlineData("\0")]
+        [InlineData("\0System.Int32")]
+        [InlineData("System.In\0t32")]
+        [InlineData("System.Int32\0")]
+        [InlineData("System.Int32\0junk")]
+        [InlineData("System.Environment\0x+SpecialFolder")]
+        [InlineData("System.Environment+SpecialFolder\0x")]
+        [InlineData("System.Collections.Generic.List`1[System.Int32\0zz]")]
+        [InlineData("System.Collections.Generic.List`1[[System.Int32\0zz]]")]
+        [InlineData("Escaped\\+Name\0junk")]
+        [InlineData("Escaped\\\0Name")]
+        public void GetType_NullCharacter(string typeName)
+        {
+            Assert.Null(Type.GetType(typeName));
+            Assert.Throws<ArgumentException>(() => Type.GetType(typeName, throwOnError: true));
+
+            string assemblyQualifiedName = $"{typeName}, {typeof(int).Assembly.FullName}";
+            Assert.Null(Type.GetType(assemblyQualifiedName));
+            Assert.Throws<ArgumentException>(() => Type.GetType(assemblyQualifiedName, throwOnError: true));
+        }
+
+        [Theory]
+        [InlineData("System.Int32\0")]
+        [InlineData("System.Environment+SpecialFolder\0x")]
+        [InlineData("System.Collections.Generic.List`1[System.Int32\0zz]")]
+        public void AssemblyGetType_NullCharacter(string typeName)
+        {
+            Assembly assembly = typeof(int).Assembly;
+            Assert.Null(assembly.GetType(typeName));
+            Assert.Throws<ArgumentException>(() => assembly.GetType(typeName, throwOnError: true));
+        }
+
         public static IEnumerable<object[]> GetType_TestData()
         {
             yield return new object[] { "non-existent-type", null };
@@ -85,6 +118,21 @@ namespace System.Reflection.Tests
             yield return new object[] { type.FullName, type };
             yield return new object[] { type.FullName.ToUpper(), type };
             yield return new object[] { type.FullName.ToLower(), type };
+        }
+
+        private void VerifyTypeLoadException(string typeName, TypeLoadException exception)
+        {
+            string actualTypeName = exception.TypeName;
+
+            string expectedTypeName = typeName.Contains(',') ? typeName[..typeName.IndexOf(',')] : typeName;
+
+            // It is ok for the actual type name to miss the nested type name
+            if (expectedTypeName.Contains('+') && !actualTypeName.Contains('+'))
+            {
+                expectedTypeName = expectedTypeName[..typeName.IndexOf('+')];
+            }
+
+            Assert.Equal(expectedTypeName, actualTypeName);
         }
 
         [Theory]
@@ -112,10 +160,10 @@ namespace System.Reflection.Tests
                 Assert.Null(Type.GetType(aqn, throwOnError: false, ignoreCase: false));
                 Assert.Null(Type.GetType(aqn, throwOnError: false, ignoreCase: true));
 
-                Assert.Throws<TypeLoadException>(() => Type.GetType(typeName, throwOnError: true, ignoreCase: false));
-                Assert.Throws<TypeLoadException>(() => Type.GetType(typeName, throwOnError: true, ignoreCase: true));
-                Assert.Throws<TypeLoadException>(() => Type.GetType(aqn, throwOnError: true, ignoreCase: false));
-                Assert.Throws<TypeLoadException>(() => Type.GetType(aqn, throwOnError: true, ignoreCase: true));
+                VerifyTypeLoadException(typeName, Assert.Throws<TypeLoadException>(() => Type.GetType(typeName, throwOnError: true, ignoreCase: false)));
+                VerifyTypeLoadException(typeName, Assert.Throws<TypeLoadException>(() => Type.GetType(typeName, throwOnError: true, ignoreCase: true)));
+                VerifyTypeLoadException(typeName, Assert.Throws<TypeLoadException>(() => Type.GetType(aqn, throwOnError: true, ignoreCase: false)));
+                VerifyTypeLoadException(typeName, Assert.Throws<TypeLoadException>(() => Type.GetType(aqn, throwOnError: true, ignoreCase: true)));
 
                 // Assembly.GetType
                 Assert.Null(a.GetType(typeName));
@@ -126,8 +174,8 @@ namespace System.Reflection.Tests
                 Assert.Null(a.GetType(aqn, throwOnError: false, ignoreCase: false));
                 Assert.Null(a.GetType(aqn, throwOnError: false, ignoreCase: true));
 
-                Assert.Throws<TypeLoadException>(() => a.GetType(typeName, throwOnError: true, ignoreCase: false));
-                Assert.Throws<TypeLoadException>(() => a.GetType(typeName, throwOnError: true, ignoreCase: true));
+                VerifyTypeLoadException(typeName, Assert.Throws<TypeLoadException>(() => a.GetType(typeName, throwOnError: true, ignoreCase: false)));
+                VerifyTypeLoadException(typeName, Assert.Throws<TypeLoadException>(() => a.GetType(typeName, throwOnError: true, ignoreCase: true)));
                 AssertExtensions.Throws<ArgumentException>(null, () => a.GetType(aqn, throwOnError: true, ignoreCase: false));
                 AssertExtensions.Throws<ArgumentException>(null, () => a.GetType(aqn, throwOnError: true, ignoreCase: true));
 
@@ -137,8 +185,8 @@ namespace System.Reflection.Tests
                 Assert.Null(m.GetType(aqn, throwOnError: false, ignoreCase: false));
                 Assert.Null(m.GetType(aqn, throwOnError: false, ignoreCase: true));
 
-                Assert.Throws<TypeLoadException>(() => m.GetType(typeName, throwOnError: true, ignoreCase: false));
-                Assert.Throws<TypeLoadException>(() => m.GetType(typeName, throwOnError: true, ignoreCase: true));
+                VerifyTypeLoadException(typeName, Assert.Throws<TypeLoadException>(() => m.GetType(typeName, throwOnError: true, ignoreCase: false)));
+                VerifyTypeLoadException(typeName, Assert.Throws<TypeLoadException>(() => m.GetType(typeName, throwOnError: true, ignoreCase: true)));
                 AssertExtensions.Throws<ArgumentException>(null, () => m.GetType(aqn, throwOnError: true, ignoreCase: false));
                 AssertExtensions.Throws<ArgumentException>(null, () => m.GetType(aqn, throwOnError: true, ignoreCase: true));
             }
@@ -261,10 +309,11 @@ namespace System.Reflection.Tests
         {
             Assert.Equal(typeof(int), Type.GetType("System.Int32", throwOnError: true));
             Assert.Equal(typeof(int), Type.GetType("system.int32", throwOnError: true, ignoreCase: true));
+            Assert.Null(typeof(int).Assembly.GetType("a,b", throwOnError: false, ignoreCase: false));
+            Assert.Null(typeof(int).Assembly.GetType("a,b,c", throwOnError: false, ignoreCase: false));
         }
 
         [Fact]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/37871", TestRuntimes.Mono)]
         public void GetType_GenericTypeArgumentList()
         {
             Assert.NotNull(Type.GetType("System.Reflection.Tests.GenericClass`1", throwOnError: true));
@@ -273,13 +322,20 @@ namespace System.Reflection.Tests
         }
 
         [Fact]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/37871", TestRuntimes.Mono)]
         public void GetType_InvalidAssemblyName()
         {
             Assert.Null(Type.GetType("MissingAssemblyName, "));
             Assert.Null(Type.GetType("ExtraComma, ,"));
             Assert.Null(Type.GetType("ExtraComma, , System.Runtime"));
-            Assert.Throws<FileLoadException>(() => Type.GetType("System.Object, System.Runtime, Version=x.y"));
+
+            // Backward compat: no matter what throwOnError is set to, CLR throws FileLoadException for invalid assembly names.
+            Assert.Throws<FileLoadException>(() => Type.GetType("System.Object, System.Runtime, Version=x.y", throwOnError: false));
+            Assert.Throws<FileLoadException>(() => Type.GetType("System.Object, System.Runtime, Version=x.y", throwOnError: true));
+
+            // Backward compat: when using Assembly.GetType, throwOnError is not ignored and ArgumentException can be thrown.
+            Assembly coreLib = typeof(int).Assembly;
+            Assert.Null(coreLib.GetType("System.Object, System.Runtime, Version=x.y", throwOnError: false));
+            Assert.Throws<ArgumentException>(() => coreLib.GetType("System.Object, System.Runtime, Version=x.y", throwOnError: true));
         }
 
         [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsTypeEquivalenceSupported))]
@@ -354,7 +410,6 @@ namespace System.Reflection.Tests
         }
 
         [ConditionalTheory(typeof(PlatformDetection), nameof(PlatformDetection.IsReflectionEmitSupported))]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/45033", typeof(PlatformDetection), nameof(PlatformDetection.IsMonoRuntime))]
         [MemberData(nameof(GetTypesThatRequireEscaping))]
         public void TypeNamesThatRequireEscaping(Type type, Assembly assembly)
         {
@@ -366,7 +421,6 @@ namespace System.Reflection.Tests
         }
 
         [Fact]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/45033", typeof(PlatformDetection), nameof(PlatformDetection.IsMonoRuntime))]
         public void EscapingCharacterThatDoesNotRequireEscapingIsTreatedAsError()
         {
             for (char character = (char)0; character <= 255; character++)
@@ -439,7 +493,6 @@ namespace System.Reflection.Tests
         }
 
         [Theory]
-        [ActiveIssue("https://github.com/dotnet/runtime/issues/45033", typeof(PlatformDetection), nameof(PlatformDetection.IsMonoRuntime))]
         [MemberData(nameof(AllWhitespacesArguments))]
         public void AllWhitespaces(string input, Type? expectedType)
             => Assert.Equal(expectedType, Type.GetType(input));

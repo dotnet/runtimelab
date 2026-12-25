@@ -26,9 +26,8 @@ namespace System.DirectoryServices.ActiveDirectory
         internal const int TRUST_TYPE_MIT = 0x00000003;
         private const string PasswordCharacterSet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()_-+=[{]};:>|./?";
 
-        internal static unsafe bool GetTrustedDomainInfoStatus(DirectoryContext context, string? sourceName, string targetName, Interop.Advapi32.TRUST_ATTRIBUTE attribute, bool isForest)
+        internal static bool GetTrustedDomainInfoStatus(DirectoryContext context, string? sourceName, string targetName, Interop.Advapi32.TRUST_ATTRIBUTE attribute, bool isForest)
         {
-            SafeLsaPolicyHandle? handle = null;
             IntPtr buffer = (IntPtr)0;
             bool impersonated = false;
             IntPtr target = (IntPtr)0;
@@ -44,17 +43,27 @@ namespace System.DirectoryServices.ActiveDirectory
                 try
                 {
                     // get the policy handle first
-                    handle = Utils.GetPolicyHandle(serverName);
+                    using var handle = Utils.GetPolicyHandle(serverName);
 
                     // get the target name
                     global::Interop.UNICODE_STRING trustedDomainName;
                     target = Marshal.StringToHGlobalUni(targetName);
-                    Interop.NtDll.RtlInitUnicodeString(out trustedDomainName, target);
 
-                    uint result = Interop.Advapi32.LsaQueryTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainInformationEx, ref buffer);
+                    uint result;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Interop.NtDll.RtlInitUnicodeString(out trustedDomainName, target);
+                        result = Interop.Advapi32.LsaQueryTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainInformationEx, ref buffer);
+                    }
                     if (result != 0)
                     {
-                        uint win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                        uint win32Error;
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                        }
                         // 2 ERROR_FILE_NOT_FOUND <--> 0xc0000034 STATUS_OBJECT_NAME_NOT_FOUND
                         if (win32Error == STATUS_OBJECT_NAME_NOT_FOUND)
                         {
@@ -69,7 +78,12 @@ namespace System.DirectoryServices.ActiveDirectory
 
                     Debug.Assert(buffer != (IntPtr)0);
 
-                    Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX domainInfo = *(Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX*)buffer;
+                    Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX domainInfo;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        domainInfo = *(Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX*)buffer;
+                    }
 
                     // validate this is the trust that the user refers to
                     ValidateTrustAttribute(domainInfo, isForest, sourceName, targetName);
@@ -112,18 +126,29 @@ namespace System.DirectoryServices.ActiveDirectory
                         Utils.Revert();
 
                     if (target != (IntPtr)0)
-                        Marshal.FreeHGlobal(target);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(target);
+                        }
+                    }
 
                     if (buffer != (IntPtr)0)
-                        global::Interop.Advapi32.LsaFreeMemory(buffer);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            global::Interop.Advapi32.LsaFreeMemory(buffer);
+                        }
+                    }
                 }
             }
             catch { throw; }
         }
 
-        internal static unsafe void SetTrustedDomainInfoStatus(DirectoryContext context, string? sourceName, string targetName, Interop.Advapi32.TRUST_ATTRIBUTE attribute, bool status, bool isForest)
+        internal static void SetTrustedDomainInfoStatus(DirectoryContext context, string? sourceName, string targetName, Interop.Advapi32.TRUST_ATTRIBUTE attribute, bool status, bool isForest)
         {
-            SafeLsaPolicyHandle? handle = null;
             IntPtr buffer = (IntPtr)0;
             IntPtr newInfo = (IntPtr)0;
             bool impersonated = false;
@@ -139,18 +164,28 @@ namespace System.DirectoryServices.ActiveDirectory
                 try
                 {
                     // get the policy handle first
-                    handle = Utils.GetPolicyHandle(serverName);
+                    using var handle = Utils.GetPolicyHandle(serverName);
 
                     // get the target name
                     global::Interop.UNICODE_STRING trustedDomainName;
                     target = Marshal.StringToHGlobalUni(targetName);
-                    Interop.NtDll.RtlInitUnicodeString(out trustedDomainName, target);
 
                     // get the trusted domain information
-                    uint result = Interop.Advapi32.LsaQueryTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainInformationEx, ref buffer);
+                    uint result;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Interop.NtDll.RtlInitUnicodeString(out trustedDomainName, target);
+                        result = Interop.Advapi32.LsaQueryTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainInformationEx, ref buffer);
+                    }
                     if (result != 0)
                     {
-                        uint win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                        uint win32Error;
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                        }
                         // 2 ERROR_FILE_NOT_FOUND <--> 0xc0000034 STATUS_OBJECT_NAME_NOT_FOUND
                         if (win32Error == STATUS_OBJECT_NAME_NOT_FOUND)
                         {
@@ -165,7 +200,12 @@ namespace System.DirectoryServices.ActiveDirectory
                     Debug.Assert(buffer != (IntPtr)0);
 
                     // get the managed structure representation
-                    Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX domainInfo = *(Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX*)buffer;
+                    Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX domainInfo;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        domainInfo = *(Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX*)buffer;
+                    }
 
                     // validate this is the trust that the user refers to
                     ValidateTrustAttribute(domainInfo, isForest, sourceName, targetName);
@@ -221,12 +261,20 @@ namespace System.DirectoryServices.ActiveDirectory
 
                     // reconstruct the unmanaged structure to set it back
                     newInfo = Marshal.AllocHGlobal(sizeof(Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX));
-                    Marshal.StructureToPtr(domainInfo, newInfo, false);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.StructureToPtr(domainInfo, newInfo, false);
 
-                    result = Interop.Advapi32.LsaSetTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainInformationEx, newInfo);
+                        result = Interop.Advapi32.LsaSetTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainInformationEx, newInfo);
+                    }
                     if (result != 0)
                     {
-                        throw ExceptionHelper.GetExceptionFromErrorCode((int)global::Interop.Advapi32.LsaNtStatusToWinError(result), serverName);
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            throw ExceptionHelper.GetExceptionFromErrorCode((int)global::Interop.Advapi32.LsaNtStatusToWinError(result), serverName);
+                        }
                     }
 
                     return;
@@ -237,21 +285,38 @@ namespace System.DirectoryServices.ActiveDirectory
                         Utils.Revert();
 
                     if (target != (IntPtr)0)
-                        Marshal.FreeHGlobal(target);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(target);
+                        }
+                    }
 
                     if (buffer != (IntPtr)0)
-                        global::Interop.Advapi32.LsaFreeMemory(buffer);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            global::Interop.Advapi32.LsaFreeMemory(buffer);
+                        }
+                    }
 
                     if (newInfo != (IntPtr)0)
-                        Marshal.FreeHGlobal(newInfo);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(newInfo);
+                        }
+                    }
                 }
             }
             catch { throw; }
         }
 
-        internal static unsafe void DeleteTrust(DirectoryContext sourceContext, string? sourceName, string? targetName, bool isForest)
+        internal static void DeleteTrust(DirectoryContext sourceContext, string? sourceName, string? targetName, bool isForest)
         {
-            SafeLsaPolicyHandle? policyHandle = null;
             bool impersonated = false;
             IntPtr target = (IntPtr)0;
             string? serverName = null;
@@ -266,18 +331,28 @@ namespace System.DirectoryServices.ActiveDirectory
                 try
                 {
                     // get the policy handle
-                    policyHandle = Utils.GetPolicyHandle(serverName);
+                    using var policyHandle = Utils.GetPolicyHandle(serverName);
 
                     // get the target name
                     global::Interop.UNICODE_STRING trustedDomainName;
                     target = Marshal.StringToHGlobalUni(targetName);
-                    Interop.NtDll.RtlInitUnicodeString(out trustedDomainName, target);
 
                     // get trust information
-                    uint result = Interop.Advapi32.LsaQueryTrustedDomainInfoByName(policyHandle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainInformationEx, ref buffer);
+                    uint result;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Interop.NtDll.RtlInitUnicodeString(out trustedDomainName, target);
+                        result = Interop.Advapi32.LsaQueryTrustedDomainInfoByName(policyHandle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainInformationEx, ref buffer);
+                    }
                     if (result != 0)
                     {
-                        uint win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                        uint win32Error;
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                        }
                         // 2 ERROR_FILE_NOT_FOUND <--> 0xc0000034 STATUS_OBJECT_NAME_NOT_FOUND
                         if (win32Error == STATUS_OBJECT_NAME_NOT_FOUND)
                         {
@@ -294,23 +369,38 @@ namespace System.DirectoryServices.ActiveDirectory
 
                     try
                     {
-                        Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX domainInfo = *(Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX*)buffer;
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX domainInfo = *(Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX*)buffer;
 
-                        // validate this is the trust that the user refers to
-                        ValidateTrustAttribute(domainInfo, isForest, sourceName, targetName);
+                            // validate this is the trust that the user refers to
+                            ValidateTrustAttribute(domainInfo, isForest, sourceName, targetName);
 
-                        // delete the trust
-                        result = Interop.Advapi32.LsaDeleteTrustedDomain(policyHandle, domainInfo.Sid);
+                            // delete the trust
+                            result = Interop.Advapi32.LsaDeleteTrustedDomain(policyHandle, domainInfo.Sid);
+                        }
                         if (result != 0)
                         {
-                            uint win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                            uint win32Error;
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                            }
                             throw ExceptionHelper.GetExceptionFromErrorCode((int)win32Error, serverName);
                         }
                     }
                     finally
                     {
                         if (buffer != (IntPtr)0)
-                            global::Interop.Advapi32.LsaFreeMemory(buffer);
+                        {
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                global::Interop.Advapi32.LsaFreeMemory(buffer);
+                            }
+                        }
                     }
                 }
                 finally
@@ -319,7 +409,13 @@ namespace System.DirectoryServices.ActiveDirectory
                         Utils.Revert();
 
                     if (target != (IntPtr)0)
-                        Marshal.FreeHGlobal(target);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(target);
+                        }
+                    }
                 }
             }
             catch { throw; }
@@ -327,7 +423,6 @@ namespace System.DirectoryServices.ActiveDirectory
 
         internal static void VerifyTrust(DirectoryContext context, string? sourceName, string? targetName, bool isForest, TrustDirection direction, bool forceSecureChannelReset, string? preferredTargetServer)
         {
-            SafeLsaPolicyHandle? policyHandle = null;
             int win32Error = 0;
             IntPtr data = (IntPtr)0;
             IntPtr ptr = (IntPtr)0;
@@ -346,12 +441,16 @@ namespace System.DirectoryServices.ActiveDirectory
                 try
                 {
                     // get the policy handle
-                    policyHandle = Utils.GetPolicyHandle(policyServerName);
+                    using var policyHandle = Utils.GetPolicyHandle(policyServerName);
 
                     // get the target name
                     global::Interop.UNICODE_STRING trustedDomainName;
                     target = Marshal.StringToHGlobalUni(targetName);
-                    Interop.NtDll.RtlInitUnicodeString(out trustedDomainName, target);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Interop.NtDll.RtlInitUnicodeString(out trustedDomainName, target);
+                    }
 
                     // validate the trust existence
                     ValidateTrust(policyHandle, trustedDomainName, sourceName, targetName, isForest, (int)direction, policyServerName);  // need to verify direction
@@ -362,16 +461,28 @@ namespace System.DirectoryServices.ActiveDirectory
                         // this is the case that we need to specifically go to a particular server. This is the way to tell netlogon to do that.
                         data = Marshal.StringToHGlobalUni(targetName + "\\" + preferredTargetServer);
                     ptr = Marshal.AllocHGlobal(IntPtr.Size);
-                    Marshal.WriteIntPtr(ptr, data);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.WriteIntPtr(ptr, data);
+                    }
 
                     if (!forceSecureChannelReset)
                     {
-                        win32Error = Interop.Netapi32.I_NetLogonControl2(policyServerName, NETLOGON_CONTROL_TC_VERIFY, NETLOGON_QUERY_LEVEL, ptr, out buffer1);
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            win32Error = Interop.Netapi32.I_NetLogonControl2(policyServerName, NETLOGON_CONTROL_TC_VERIFY, NETLOGON_QUERY_LEVEL, ptr, out buffer1);
+                        }
 
                         if (win32Error == 0)
                         {
                             NETLOGON_INFO_2 info = new NETLOGON_INFO_2();
-                            Marshal.PtrToStructure(buffer1, info);
+                            // SAFETY: To be audited
+                            unsafe
+                            {
+                                Marshal.PtrToStructure(buffer1, info);
+                            }
 
                             if ((info.netlog2_flags & NETLOGON_VERIFY_STATUS_RETURNED) != 0)
                             {
@@ -409,7 +520,11 @@ namespace System.DirectoryServices.ActiveDirectory
                     else
                     {
                         // then try secure channel reset
-                        win32Error = Interop.Netapi32.I_NetLogonControl2(policyServerName, NETLOGON_CONTROL_REDISCOVER, NETLOGON_QUERY_LEVEL, ptr, out buffer2);
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            win32Error = Interop.Netapi32.I_NetLogonControl2(policyServerName, NETLOGON_CONTROL_REDISCOVER, NETLOGON_QUERY_LEVEL, ptr, out buffer2);
+                        }
                         if (win32Error != 0)
                             // don't really know which server is down, the source or the target
                             throw ExceptionHelper.GetExceptionFromErrorCode(win32Error);
@@ -421,19 +536,49 @@ namespace System.DirectoryServices.ActiveDirectory
                         Utils.Revert();
 
                     if (target != (IntPtr)0)
-                        Marshal.FreeHGlobal(target);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(target);
+                        }
+                    }
 
                     if (ptr != (IntPtr)0)
-                        Marshal.FreeHGlobal(ptr);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(ptr);
+                        }
+                    }
 
                     if (data != (IntPtr)0)
-                        Marshal.FreeHGlobal(data);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(data);
+                        }
+                    }
 
                     if (buffer1 != (IntPtr)0)
-                        Interop.Netapi32.NetApiBufferFree(buffer1);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Interop.Netapi32.NetApiBufferFree(buffer1);
+                        }
+                    }
 
                     if (buffer2 != (IntPtr)0)
-                        Interop.Netapi32.NetApiBufferFree(buffer2);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Interop.Netapi32.NetApiBufferFree(buffer2);
+                        }
+                    }
                 }
             }
             catch { throw; }
@@ -446,7 +591,6 @@ namespace System.DirectoryServices.ActiveDirectory
             IntPtr unmanagedPassword = (IntPtr)0;
             IntPtr info = (IntPtr)0;
             IntPtr domainHandle = (IntPtr)0;
-            SafeLsaPolicyHandle? policyHandle = null;
             IntPtr unmanagedAuthData = (IntPtr)0;
             bool impersonated = false;
             string? serverName = null;
@@ -459,15 +603,23 @@ namespace System.DirectoryServices.ActiveDirectory
                 try
                 {
                     POLICY_DNS_DOMAIN_INFO domainInfo = new POLICY_DNS_DOMAIN_INFO();
-                    Marshal.PtrToStructure(info, domainInfo);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.PtrToStructure(info, domainInfo);
 
-                    AuthData = new LSA_AUTH_INFORMATION();
-                    fileTime = Marshal.AllocHGlobal(Marshal.SizeOf<FileTime>());
-                    Interop.Kernel32.GetSystemTimeAsFileTime(fileTime);
+                        AuthData = new LSA_AUTH_INFORMATION();
+                        fileTime = Marshal.AllocHGlobal(Marshal.SizeOf<FileTime>());
+                        Interop.Kernel32.GetSystemTimeAsFileTime(fileTime);
+                    }
 
                     // set the time
                     FileTime tmp = new FileTime();
-                    Marshal.PtrToStructure(fileTime, tmp);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.PtrToStructure(fileTime, tmp);
+                    }
                     AuthData.LastUpdateTime = new LARGE_INTEGER();
                     AuthData.LastUpdateTime.lowPart = tmp.lower;
                     AuthData.LastUpdateTime.highPart = tmp.higher;
@@ -478,7 +630,11 @@ namespace System.DirectoryServices.ActiveDirectory
                     AuthData.AuthInfoLength = password.Length * 2;          // sizeof(WCHAR)
 
                     unmanagedAuthData = Marshal.AllocHGlobal(Marshal.SizeOf<LSA_AUTH_INFORMATION>());
-                    Marshal.StructureToPtr(AuthData, unmanagedAuthData, false);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.StructureToPtr(AuthData, unmanagedAuthData, false);
+                    }
 
                     Interop.Advapi32.TRUSTED_DOMAIN_AUTH_INFORMATION AuthInfoEx = default;
                     if ((direction & TrustDirection.Inbound) != 0)
@@ -517,12 +673,21 @@ namespace System.DirectoryServices.ActiveDirectory
 
                     // do impersonation and get policy handle
                     impersonated = Utils.Impersonate(sourceContext);
-                    policyHandle = Utils.GetPolicyHandle(serverName);
+                    using var policyHandle = Utils.GetPolicyHandle(serverName);
 
-                    uint result = Interop.Advapi32.LsaCreateTrustedDomainEx(policyHandle, tdi, AuthInfoEx, TRUSTED_SET_POSIX | TRUSTED_SET_AUTH, out domainHandle);
+                    uint result;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        result = Interop.Advapi32.LsaCreateTrustedDomainEx(policyHandle, tdi, AuthInfoEx, TRUSTED_SET_POSIX | TRUSTED_SET_AUTH, out domainHandle);
+                    }
                     if (result != 0)
                     {
-                        result = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            result = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                        }
                         if (result == Interop.Errors.ERROR_ALREADY_EXISTS)
                         {
                             if (isForest)
@@ -540,27 +705,56 @@ namespace System.DirectoryServices.ActiveDirectory
                         Utils.Revert();
 
                     if (fileTime != (IntPtr)0)
-                        Marshal.FreeHGlobal(fileTime);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(fileTime);
+                        }
+                    }
 
                     if (domainHandle != (IntPtr)0)
-                        global::Interop.Advapi32.LsaClose(domainHandle);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            global::Interop.Advapi32.LsaClose(domainHandle);
+                        }
+                    }
 
                     if (info != (IntPtr)0)
-                        global::Interop.Advapi32.LsaFreeMemory(info);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            global::Interop.Advapi32.LsaFreeMemory(info);
+                        }
+                    }
 
                     if (unmanagedPassword != (IntPtr)0)
-                        Marshal.FreeHGlobal(unmanagedPassword);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(unmanagedPassword);
+                        }
+                    }
 
                     if (unmanagedAuthData != (IntPtr)0)
-                        Marshal.FreeHGlobal(unmanagedAuthData);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(unmanagedAuthData);
+                        }
+                    }
                 }
             }
             catch { throw; }
         }
 
-        internal static unsafe string UpdateTrust(DirectoryContext context, string? sourceName, string? targetName, string password, bool isForest)
+        internal static string UpdateTrust(DirectoryContext context, string? sourceName, string? targetName, string password, bool isForest)
         {
-            SafeLsaPolicyHandle? handle = null;
             IntPtr buffer = (IntPtr)0;
             IntPtr newBuffer = (IntPtr)0;
             bool impersonated = false;
@@ -581,18 +775,28 @@ namespace System.DirectoryServices.ActiveDirectory
                 try
                 {
                     // get the policy handle first
-                    handle = Utils.GetPolicyHandle(serverName);
+                    using var handle = Utils.GetPolicyHandle(serverName);
 
                     // get the target name
                     global::Interop.UNICODE_STRING trustedDomainName;
                     target = Marshal.StringToHGlobalUni(targetName);
-                    Interop.NtDll.RtlInitUnicodeString(out trustedDomainName, target);
 
                     // get the trusted domain information
-                    uint result = Interop.Advapi32.LsaQueryTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainFullInformation, ref buffer);
+                    uint result;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Interop.NtDll.RtlInitUnicodeString(out trustedDomainName, target);
+                        result = Interop.Advapi32.LsaQueryTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainFullInformation, ref buffer);
+                    }
                     if (result != 0)
                     {
-                        uint win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                        uint win32Error;
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                        }
                         // 2 ERROR_FILE_NOT_FOUND <--> 0xc0000034 STATUS_OBJECT_NAME_NOT_FOUND
                         if (win32Error == STATUS_OBJECT_NAME_NOT_FOUND)
                         {
@@ -606,7 +810,12 @@ namespace System.DirectoryServices.ActiveDirectory
                     }
 
                     // get the managed structure representation
-                    Interop.Advapi32.TRUSTED_DOMAIN_FULL_INFORMATION domainInfo = *(Interop.Advapi32.TRUSTED_DOMAIN_FULL_INFORMATION*)buffer;
+                    Interop.Advapi32.TRUSTED_DOMAIN_FULL_INFORMATION domainInfo;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        domainInfo = *(Interop.Advapi32.TRUSTED_DOMAIN_FULL_INFORMATION*)buffer;
+                    }
 
                     // validate the trust attribute first
                     ValidateTrustAttribute(domainInfo.Information!, isForest, sourceName, targetName);
@@ -617,11 +826,19 @@ namespace System.DirectoryServices.ActiveDirectory
                     // change the attribute value properly
                     AuthData = new LSA_AUTH_INFORMATION();
                     fileTime = Marshal.AllocHGlobal(Marshal.SizeOf<FileTime>());
-                    Interop.Kernel32.GetSystemTimeAsFileTime(fileTime);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Interop.Kernel32.GetSystemTimeAsFileTime(fileTime);
+                    }
 
                     // set the time
                     FileTime tmp = new FileTime();
-                    Marshal.PtrToStructure(fileTime, tmp);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.PtrToStructure(fileTime, tmp);
+                    }
                     AuthData.LastUpdateTime = new LARGE_INTEGER();
                     AuthData.LastUpdateTime.lowPart = tmp.lower;
                     AuthData.LastUpdateTime.highPart = tmp.higher;
@@ -632,7 +849,11 @@ namespace System.DirectoryServices.ActiveDirectory
                     AuthData.AuthInfoLength = password.Length * 2;
 
                     unmanagedAuthData = Marshal.AllocHGlobal(Marshal.SizeOf<LSA_AUTH_INFORMATION>());
-                    Marshal.StructureToPtr(AuthData, unmanagedAuthData, false);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.StructureToPtr(AuthData, unmanagedAuthData, false);
+                    }
 
                     Interop.Advapi32.TRUSTED_DOMAIN_AUTH_INFORMATION AuthInfoEx = default;
                     if ((direction & TrustDirection.Inbound) != 0)
@@ -652,12 +873,20 @@ namespace System.DirectoryServices.ActiveDirectory
                     // reconstruct the unmanaged structure to set it back
                     domainInfo.AuthInformation = AuthInfoEx;
                     newBuffer = Marshal.AllocHGlobal(sizeof(Interop.Advapi32.TRUSTED_DOMAIN_FULL_INFORMATION));
-                    Marshal.StructureToPtr(domainInfo, newBuffer, false);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.StructureToPtr(domainInfo, newBuffer, false);
 
-                    result = Interop.Advapi32.LsaSetTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainFullInformation, newBuffer);
+                        result = Interop.Advapi32.LsaSetTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainFullInformation, newBuffer);
+                    }
                     if (result != 0)
                     {
-                        throw ExceptionHelper.GetExceptionFromErrorCode((int)global::Interop.Advapi32.LsaNtStatusToWinError(result), serverName);
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            throw ExceptionHelper.GetExceptionFromErrorCode((int)global::Interop.Advapi32.LsaNtStatusToWinError(result), serverName);
+                        }
                     }
 
                     return serverName;
@@ -668,30 +897,65 @@ namespace System.DirectoryServices.ActiveDirectory
                         Utils.Revert();
 
                     if (target != (IntPtr)0)
-                        Marshal.FreeHGlobal(target);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(target);
+                        }
+                    }
 
                     if (buffer != (IntPtr)0)
-                        global::Interop.Advapi32.LsaFreeMemory(buffer);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            global::Interop.Advapi32.LsaFreeMemory(buffer);
+                        }
+                    }
 
                     if (newBuffer != (IntPtr)0)
-                        Marshal.FreeHGlobal(newBuffer);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(newBuffer);
+                        }
+                    }
 
                     if (fileTime != (IntPtr)0)
-                        Marshal.FreeHGlobal(fileTime);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(fileTime);
+                        }
+                    }
 
                     if (unmanagedPassword != (IntPtr)0)
-                        Marshal.FreeHGlobal(unmanagedPassword);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(unmanagedPassword);
+                        }
+                    }
 
                     if (unmanagedAuthData != (IntPtr)0)
-                        Marshal.FreeHGlobal(unmanagedAuthData);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(unmanagedAuthData);
+                        }
+                    }
                 }
             }
             catch { throw; }
         }
 
-        internal static unsafe void UpdateTrustDirection(DirectoryContext context, string? sourceName, string? targetName, string password, bool isForest, TrustDirection newTrustDirection)
+        internal static void UpdateTrustDirection(DirectoryContext context, string? sourceName, string? targetName, string password, bool isForest, TrustDirection newTrustDirection)
         {
-            SafeLsaPolicyHandle? handle = null;
             IntPtr buffer = (IntPtr)0;
             IntPtr newBuffer = (IntPtr)0;
             bool impersonated = false;
@@ -711,18 +975,28 @@ namespace System.DirectoryServices.ActiveDirectory
                 try
                 {
                     // get the policy handle first
-                    handle = Utils.GetPolicyHandle(serverName);
+                    using var handle = Utils.GetPolicyHandle(serverName);
 
                     // get the target name
                     global::Interop.UNICODE_STRING trustedDomainName;
                     target = Marshal.StringToHGlobalUni(targetName);
-                    Interop.NtDll.RtlInitUnicodeString(out trustedDomainName, target);
 
                     // get the trusted domain information
-                    uint result = Interop.Advapi32.LsaQueryTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainFullInformation, ref buffer);
+                    uint result;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Interop.NtDll.RtlInitUnicodeString(out trustedDomainName, target);
+                        result = Interop.Advapi32.LsaQueryTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainFullInformation, ref buffer);
+                    }
                     if (result != 0)
                     {
-                        uint win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                        uint win32Error;
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                        }
                         // 2 ERROR_FILE_NOT_FOUND <--> 0xc0000034 STATUS_OBJECT_NAME_NOT_FOUND
                         if (win32Error == STATUS_OBJECT_NAME_NOT_FOUND)
                         {
@@ -736,7 +1010,12 @@ namespace System.DirectoryServices.ActiveDirectory
                     }
 
                     // get the managed structure representation
-                    Interop.Advapi32.TRUSTED_DOMAIN_FULL_INFORMATION domainInfo = *(Interop.Advapi32.TRUSTED_DOMAIN_FULL_INFORMATION*)buffer;
+                    Interop.Advapi32.TRUSTED_DOMAIN_FULL_INFORMATION domainInfo;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        domainInfo = *(Interop.Advapi32.TRUSTED_DOMAIN_FULL_INFORMATION*)buffer;
+                    }
 
                     // validate the trust attribute first
                     ValidateTrustAttribute(domainInfo.Information!, isForest, sourceName, targetName);
@@ -744,11 +1023,19 @@ namespace System.DirectoryServices.ActiveDirectory
                     // change the attribute value properly
                     AuthData = new LSA_AUTH_INFORMATION();
                     fileTime = Marshal.AllocHGlobal(Marshal.SizeOf<FileTime>());
-                    Interop.Kernel32.GetSystemTimeAsFileTime(fileTime);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Interop.Kernel32.GetSystemTimeAsFileTime(fileTime);
+                    }
 
                     // set the time
                     FileTime tmp = new FileTime();
-                    Marshal.PtrToStructure(fileTime, tmp);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.PtrToStructure(fileTime, tmp);
+                    }
                     AuthData.LastUpdateTime = new LARGE_INTEGER();
                     AuthData.LastUpdateTime.lowPart = tmp.lower;
                     AuthData.LastUpdateTime.highPart = tmp.higher;
@@ -759,7 +1046,11 @@ namespace System.DirectoryServices.ActiveDirectory
                     AuthData.AuthInfoLength = password.Length * 2;
 
                     unmanagedAuthData = Marshal.AllocHGlobal(Marshal.SizeOf<LSA_AUTH_INFORMATION>());
-                    Marshal.StructureToPtr(AuthData, unmanagedAuthData, false);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.StructureToPtr(AuthData, unmanagedAuthData, false);
+                    }
 
                     Interop.Advapi32.TRUSTED_DOMAIN_AUTH_INFORMATION AuthInfoEx;
                     if ((newTrustDirection & TrustDirection.Inbound) != 0)
@@ -794,12 +1085,20 @@ namespace System.DirectoryServices.ActiveDirectory
                     domainInfo.Information!.TrustDirection = (int)newTrustDirection;
 
                     newBuffer = Marshal.AllocHGlobal(sizeof(Interop.Advapi32.TRUSTED_DOMAIN_FULL_INFORMATION));
-                    Marshal.StructureToPtr(domainInfo, newBuffer, false);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Marshal.StructureToPtr(domainInfo, newBuffer, false);
 
-                    result = Interop.Advapi32.LsaSetTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainFullInformation, newBuffer);
+                        result = Interop.Advapi32.LsaSetTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainFullInformation, newBuffer);
+                    }
                     if (result != 0)
                     {
-                        throw ExceptionHelper.GetExceptionFromErrorCode((int)global::Interop.Advapi32.LsaNtStatusToWinError(result), serverName);
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            throw ExceptionHelper.GetExceptionFromErrorCode((int)global::Interop.Advapi32.LsaNtStatusToWinError(result), serverName);
+                        }
                     }
 
                     return;
@@ -810,36 +1109,82 @@ namespace System.DirectoryServices.ActiveDirectory
                         Utils.Revert();
 
                     if (target != (IntPtr)0)
-                        Marshal.FreeHGlobal(target);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(target);
+                        }
+                    }
 
                     if (buffer != (IntPtr)0)
-                        global::Interop.Advapi32.LsaFreeMemory(buffer);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            global::Interop.Advapi32.LsaFreeMemory(buffer);
+                        }
+                    }
 
                     if (newBuffer != (IntPtr)0)
-                        Marshal.FreeHGlobal(newBuffer);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(newBuffer);
+                        }
+                    }
 
                     if (fileTime != (IntPtr)0)
-                        Marshal.FreeHGlobal(fileTime);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(fileTime);
+                        }
+                    }
 
                     if (unmanagedPassword != (IntPtr)0)
-                        Marshal.FreeHGlobal(unmanagedPassword);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(unmanagedPassword);
+                        }
+                    }
 
                     if (unmanagedAuthData != (IntPtr)0)
-                        Marshal.FreeHGlobal(unmanagedAuthData);
+                    {
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            Marshal.FreeHGlobal(unmanagedAuthData);
+                        }
+                    }
                 }
             }
             catch { throw; }
         }
 
-        private static unsafe void ValidateTrust(SafeLsaPolicyHandle handle, global::Interop.UNICODE_STRING trustedDomainName, string? sourceName, string? targetName, bool isForest, int direction, string serverName)
+        private static void ValidateTrust(SafeLsaPolicyHandle handle, global::Interop.UNICODE_STRING trustedDomainName, string? sourceName, string? targetName, bool isForest, int direction, string serverName)
         {
             IntPtr buffer = (IntPtr)0;
 
             // get trust information
-            uint result = Interop.Advapi32.LsaQueryTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainInformationEx, ref buffer);
+            uint result;
+            // SAFETY: To be audited
+            unsafe
+            {
+                result = Interop.Advapi32.LsaQueryTrustedDomainInfoByName(handle, trustedDomainName, Interop.Advapi32.TRUSTED_INFORMATION_CLASS.TrustedDomainInformationEx, ref buffer);
+            }
             if (result != 0)
             {
-                uint win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                uint win32Error;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    win32Error = global::Interop.Advapi32.LsaNtStatusToWinError(result);
+                }
                 // 2 ERROR_FILE_NOT_FOUND <--> 0xc0000034 STATUS_OBJECT_NAME_NOT_FOUND
                 if (win32Error == STATUS_OBJECT_NAME_NOT_FOUND)
                 {
@@ -856,7 +1201,12 @@ namespace System.DirectoryServices.ActiveDirectory
 
             try
             {
-                Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX domainInfo = *(Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX*)buffer;
+                Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX domainInfo;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    domainInfo = *(Interop.Advapi32.TRUSTED_DOMAIN_INFORMATION_EX*)buffer;
+                }
 
                 // validate this is the trust that the user refers to
                 ValidateTrustAttribute(domainInfo, isForest, sourceName, targetName);
@@ -876,7 +1226,13 @@ namespace System.DirectoryServices.ActiveDirectory
             finally
             {
                 if (buffer != (IntPtr)0)
-                    global::Interop.Advapi32.LsaFreeMemory(buffer);
+                {
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        global::Interop.Advapi32.LsaFreeMemory(buffer);
+                    }
+                }
             }
         }
 
@@ -910,7 +1266,7 @@ namespace System.DirectoryServices.ActiveDirectory
 
         internal static string CreateTrustPassword()
         {
-#if NET8_0_OR_GREATER
+#if NET
             return RandomNumberGenerator.GetString(PasswordCharacterSet, PASSWORD_LENGTH);
 #else
             char[] cBuf = new char[PASSWORD_LENGTH];
@@ -1006,16 +1362,26 @@ namespace System.DirectoryServices.ActiveDirectory
                         policyHandle = Utils.GetPolicyHandle(serverName);
                     }
 
-                    uint result = global::Interop.Advapi32.LsaQueryInformationPolicy(policyHandle.DangerousGetHandle(), policyDnsDomainInformation, ref buffer);
+                    uint result;
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        result = global::Interop.Advapi32.LsaQueryInformationPolicy(policyHandle.DangerousGetHandle(), policyDnsDomainInformation, ref buffer);
+                    }
                     if (result != 0)
                     {
-                        throw ExceptionHelper.GetExceptionFromErrorCode((int)global::Interop.Advapi32.LsaNtStatusToWinError(result), serverName);
+                        // SAFETY: To be audited
+                        unsafe
+                        {
+                            throw ExceptionHelper.GetExceptionFromErrorCode((int)global::Interop.Advapi32.LsaNtStatusToWinError(result), serverName);
+                        }
                     }
 
                     return buffer;
                 }
                 finally
                 {
+                    policyHandle?.Dispose();
                     if (impersonated)
                         Utils.Revert();
                 }

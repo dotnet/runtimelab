@@ -2,6 +2,8 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 #include "common.h"
+
+#ifdef FEATURE_GCGENANALYSIS
 #include "genanalysis.h"
 #include "eventpipeadapter.h"
 
@@ -76,6 +78,7 @@ bool gcGenAnalysisDump = false;
 
 /* static */ void GenAnalysis::EnableGenerationalAwareSession()
 {
+#ifdef FEATURE_EVENT_TRACE
     WCHAR outputPath[MAX_PATH];
     ReplacePid(GENAWARE_TRACE_FILE_NAME, outputPath, MAX_PATH);
 
@@ -115,4 +118,9 @@ bool gcGenAnalysisDump = false;
     {
         gcGenAnalysisTrace = false;
     }
+#else
+    gcGenAnalysisTrace = false;
+#endif //FEATURE_EVENT_TRACE
 }
+
+#endif // FEATURE_GCGENANALYSIS

@@ -28,7 +28,7 @@ namespace System.Formats.Cbor
         public static double HalfToDouble(ushort value)
             => (double)HalfToFloat(value);
 
-        public static unsafe float HalfToFloat(ushort value)
+        public static float HalfToFloat(ushort value)
         {
             const ushort ExponentMask = 0x7C00;
             const ushort ExponentShift = 10;
@@ -53,7 +53,7 @@ namespace System.Formats.Cbor
             {
                 if (sig == 0)
                 {
-                    return CborHelpers.UInt32BitsToSingle(sign ? FloatSignMask : 0); // Positive / Negative zero
+                    return BitConverter.UInt32BitsToSingle(sign ? FloatSignMask : 0); // Positive / Negative zero
                 }
                 (exp, sig) = NormSubnormalF16Sig(sig);
                 exp -= 1;
@@ -62,7 +62,7 @@ namespace System.Formats.Cbor
             return CreateSingle(sign, (byte)(exp + 0x70), sig << 13);
 
             static float CreateSingle(bool sign, byte exp, uint sig)
-                => CborHelpers.Int32BitsToSingle((int)(((sign ? 1U : 0U) << FloatSignShift) + ((uint)exp << FloatExponentShift) + sig));
+                => BitConverter.Int32BitsToSingle((int)(((sign ? 1U : 0U) << FloatSignShift) + ((uint)exp << FloatExponentShift) + sig));
         }
 
         public static bool HalfIsNaN(ushort value)
@@ -107,12 +107,9 @@ namespace System.Formats.Cbor
             value |= value >> 08;
             value |= value >> 16;
 
-            // uint.MaxValue >> 27 is always in range [0 - 31] so we use Unsafe.AddByteOffset to avoid bounds check
-            return Unsafe.AddByteOffset(
-                // Using deBruijn sequence, k=2, n=5 (2^5=32) : 0b_0000_0111_1100_0100_1010_1100_1101_1101u
-                ref MemoryMarshal.GetReference(Log2DeBruijn),
-                // uint|long -> IntPtr cast on 32-bit platforms does expensive overflow checks not needed here
-                (IntPtr)(int)((value * 0x07C4ACDDu) >> 27));
+            // Using deBruijn sequence, k=2, n=5 (2^5=32) : 0b_0000_0111_1100_0100_1010_1100_1101_1101u
+            // uint.MaxValue >> 27 is always in range [0 - 31] so no bounds check
+            return Log2DeBruijn[(int)((value * 0x07C4ACDDu) >> 27)];
         }
 
         private static float CreateSingleNaN(bool sign, ulong significand)
@@ -122,7 +119,7 @@ namespace System.Formats.Cbor
             uint signInt = (sign ? 1U : 0U) << FloatSignShift;
             uint sigInt = (uint)(significand >> 41);
 
-            return CborHelpers.UInt32BitsToSingle(signInt | NaNBits | sigInt);
+            return BitConverter.UInt32BitsToSingle(signInt | NaNBits | sigInt);
         }
         #endregion
 
@@ -131,7 +128,7 @@ namespace System.Formats.Cbor
         {
             const int SingleMaxExponent = 0xFF;
 
-            uint floatInt = CborHelpers.SingleToUInt32Bits(value);
+            uint floatInt = BitConverter.SingleToUInt32Bits(value);
             bool sign = (floatInt & FloatSignMask) >> FloatSignShift != 0;
             int exp = (int)(floatInt & FloatExponentMask) >> FloatExponentShift;
             uint sig = floatInt & FloatSignificandMask;

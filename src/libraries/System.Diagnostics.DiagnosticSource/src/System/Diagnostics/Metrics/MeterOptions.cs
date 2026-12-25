@@ -20,11 +20,7 @@ namespace System.Diagnostics.Metrics
             get => _name;
             set
             {
-                if (value is null)
-                {
-                    throw new ArgumentNullException(nameof(value));
-                }
-
+                ArgumentNullException.ThrowIfNull(value);
                 _name = value;
             }
         }
@@ -43,6 +39,12 @@ namespace System.Diagnostics.Metrics
         /// The optional opaque object to attach to the Meter. The scope object can be attached to multiple meters for scoping purposes.
         /// </summary>
         public object? Scope { get; set; }
+
+        /// <summary>
+        /// The optional schema URL specifies a location of a <see href="https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/schemas/file_format_v1.1.0.md">Schema File</see> that
+        /// can be retrieved using HTTP or HTTPS protocol.
+        /// </summary>
+        public string? TelemetrySchemaUrl { get; set; }
 
         /// <summary>
         /// Constructs a new instance of <see cref="MeterOptions"/>.

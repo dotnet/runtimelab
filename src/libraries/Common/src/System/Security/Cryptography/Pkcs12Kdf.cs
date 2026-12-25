@@ -1,4 +1,4 @@
-// Licensed to the .NET Foundation under one or more agreements.
+﻿// Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Collections.Generic;
@@ -124,7 +124,7 @@ namespace System.Security.Cryptography.Pkcs
             if (password == default)
 #pragma warning restore CA2265
 #else
-            if (Unsafe.IsNullRef(ref MemoryMarshal.GetReference(password)))
+            if (Unsafe.IsNullRef(ref /* SAFETY: To be audited */ unsafe(MemoryMarshal.GetReference(password))))
 #endif
             {
                 passLen = 0;
@@ -145,7 +145,7 @@ namespace System.Security.Cryptography.Pkcs
             scoped Span<byte> I;
             byte[]? IRented = null;
 
-            if (ILen <= 1024)
+            if ((uint)ILen <= 1024)
             {
                 I = stackalloc byte[ILen];
             }

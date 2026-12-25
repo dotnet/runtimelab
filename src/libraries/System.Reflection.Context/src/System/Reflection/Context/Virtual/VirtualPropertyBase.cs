@@ -17,8 +17,7 @@ namespace System.Reflection.Context.Virtual
 
         protected VirtualPropertyBase(Type propertyType, string name, CustomReflectionContext context)
         {
-            if (name is null)
-                throw new ArgumentNullException(nameof(name));
+            ArgumentNullException.ThrowIfNull(name);
 
             if (name.Length == 0)
                 throw new ArgumentException("", nameof(name));
@@ -172,6 +171,18 @@ namespace System.Reflection.Context.Virtual
         public override bool IsDefined(Type attributeType, bool inherit)
         {
             return false;
+        }
+
+        // A property added by the context has no metadata definition, so it only matches itself,
+        // also when a derived type reports it as an InheritedPropertyInfo.
+        public override bool HasSameMetadataDefinitionAs(MemberInfo other)
+        {
+            ArgumentNullException.ThrowIfNull(other);
+
+            if (other is InheritedPropertyInfo inheritedProperty)
+                other = inheritedProperty.UnderlyingProperty;
+
+            return Equals(other);
         }
 
         public override bool Equals(object? obj)

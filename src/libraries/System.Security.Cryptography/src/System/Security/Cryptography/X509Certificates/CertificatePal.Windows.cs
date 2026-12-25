@@ -21,7 +21,12 @@ namespace System.Security.Cryptography.X509Certificates
             if (handle == IntPtr.Zero)
                 throw new ArgumentException(SR.Arg_InvalidHandle, nameof(handle));
 
-            SafeCertContextHandle safeCertContextHandle = Interop.Crypt32.CertDuplicateCertificateContext(handle);
+            SafeCertContextHandle safeCertContextHandle;
+            // SAFETY: To be audited
+            unsafe
+            {
+                safeCertContextHandle = Interop.Crypt32.CertDuplicateCertificateContext(handle);
+            }
             if (safeCertContextHandle.IsInvalid)
             {
                 Exception e = ErrorCode.HRESULT_INVALID_HANDLE.ToCryptographicException();
@@ -30,7 +35,12 @@ namespace System.Security.Cryptography.X509Certificates
             }
 
             int cbData = 0;
-            bool deleteKeyContainer = Interop.Crypt32.CertGetCertificateContextProperty(safeCertContextHandle, Interop.Crypt32.CertContextPropId.CERT_CLR_DELETE_KEY_PROP_ID, out Interop.Crypt32.DATA_BLOB _, ref cbData);
+            bool deleteKeyContainer;
+            // SAFETY: To be audited
+            unsafe
+            {
+                deleteKeyContainer = Interop.Crypt32.CertGetCertificateContextProperty(safeCertContextHandle, Interop.Crypt32.CertContextPropId.CERT_CLR_DELETE_KEY_PROP_ID, out Interop.Crypt32.DATA_BLOB _, ref cbData);
+            }
             return new CertificatePal(safeCertContextHandle, deleteKeyContainer);
         }
 
@@ -50,6 +60,8 @@ namespace System.Security.Cryptography.X509Certificates
             get { return _certContext.DangerousGetHandle(); }
         }
 
+        internal SafeCertContextHandle? SafeHandle => _certContext;
+
         public string Issuer => GetIssuerOrSubject(issuer: true, reverse: true);
 
         public string Subject => GetIssuerOrSubject(issuer: false, reverse: true);
@@ -63,12 +75,20 @@ namespace System.Security.Cryptography.X509Certificates
             get
             {
                 int cbData = 0;
-                if (!Interop.Crypt32.CertGetCertificateContextProperty(_certContext, Interop.Crypt32.CertContextPropId.CERT_SHA1_HASH_PROP_ID, null, ref cbData))
-                    throw Marshal.GetHRForLastWin32Error().ToCryptographicException();
+                // SAFETY: To be audited
+                unsafe
+                {
+                    if (!Interop.Crypt32.CertGetCertificateContextProperty(_certContext, Interop.Crypt32.CertContextPropId.CERT_SHA1_HASH_PROP_ID, null, ref cbData))
+                        throw Marshal.GetHRForLastWin32Error().ToCryptographicException();
+                }
 
                 byte[] thumbprint = new byte[cbData];
-                if (!Interop.Crypt32.CertGetCertificateContextProperty(_certContext, Interop.Crypt32.CertContextPropId.CERT_SHA1_HASH_PROP_ID, thumbprint, ref cbData))
-                    throw Marshal.GetHRForLastWin32Error().ToCryptographicException();
+                // SAFETY: To be audited
+                unsafe
+                {
+                    if (!Interop.Crypt32.CertGetCertificateContextProperty(_certContext, Interop.Crypt32.CertContextPropId.CERT_SHA1_HASH_PROP_ID, thumbprint, ref cbData))
+                        throw Marshal.GetHRForLastWin32Error().ToCryptographicException();
+                }
                 return thumbprint;
             }
         }
@@ -77,6 +97,7 @@ namespace System.Security.Cryptography.X509Certificates
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     return InvokeWithCertContext(static certContext =>
@@ -87,10 +108,11 @@ namespace System.Security.Cryptography.X509Certificates
             }
         }
 
-        public byte[] KeyAlgorithmParameters
+        public byte[]? KeyAlgorithmParameters
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     return InvokeWithCertContext(pCertContext =>
@@ -107,7 +129,7 @@ namespace System.Security.Cryptography.X509Certificates
                         {
                             byte* NULL_ASN_TAG = (byte*)0x5;
 
-                            byte[] keyAlgorithmParameters;
+                            byte[]? keyAlgorithmParameters;
 
                             if (algId == AlgId.CALG_DSS_SIGN
                                 && pCertContext->pCertInfo->SubjectPublicKeyInfo.Algorithm.Parameters.cbData == 0
@@ -121,7 +143,16 @@ namespace System.Security.Cryptography.X509Certificates
                             }
                             else
                             {
-                                keyAlgorithmParameters = pCertContext->pCertInfo->SubjectPublicKeyInfo.Algorithm.Parameters.ToByteArray();
+                                Interop.Crypt32.DATA_BLOB parametersBlob = pCertContext->pCertInfo->SubjectPublicKeyInfo.Algorithm.Parameters;
+
+                                if (parametersBlob.pbData == IntPtr.Zero)
+                                {
+                                    keyAlgorithmParameters = null;
+                                }
+                                else
+                                {
+                                    keyAlgorithmParameters = parametersBlob.ToByteArray();
+                                }
                             }
 
                             return keyAlgorithmParameters;
@@ -133,6 +164,7 @@ namespace System.Security.Cryptography.X509Certificates
 
         private byte[] PropagateKeyAlgorithmParametersFromChain()
         {
+            // SAFETY: To be audited
             unsafe
             {
                 SafeX509ChainHandle? certChainContext = null;
@@ -166,6 +198,7 @@ namespace System.Security.Cryptography.X509Certificates
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     return InvokeWithCertContext(static pCertContext =>
@@ -180,6 +213,7 @@ namespace System.Security.Cryptography.X509Certificates
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     return InvokeWithCertContext(static pCertContext =>
@@ -196,6 +230,7 @@ namespace System.Security.Cryptography.X509Certificates
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     return InvokeWithCertContext(static pCertContext =>
@@ -210,6 +245,7 @@ namespace System.Security.Cryptography.X509Certificates
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     return InvokeWithCertContext(static pCertContext => pCertContext->pCertInfo->NotAfter.ToDateTime());
@@ -221,6 +257,7 @@ namespace System.Security.Cryptography.X509Certificates
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     return InvokeWithCertContext(static pCertContext => pCertContext->pCertInfo->NotBefore.ToDateTime());
@@ -232,6 +269,7 @@ namespace System.Security.Cryptography.X509Certificates
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     return InvokeWithCertContext(static pCertContext =>
@@ -246,6 +284,7 @@ namespace System.Security.Cryptography.X509Certificates
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     return InvokeWithCertContext(static pCertContext => pCertContext->pCertInfo->dwVersion + 1);
@@ -258,12 +297,18 @@ namespace System.Security.Cryptography.X509Certificates
             get
             {
                 int uninteresting = 0;
-                bool archivePropertyExists = Interop.Crypt32.CertGetCertificateContextProperty(_certContext, Interop.Crypt32.CertContextPropId.CERT_ARCHIVED_PROP_ID, null!, ref uninteresting);
+                bool archivePropertyExists;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    archivePropertyExists = Interop.Crypt32.CertGetCertificateContextProperty(_certContext, Interop.Crypt32.CertContextPropId.CERT_ARCHIVED_PROP_ID, null!, ref uninteresting);
+                }
                 return archivePropertyExists;
             }
 
             set
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     Interop.Crypt32.DATA_BLOB blob = new Interop.Crypt32.DATA_BLOB(IntPtr.Zero, 0);
@@ -278,6 +323,7 @@ namespace System.Security.Cryptography.X509Certificates
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     uint cbData = 0;
@@ -301,6 +347,7 @@ namespace System.Security.Cryptography.X509Certificates
             set
             {
                 string friendlyName = value ?? string.Empty;
+                // SAFETY: To be audited
                 unsafe
                 {
                     IntPtr pFriendlyName = Marshal.StringToHGlobalUni(friendlyName);
@@ -322,6 +369,7 @@ namespace System.Security.Cryptography.X509Certificates
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     return InvokeWithCertContext(static certContext =>
@@ -338,6 +386,7 @@ namespace System.Security.Cryptography.X509Certificates
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     return InvokeWithCertContext(static certContext =>
@@ -359,6 +408,7 @@ namespace System.Security.Cryptography.X509Certificates
         {
             get
             {
+                // SAFETY: To be audited
                 unsafe
                 {
                     return InvokeWithCertContext(static certContext =>
@@ -385,7 +435,7 @@ namespace System.Security.Cryptography.X509Certificates
             }
         }
 
-        public unsafe string GetNameInfo(X509NameType nameType, bool forIssuer) =>
+        public string GetNameInfo(X509NameType nameType, bool forIssuer) =>
             Interop.crypt32.CertGetNameString(
                 _certContext,
                 MapNameType(nameType),
@@ -409,7 +459,7 @@ namespace System.Security.Cryptography.X509Certificates
             CspKeyContainerInfo? cspKeyContainerInfo = null;
             try
             {
-                CspParameters? parameters = GetPrivateKeyCsp();
+                CspParameters? parameters = CertificateHelpers.GetPrivateKeyCsp(_certContext);
 
                 if (parameters != null)
                 {
@@ -472,6 +522,7 @@ namespace System.Security.Cryptography.X509Certificates
 
         internal SafeCertContextHandle GetCertContext()
         {
+            // SAFETY: To be audited
             unsafe
             {
                 return InvokeWithCertContext(static certContext =>
@@ -506,7 +557,7 @@ namespace System.Security.Cryptography.X509Certificates
             }
         }
 
-        private unsafe string GetIssuerOrSubject(bool issuer, bool reverse) =>
+        private string GetIssuerOrSubject(bool issuer, bool reverse) =>
             Interop.crypt32.CertGetNameString(
                 _certContext,
                 Interop.Crypt32.CertNameType.CERT_NAME_RDN_TYPE,
@@ -528,7 +579,11 @@ namespace System.Security.Cryptography.X509Certificates
                 // Release() method performs the key container deletion.
                 using (SafeCertContextHandle oldCertContext = certContext)
                 {
-                    certContext = Interop.Crypt32.CertDuplicateCertificateContextWithKeyContainerDeletion(oldCertContext.DangerousGetHandle());
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        certContext = Interop.Crypt32.CertDuplicateCertificateContextWithKeyContainerDeletion(oldCertContext.DangerousGetHandle());
+                    }
                 }
             }
             _certContext = certContext;
@@ -544,14 +599,34 @@ namespace System.Security.Cryptography.X509Certificates
             }
         }
 
-        private unsafe T InvokeWithCertContext<T>(CertContextCallback<T> callback)
+        public byte[] ExportPkcs12(Pkcs12ExportPbeParameters exportParameters, SafePasswordHandle password)
+        {
+            using (IExportPal storePal = StorePal.FromCertificate(this))
+            {
+                return storePal.ExportPkcs12(exportParameters, password);
+            }
+        }
+
+        public byte[] ExportPkcs12(PbeParameters exportParameters, SafePasswordHandle password)
+        {
+            using (IExportPal storePal = StorePal.FromCertificate(this))
+            {
+                return storePal.ExportPkcs12(exportParameters, password);
+            }
+        }
+
+        private T InvokeWithCertContext<T>(CertContextCallback<T> callback)
         {
             bool added = false;
             _certContext.DangerousAddRef(ref added);
 
             try
             {
-                return callback(_certContext.DangerousCertContext);
+                // SAFETY: To be audited
+                unsafe
+                {
+                    return callback(_certContext.DangerousCertContext);
+                }
             }
             finally
             {
@@ -562,6 +637,6 @@ namespace System.Security.Cryptography.X509Certificates
             }
         }
 
-        private unsafe delegate T CertContextCallback<T>(Interop.Crypt32.CERT_CONTEXT* certContext);
+        private delegate T CertContextCallback<T>(Interop.Crypt32.CERT_CONTEXT* certContext);
     }
 }

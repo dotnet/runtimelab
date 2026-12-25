@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.Marshalling;
 
 internal static partial class Interop
 {
@@ -82,10 +83,14 @@ internal static partial class Interop
                 try
                 {
                     Interop.NetSecurityNative.Status minStat;
-                    Interop.NetSecurityNative.Status displayCallStatus = isMinor ?
-                        DisplayMinorStatus(out minStat, status, ref displayBuffer) :
-                        DisplayMajorStatus(out minStat, status, ref displayBuffer);
-                    return (Status.GSS_S_COMPLETE != displayCallStatus) ? null : Marshal.PtrToStringUTF8(displayBuffer._data);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        Interop.NetSecurityNative.Status displayCallStatus = isMinor ?
+                            DisplayMinorStatus(out minStat, status, ref displayBuffer) :
+                            DisplayMajorStatus(out minStat, status, ref displayBuffer);
+                        return (Status.GSS_S_COMPLETE != displayCallStatus) ? null : Utf8StringMarshaller.ConvertToManaged(displayBuffer._data);
+                    }
                 }
                 finally
                 {

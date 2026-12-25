@@ -13,16 +13,19 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
 {
     public class CopiedCorHeaderNode : ObjectNode, ISymbolDefinitionNode
     {
-        private static readonly int s_corHeaderSize = 0x48;
+        private const int s_corHeaderSize = 0x48;
 
         private EcmaModule _module;
-        
+
         public CopiedCorHeaderNode(EcmaModule sourceModule)
         {
             _module = sourceModule;
         }
 
-        public override ObjectNodeSection GetSection(NodeFactory factory) => ObjectNodeSection.TextSection;
+        public override ObjectNodeSection GetSection(NodeFactory factory)
+        {
+            return ObjectNodeSection.ReadOnlyDataSection;
+        }
 
         public override bool IsShareable => false;
 
@@ -186,7 +189,7 @@ namespace ILCompiler.DependencyAnalysis.ReadyToRun
             return builder.ToObjectData();
         }
 
-        private void WriteEmptyDirectoryEntry(ref ObjectDataBuilder builder)
+        private static void WriteEmptyDirectoryEntry(ref ObjectDataBuilder builder)
         {
             builder.EmitInt(0);
             builder.EmitInt(0);

@@ -479,7 +479,12 @@ namespace System.Reflection.Metadata
             // The value is not used, other than for calculating the value of Count property.
             suffix._previousLengthOrFrozenSuffixLengthDelta = suffixPreviousLength + oldSuffixLength - suffix.Length;
 
-            if (!isEmpty)
+            if (isEmpty)
+            {
+                var suffixLast = suffix._nextOrPrevious;
+                _nextOrPrevious = (suffixLast != suffix) ? suffixLast : this;
+            }
+            else
             {
                 // First and last chunks:
                 //
@@ -589,6 +594,7 @@ namespace System.Reflection.Metadata
             }
 
             int start = ReserveBytesImpl(byteCount);
+            Array.Clear(_buffer, start, byteCount);
             return new Blob(_buffer, start, byteCount);
         }
 
@@ -666,7 +672,11 @@ namespace System.Reflection.Metadata
                 Throw.InvalidOperationBuilderAlreadyLinked();
             }
 
-            WriteBytesUnchecked(new ReadOnlySpan<byte>(buffer, byteCount));
+            // SAFETY: To be audited
+            unsafe
+            {
+                WriteBytesUnchecked(new ReadOnlySpan<byte>(buffer, byteCount));
+            }
         }
 
         private void WriteBytesUnchecked(ReadOnlySpan<byte> buffer)
@@ -822,7 +832,7 @@ namespace System.Reflection.Metadata
         public void WriteByte(byte value)
         {
             int start = ReserveBytesPrimitive(sizeof(byte));
-            _buffer.WriteByte(start, value);
+            _buffer[start] = value;
         }
 
         /// <exception cref="InvalidOperationException">Builder is not writable, it has been linked with another one.</exception>
@@ -1000,7 +1010,11 @@ namespace System.Reflection.Metadata
 
             if (BitConverter.IsLittleEndian)
             {
-                WriteBytesUnchecked(MemoryMarshal.AsBytes(value));
+                // SAFETY: To be audited
+                unsafe
+                {
+                    WriteBytesUnchecked(MemoryMarshal.AsBytes(value));
+                }
             }
             else
             {
@@ -1072,7 +1086,7 @@ namespace System.Reflection.Metadata
             WriteUTF8(value, 0, value.Length, allowUnpairedSurrogates, prependSize: false);
         }
 
-        internal unsafe void WriteUTF8(string str, int start, int length, bool allowUnpairedSurrogates, bool prependSize)
+        internal void WriteUTF8(string str, int start, int length, bool allowUnpairedSurrogates, bool prependSize)
         {
             Debug.Assert(start >= 0);
             Debug.Assert(length >= 0);
@@ -1091,24 +1105,38 @@ namespace System.Reflection.Metadata
                 // the max size of compressed int is 4B:
                 int byteLimit = FreeBytes - (prependSize ? sizeof(uint) : 0);
 
-                int bytesToCurrent = BlobUtilities.GetUTF8ByteCount(currentPtr, length, byteLimit, out nextPtr);
+                int bytesToCurrent;
+                // SAFETY: To be audited
+                unsafe
+                {
+                    bytesToCurrent = BlobUtilities.GetUTF8ByteCount(currentPtr, length, byteLimit, out nextPtr);
+                }
                 int charsToCurrent = (int)(nextPtr - currentPtr);
                 int charsToNext = length - charsToCurrent;
-                int bytesToNext = BlobUtilities.GetUTF8ByteCount(nextPtr, charsToNext);
-
-                if (prependSize)
+                int bytesToNext;
+                // SAFETY: To be audited
+                unsafe
                 {
-                    WriteCompressedInteger(bytesToCurrent + bytesToNext);
-                }
+                    bytesToNext = BlobUtilities.GetUTF8ByteCount(nextPtr, charsToNext);
 
-                _buffer.WriteUTF8(Length, currentPtr, charsToCurrent, bytesToCurrent, allowUnpairedSurrogates);
+                    if (prependSize)
+                    {
+                        WriteCompressedInteger(bytesToCurrent + bytesToNext);
+                    }
+
+                    _buffer.WriteUTF8(Length, currentPtr, charsToCurrent, bytesToCurrent, allowUnpairedSurrogates);
+                }
                 AddLength(bytesToCurrent);
 
                 if (bytesToNext > 0)
                 {
                     Expand(bytesToNext);
 
-                    _buffer.WriteUTF8(0, nextPtr, charsToNext, bytesToNext, allowUnpairedSurrogates);
+                    // SAFETY: To be audited
+                    unsafe
+                    {
+                        _buffer.WriteUTF8(0, nextPtr, charsToNext, bytesToNext, allowUnpairedSurrogates);
+                    }
                     AddLength(bytesToNext);
                 }
             }

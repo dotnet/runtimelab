@@ -9,17 +9,17 @@ using System.Threading.Tasks;
 namespace Microsoft.Extensions.Http.Logging
 {
     /// <summary>
-    /// An abstraction for asyncronous custom HTTP request logging for a named <see cref="HttpClient"/> instances returned by <see cref="IHttpClientFactory"/>.
+    /// An abstraction for asynchronous custom HTTP request logging for a named <see cref="HttpClient"/> instances returned by <see cref="IHttpClientFactory"/>.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Asyncronous methods (such as <see cref="LogRequestStartAsync"/>) would be called from async code paths (such as
+    /// Asynchronous methods (such as <see cref="LogRequestStartAsync"/>) would be called from async code paths (such as
     /// <see cref="HttpClient.SendAsync(HttpRequestMessage, CancellationToken)"/>), and their
-    /// syncronous counterparts inherited from <see cref="IHttpClientLogger"/> (such as <see cref="IHttpClientLogger.LogRequestStart"/>)
+    /// synchronous counterparts inherited from <see cref="IHttpClientLogger"/> (such as <see cref="IHttpClientLogger.LogRequestStart"/>)
     /// would be called from the corresponding sync code paths.
     /// </para>
     /// <para>
-    /// It is up to the user implementing the interface to decide where (to <see cref="Microsoft.Extensions.Logging.ILogger"/>, or anything else) and what exactly to log.
+    /// It is up to the user implementing the interface to decide whether to use <see cref="Microsoft.Extensions.Logging.ILogger"/>, or anything else, and what exactly to log.
     /// However, the implementation should be mindful about potential adverse side effects of accessing some of the <see cref="HttpRequestMessage"/> or
     /// <see cref="HttpResponseMessage"/> properties, such as reading from a content stream; if possible, such behavior should be avoided.
     /// </para>

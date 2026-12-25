@@ -33,7 +33,7 @@ const unsigned MODULE_MASK             = 0xffff;    // mask to get module index 
 const unsigned MODULE_LEVEL_OFFSET     = 16;        // offset of module load level
 const unsigned MAX_MODULE_LEVELS       = 0x100;     // maximum allowed number of module levels (2^8 values)
 
-const unsigned MAX_METHODS             = 0x4000;    // Maximum allowed number of methods (2^14 values) (in principle this is also limited by "unsigned short" counters)
+const unsigned MAX_METHODS             = 0xffff;    // Maximum allowed number of methods (2^16-1 values) (in principle this is also limited by "unsigned short" counters)
 
 const unsigned SIGNATURE_LENGTH_MASK   = 0xffff;    // mask to get signature from packed data (2^16-1 max signature length)
 
@@ -114,7 +114,7 @@ inline unsigned Pack8_24(unsigned up, unsigned low)
 //     For modules, no preprocessing of RecorderInfo is required, RecorderInfo::data1 is written to file as JifInfRecord.
 //
 //   2. Methods.
-//     2.1. For generic methods, binary signature is computed and RecorderInfo contents are changed.
+//     2.1. For generic methods and async variants, binary signature is computed and RecorderInfo contents are changed.
 //       a) RecorderInfo::data1 doesn't change.
 //       b) RecorderInfo::data2 stores signature length.
 //       c) RecorderInfo::ptr is replaced with pointer to method's binary signature.
@@ -122,9 +122,11 @@ inline unsigned Pack8_24(unsigned up, unsigned low)
 //     2.2 For non-generic methods, method token is obtained and RecorderInfo contents are changed.
 //       a) RecorderInfo::data1 doesn't change.
 //       b) RecorderInfo::data2 stores method token.
-//       c) RecorderInfo::ptr doesn't change.
+//       c) RecorderInfo::ptr is cleared.
 //
-//     File write order for generic methods: RecorderInfo::data1, RecorderInfo::data2, signature, extra alignment (this is optional). All of these represent JitInfRecord.
+//     Skipped methods have a null signature or zero token and are not written.
+//
+//     File write order for generic methods and async variants: RecorderInfo::data1, RecorderInfo::data2, signature, extra alignment (this is optional). All of these represent JitInfRecord.
 //     File write order for non-generic methods: RecorderInfo::data1, RecorderInfo::data2. All of these represent JitInfRecord.
 
 struct HeaderRecord
@@ -562,9 +564,9 @@ struct RecorderInfo
 
         unsigned tag = MULTICOREJIT_METHOD_RECORD_ID;
 
-        if (!pMethod->IsTypicalSharedInstantiation())
+        if (pMethod->IsAsyncVariantMethod() || !pMethod->IsTypicalSharedInstantiation())
         {
-            // Generic method
+            // Async variants need a signature to distinguish them from the ordinary method.
             tag = MULTICOREJIT_GENERICMETHOD_RECORD_ID;
         }
 
@@ -626,13 +628,13 @@ private:
     unsigned FindModule(Module * pModule);
     unsigned GetOrAddModuleIndex(Module * pModule);
 
-    HRESULT WriteModuleRecord(IStream * pStream,  const RecorderModuleInfo & module);
+    HRESULT WriteModuleRecord(FILE * fp,  const RecorderModuleInfo & module);
 
     void RecordMethodInfo(unsigned moduleIndex, MethodDesc * pMethod, bool application);
     unsigned RecordModuleInfo(Module * pModule);
     void RecordOrUpdateModuleInfo(FileLoadLevel needLevel, unsigned moduleIndex);
 
-    HRESULT WriteOutput(IStream * pStream);
+    HRESULT WriteOutput(FILE * fp);
 
     HRESULT WriteOutput();
 
@@ -730,7 +732,8 @@ public:
 
 #ifdef MULTICOREJIT_LOGGING
 
-void _MulticoreJitTrace(const char * format, ...);
+#include <minipal/types.h>
+void _MulticoreJitTrace(const char * format, ...) MINIPAL_ATTR_FORMAT_PRINTF(1, 2);
 
 #define MulticoreJitTrace(x)      do { _MulticoreJitTrace x; } while (0)
 

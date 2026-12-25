@@ -8,8 +8,9 @@ internal static partial class Interop
 {
     internal static partial class Netapi32
     {
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [LibraryImport(Libraries.Netapi32, EntryPoint = "DsGetDcNextW")]
-        internal static partial int DsGetDcNext(
+        internal static unsafe partial int DsGetDcNext(
             IntPtr getDcContextHandle,
             out IntPtr sockAddressCount,
             out IntPtr sockAddresses,

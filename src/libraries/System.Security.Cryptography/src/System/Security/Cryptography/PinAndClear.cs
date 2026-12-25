@@ -8,23 +8,44 @@ namespace System.Security.Cryptography
     internal struct PinAndClear : IDisposable
     {
         private byte[] _data;
-        private GCHandle _gcHandle;
+        private PinnedGCHandle<byte[]> _gcHandle;
 
         internal static PinAndClear Track(byte[] data)
         {
+            // SAFETY: To be audited
+            unsafe
+            {
+                return new PinAndClear
+                {
+                    _gcHandle = new PinnedGCHandle<byte[]>(data),
+                    _data = data,
+                };
+            }
+        }
+
+        internal static PinAndClear CopyAndTrack(ReadOnlySpan<byte> data, out byte[] array)
+        {
+            byte[] buffer = new byte[data.Length];
+            PinnedGCHandle<byte[]> handle;
+            // SAFETY: To be audited
+            unsafe
+            {
+                handle = new(buffer);
+            }
+            data.CopyTo(buffer);
+            array = buffer;
+
             return new PinAndClear
             {
-                _gcHandle = GCHandle.Alloc(
-                    data,
-                    GCHandleType.Pinned),
-                _data = data,
+                _gcHandle = handle,
+                _data = buffer,
             };
         }
 
         public void Dispose()
         {
             Array.Clear(_data);
-            _gcHandle.Free();
+            _gcHandle.Dispose();
         }
     }
 }

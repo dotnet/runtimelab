@@ -1076,12 +1076,10 @@ namespace System.Text
                 byteCount *= EncoderFallback.MaxCharCount;
 
             // 4 bytes per char
-            byteCount *= 4;
-
-            if (byteCount > 0x7fffffff)
+            if (byteCount > int.MaxValue / 4)
                 throw new ArgumentOutOfRangeException(nameof(charCount), SR.ArgumentOutOfRange_GetByteCountOverflow);
 
-            return (int)byteCount;
+            return 4 * (int)byteCount;
         }
 
         public override int GetMaxCharCount(int byteCount)
@@ -1125,7 +1123,7 @@ namespace System.Text
                 }
             }
             else
-                return Array.Empty<byte>();
+                return [];
         }
 
         public override ReadOnlySpan<byte> Preamble =>

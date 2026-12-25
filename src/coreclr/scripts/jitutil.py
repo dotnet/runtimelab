@@ -20,6 +20,7 @@ import tempfile
 import logging
 import time
 import tarfile
+import threading
 import urllib
 import urllib.request
 import zipfile
@@ -129,7 +130,7 @@ def decode_and_print(str_to_decode):
         return output
 
 
-def run_command(command_to_run, _cwd=None, _exit_on_fail=False, _output_file=None, _env=None):
+def run_command(command_to_run, _cwd=None, _exit_on_fail=False, _output_file=None, _env=None, _timeout=None):
     """ Runs the command.
 
     Args:
@@ -138,6 +139,7 @@ def run_command(command_to_run, _cwd=None, _exit_on_fail=False, _output_file=Non
         _exit_on_fail (bool): If it should exit on failure.
         _output_file ():
         _env: environment for sub-process, passed to subprocess.Popen()
+        _timeout: timeout in seconds, or None for no timeout
     Returns:
         (string, string, int): Returns a tuple of stdout, stderr, and command return code if _output_file= None
         Otherwise stdout, stderr are empty.
@@ -156,27 +158,44 @@ def run_command(command_to_run, _cwd=None, _exit_on_fail=False, _output_file=Non
     output_type = subprocess.STDOUT if _output_file else subprocess.PIPE
     with subprocess.Popen(command_to_run, env=_env, stdout=subprocess.PIPE, stderr=output_type, cwd=_cwd) as proc:
 
-        # For long running command, continuously print the output
-        if _output_file:
-            while True:
-                with open(_output_file, 'a') as of:
-                    output = proc.stdout.readline()
-                    if proc.poll() is not None:
-                        break
-                    if output:
-                        output_str = decode_and_print(output.strip())
-                        of.write(output_str + "\n")
-        else:
-            command_stdout, command_stderr = proc.communicate()
-            if len(command_stdout) > 0:
-                decode_and_print(command_stdout)
-            if len(command_stderr) > 0:
-                decode_and_print(command_stderr)
+        timer = None
+        if _timeout is not None:
+            def try_kill():
+                try:
+                    print("  Timeout reached; killing process")
+                    proc.kill()
+                except:
+                    pass
+
+            timer = threading.Timer(_timeout, try_kill)
+            timer.start()
+
+        try:
+            # For long running command, continuously print the output
+            if _output_file:
+                while True:
+                    with open(_output_file, 'a') as of:
+                        output = proc.stdout.readline()
+                        if proc.poll() is not None:
+                            break
+                        if output:
+                            output_str = decode_and_print(output.strip())
+                            of.write(output_str + "\n")
+            else:
+                command_stdout, command_stderr = proc.communicate()
+                if len(command_stdout) > 0:
+                    decode_and_print(command_stdout)
+                if len(command_stderr) > 0:
+                    decode_and_print(command_stderr)
+        finally:
+            if timer:
+                timer.cancel()
 
         return_code = proc.returncode
         if _exit_on_fail and return_code != 0:
             print("Command failed. Exiting.")
             sys.exit(1)
+
     return command_stdout, command_stderr, return_code
 
 
@@ -439,6 +458,88 @@ def get_files_from_path(path, match_func=lambda path: True):
     return files
 
 
+def get_assembly_simple_name(filename):
+    """ Get the assembly simple name crossgen2 will key a module by, i.e. the file name
+        without its directory or extension, lowercased for comparison.
+
+    Args:
+        filename (str) : path to the assembly
+
+    Returns:
+        The lowercased simple name.
+    """
+
+    return os.path.splitext(os.path.basename(filename))[0].lower()
+
+
+def crossgen2_collection_args(inputs, references, composite_references, cross_target):
+    """ Construct the input and reference arguments shared by Crossgen2 collection and repro. """
+    args = list(inputs)
+    if composite_references is not None:
+        args += ["--composite", "-O"]
+        rooted = {get_assembly_simple_name(path) for path in inputs}
+        args += [f'-u:"{path}"' for path in composite_references if get_assembly_simple_name(path) not in rooted]
+    args += ["-r:" + os.path.join(references, pattern)
+             for pattern in ("System.*.dll", "Microsoft.*.dll", "mscorlib.dll", "netstandard.dll")]
+    if cross_target and composite_references is None:
+        # Staged target references must win over copies next to the input assembly.
+        args += ["-r:" + os.path.join(directory, "*.dll") for directory in (references, os.path.dirname(inputs[0]))]
+    return args
+
+
+def is_managed_assembly(filename):
+    """ Determine if a file is a managed assembly by looking for a non-empty CLI header
+        in its PE data directory. Used to keep native binaries out of the crossgen2
+        composite input set, which crossgen2 refuses to load.
+
+    Args:
+        filename (str) : path to the file to check
+
+    Returns:
+        True if the file is a managed assembly, False otherwise (including if it
+        can't be read or isn't a PE file at all).
+    """
+
+    try:
+        with open(filename, "rb") as file_handle:
+            if file_handle.read(2) != b"MZ":
+                return False
+
+            file_handle.seek(0x3C)
+            pe_header_offset_bytes = file_handle.read(4)
+            if len(pe_header_offset_bytes) != 4:
+                return False
+            pe_header_offset = int.from_bytes(pe_header_offset_bytes, "little")
+
+            file_handle.seek(pe_header_offset)
+            if file_handle.read(4) != b"PE\0\0":
+                return False
+
+            # Skip the COFF header (20 bytes) to reach the optional header.
+            optional_header_offset = pe_header_offset + 4 + 20
+            file_handle.seek(optional_header_offset)
+            magic_bytes = file_handle.read(2)
+            if len(magic_bytes) != 2:
+                return False
+            magic = int.from_bytes(magic_bytes, "little")
+            if magic == 0x10B:      # PE32
+                data_directory_offset = optional_header_offset + 96
+            elif magic == 0x20B:    # PE32+
+                data_directory_offset = optional_header_offset + 112
+            else:
+                return False
+
+            # The CLI header is data directory entry 14; each entry is 8 bytes.
+            file_handle.seek(data_directory_offset + 14 * 8)
+            cli_header_entry = file_handle.read(8)
+            # Require a complete entry with a nonzero CLI header RVA (first 4 bytes) and size (last 4 bytes).
+            return len(cli_header_entry) == 8 and \
+                int.from_bytes(cli_header_entry[:4], "little") != 0 and \
+                int.from_bytes(cli_header_entry[4:], "little") != 0
+    except OSError:
+        return False
+
+
 def is_url(path):
     """ Return True if this looks like a URL
 
@@ -474,6 +575,8 @@ def determine_jit_name(host_os, target_os=None, host_arch=None, target_arch=None
 
     if use_cross_compile_jit or (host_arch != target_arch) or ((target_os is not None) and (host_os != target_os)):
         if target_arch.startswith("arm"):
+            jit_os_name = "universal"
+        elif target_arch.startswith("wasm"):
             jit_os_name = "universal"
         elif target_os == "windows":
             jit_os_name = "win"
@@ -537,13 +640,13 @@ def require_azure_storage_libraries(need_azure_storage_blob=True, need_azure_ide
         Once we've done it once, we don't do it again.
 
         For this to work for cross-module usage, after you call this function, you need to add a line like:
-            from jitutil import BlobClient, DefaultAzureCredential
+            from jitutil import BlobClient, AzureCliCredential
         naming all the types you want to use.
 
         The full set of types this function loads:
-            BlobServiceClient, BlobClient, ContainerClient, DefaultAzureCredential
+            BlobServiceClient, BlobClient, ContainerClient, AzureCliCredential
     """
-    global azure_storage_libraries_check, BlobServiceClient, BlobClient, ContainerClient, DefaultAzureCredential
+    global azure_storage_libraries_check, BlobServiceClient, BlobClient, ContainerClient, AzureCliCredential
 
     if azure_storage_libraries_check:
         return
@@ -560,7 +663,7 @@ def require_azure_storage_libraries(need_azure_storage_blob=True, need_azure_ide
     azure_identity_import_ok = True
     if need_azure_identity:
         try:
-            from azure.identity import DefaultAzureCredential
+            from azure.identity import AzureCliCredential
         except:
             azure_identity_import_ok = False
 
@@ -608,7 +711,7 @@ def download_with_azure(uri, target_location, fail_if_not_found=True):
     logging.info("Download: %s -> %s", uri, target_location)
 
     ok = True
-    az_credential = DefaultAzureCredential()
+    az_credential = AzureCliCredential()
     blob = BlobClient.from_blob_url(uri, credential=az_credential)
     with open(target_location, "wb") as my_blob:
         try:

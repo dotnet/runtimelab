@@ -3,6 +3,7 @@
 
 using System.Buffers;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -115,7 +116,7 @@ namespace System.Text
             => ChangeCase<ushort, byte, ToLowerConversion>(MemoryMarshal.Cast<char, ushort>(source), destination, out bytesWritten);
 
         /// <summary>
-        /// Performs in-place uppercase conversion.
+        /// Performs in-place lowercase conversion.
         /// </summary>
         /// <param name="value">The ASCII text buffer.</param>
         /// <param name="bytesWritten">The number of processed bytes.</param>
@@ -125,7 +126,7 @@ namespace System.Text
             => ChangeCase<byte, ToLowerConversion>(value, out bytesWritten);
 
         /// <summary>
-        /// Performs in-place uppercase conversion.
+        /// Performs in-place lowercase conversion.
         /// </summary>
         /// <param name="value">The ASCII text buffer.</param>
         /// <param name="charsWritten">The number of processed characters.</param>
@@ -135,7 +136,7 @@ namespace System.Text
             => ChangeCase<ushort, ToLowerConversion>(MemoryMarshal.Cast<char, ushort>(value), out charsWritten);
 
         /// <summary>
-        /// Performs in-place lowercase conversion.
+        /// Performs in-place uppercase conversion.
         /// </summary>
         /// <param name="value">The ASCII text buffer.</param>
         /// <param name="bytesWritten">The number of processed bytes.</param>
@@ -145,7 +146,7 @@ namespace System.Text
             => ChangeCase<byte, ToUpperConversion>(value, out bytesWritten);
 
         /// <summary>
-        /// Performs in-place lowercase conversion.
+        /// Performs in-place uppercase conversion.
         /// </summary>
         /// <param name="value">The ASCII text buffer.</param>
         /// <param name="charsWritten">The number of processed characters.</param>
@@ -249,10 +250,10 @@ namespace System.Text
 
                 TFrom SourceSignedMinValue = TFrom.CreateTruncating(1 << (8 * sizeof(TFrom) - 1));
                 Vector128<TFrom> subtractionVector = Vector128.Create(conversionIsToUpper ? (SourceSignedMinValue + TFrom.CreateTruncating('a')) : (SourceSignedMinValue + TFrom.CreateTruncating('A')));
-                Vector128<TFrom> comparisionVector = Vector128.Create(SourceSignedMinValue + TFrom.CreateTruncating(26 /* A..Z or a..z */));
+                Vector128<TFrom> comparisonVector = Vector128.Create(SourceSignedMinValue + TFrom.CreateTruncating(26 /* A..Z or a..z */));
                 Vector128<TFrom> caseConversionVector = Vector128.Create(TFrom.CreateTruncating(0x20)); // works both directions
 
-                Vector128<TFrom> matches = SignedLessThan((srcVector - subtractionVector), comparisionVector);
+                Vector128<TFrom> matches = SignedLessThan((srcVector - subtractionVector), comparisonVector);
                 srcVector ^= (matches & caseConversionVector);
 
                 // Now write to the destination.
@@ -298,7 +299,7 @@ namespace System.Text
 
                     // Now find matching characters and perform case conversion.
 
-                    matches = SignedLessThan((srcVector - subtractionVector), comparisionVector);
+                    matches = SignedLessThan((srcVector - subtractionVector), comparisonVector);
                     srcVector ^= (matches & caseConversionVector);
 
                     // Now write to the destination.

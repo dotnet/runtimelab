@@ -46,7 +46,7 @@ namespace System.Security.Cryptography.X509Certificates
             throw new NotSupportedException(SR.NotSupported_KeyAlgorithm);
         }
 
-        public AsymmetricAlgorithm DecodePublicKey(Oid oid, byte[] encodedKeyValue, byte[] encodedParameters, ICertificatePal? certificatePal)
+        public AsymmetricAlgorithm DecodePublicKey(Oid oid, byte[] encodedKeyValue, byte[]? encodedParameters, ICertificatePal? certificatePal)
         {
             int algId = Interop.Crypt32.FindOidInfo(CryptOidInfoKeyType.CRYPT_OID_INFO_OID_KEY, oid.Value!, OidGroup.PublicKeyAlgorithm, fallBackToAllGroups: true).AlgId;
             switch (algId)
@@ -124,6 +124,7 @@ namespace System.Security.Cryptography.X509Certificates
 
         private static SafeBCryptKeyHandle ImportPublicKeyInfo(SafeCertContextHandle certContext, CryptImportPublicKeyInfoFlags importFlags)
         {
+            // SAFETY: To be audited
             unsafe
             {
                 SafeBCryptKeyHandle bCryptKeyHandle;
@@ -174,6 +175,7 @@ namespace System.Security.Cryptography.X509Certificates
             //     -- Private only --
             //     byte[cbKey]          D
 
+            // SAFETY: To be audited
             unsafe
             {
                 Debug.Assert(ecBlob.Length >= sizeof(Interop.BCrypt.BCRYPT_ECCKEY_BLOB));
@@ -211,8 +213,13 @@ namespace System.Security.Cryptography.X509Certificates
             return keyBlob;
         }
 
-        private static byte[] ConstructDSSPublicKeyCspBlob(byte[] encodedKeyValue, byte[] encodedParameters)
+        private static byte[] ConstructDSSPublicKeyCspBlob(byte[] encodedKeyValue, byte[]? encodedParameters)
         {
+            if (encodedParameters is null)
+            {
+                throw ErrorCode.NTE_BAD_PUBLIC_KEY.ToCryptographicException();
+            }
+
             byte[] decodedKeyValue = DecodeDssKeyValue(encodedKeyValue)!;
 
             byte[] p, q, g;
@@ -281,6 +288,7 @@ namespace System.Security.Cryptography.X509Certificates
 
         private static byte[]? DecodeDssKeyValue(byte[] encodedKeyValue)
         {
+            // SAFETY: To be audited
             unsafe
             {
                 return encodedKeyValue.DecodeObject(
@@ -296,6 +304,7 @@ namespace System.Security.Cryptography.X509Certificates
 
         private static void DecodeDssParameters(byte[] encodedParameters, out byte[] p, out byte[] q, out byte[] g)
         {
+            // SAFETY: To be audited
             unsafe
             {
                 (p, q, g) = encodedParameters.DecodeObject(
@@ -329,6 +338,7 @@ namespace System.Security.Cryptography.X509Certificates
             if (value == null || value.Length == 0)
                 return null;
 
+            // SAFETY: To be audited
             unsafe
             {
                 fixed (byte* pValue = &value[0])
@@ -342,6 +352,7 @@ namespace System.Security.Cryptography.X509Certificates
         private static byte[]? GetProperty(SafeBCryptKeyHandle cryptHandle, string propertyName)
         {
             Debug.Assert(!cryptHandle.IsInvalid);
+            // SAFETY: To be audited
             unsafe
             {
                 int numBytesNeeded;

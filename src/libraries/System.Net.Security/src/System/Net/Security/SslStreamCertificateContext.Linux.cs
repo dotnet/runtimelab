@@ -25,24 +25,10 @@ namespace System.Net.Security
 
         private const bool TrimRootCertificate = true;
         private const bool ChainBuildNeedsTrustedRoot = false;
-        internal ConcurrentDictionary<SslProtocols, SafeSslContextHandle> SslContexts
-        {
-            get
-            {
-                ConcurrentDictionary<SslProtocols, SafeSslContextHandle>? sslContexts = _sslContexts;
-                if (sslContexts is null)
-                {
-                    Interlocked.CompareExchange(ref _sslContexts, new(), null);
-                    sslContexts = _sslContexts;
-                }
-
-                return sslContexts;
-            }
-        }
-
-        private ConcurrentDictionary<SslProtocols, SafeSslContextHandle>? _sslContexts;
         internal readonly SafeX509Handle CertificateHandle;
         internal readonly SafeEvpPKeyHandle KeyHandle;
+
+        private object SyncObject => KeyHandle;
 
         private bool _staplingForbidden;
         private byte[]? _ocspResponse;
@@ -92,14 +78,42 @@ namespace System.Net.Security
                         KeyHandle = ecdsa.DuplicateKeyHandle();
                     }
                 }
+            }
 
-                if (KeyHandle == null)
+#pragma warning disable SYSLIB5006 // Post-Quantum Cryptography (PQC) types are experimental
+            if (KeyHandle == null && MLDsa.IsSupported)
+            {
+                using (MLDsaOpenSsl? mlDsa = (MLDsaOpenSsl?)target.GetMLDsaPrivateKey())
                 {
-                    throw new NotSupportedException(SR.net_ssl_io_no_server_cert);
+                    if (mlDsa != null)
+                    {
+                        KeyHandle = mlDsa.DuplicateKeyHandle();
+                    }
                 }
             }
 
-            CertificateHandle = Interop.Crypto.X509UpRef(target.Handle);
+            if (KeyHandle == null && SlhDsa.IsSupported)
+            {
+                using (SlhDsaOpenSsl? slhDsa = (SlhDsaOpenSsl?)target.GetSlhDsaPrivateKey())
+                {
+                    if (slhDsa != null)
+                    {
+                        KeyHandle = slhDsa.DuplicateKeyHandle();
+                    }
+                }
+            }
+#pragma warning restore SYSLIB5006
+
+            if (KeyHandle == null)
+            {
+                throw new NotSupportedException(SR.net_ssl_io_no_server_cert);
+            }
+
+            // SAFETY: To be audited
+            unsafe
+            {
+                CertificateHandle = Interop.Crypto.X509UpRef(target.Handle);
+            }
         }
 
         internal static SslStreamCertificateContext Create(X509Certificate2 target) =>
@@ -239,7 +253,7 @@ namespace System.Net.Security
                 return new ValueTask<byte[]?>((byte[]?)null);
             }
 
-            lock (SslContexts)
+            lock (SyncObject)
             {
                 pending = _pendingDownload;
 
@@ -296,72 +310,76 @@ namespace System.Net.Security
             {
                 try
                 {
-                    using SafeOcspRequestHandle ocspRequest = Interop.Crypto.X509BuildOcspRequest(subject, issuer);
-                    byte[] rentedBytes = ArrayPool<byte>.Shared.Rent(Interop.Crypto.GetOcspRequestDerSize(ocspRequest));
-                    int encodingSize = Interop.Crypto.EncodeOcspRequest(ocspRequest, rentedBytes);
-                    ArraySegment<byte> encoded = new ArraySegment<byte>(rentedBytes, 0, encodingSize);
-
-                    ArraySegment<char> rentedChars = UrlBase64Encoding.RentEncode(encoded);
-                    byte[]? ret = null;
-
-                    for (int i = 0; i < _ocspUrls.Count; i++)
+                    // SAFETY: To be audited
+                    unsafe
                     {
-                        string url = MakeUrl(_ocspUrls[i], rentedChars);
-                        ret = await System.Net.Http.X509ResourceClient.DownloadAssetAsync(url, TimeSpan.MaxValue).ConfigureAwait(false);
+                        using SafeOcspRequestHandle ocspRequest = Interop.Crypto.X509BuildOcspRequest(subject, issuer);
+                        byte[] rentedBytes = ArrayPool<byte>.Shared.Rent(Interop.Crypto.GetOcspRequestDerSize(ocspRequest));
+                        int encodingSize = Interop.Crypto.EncodeOcspRequest(ocspRequest, rentedBytes);
+                        ArraySegment<byte> encoded = new ArraySegment<byte>(rentedBytes, 0, encodingSize);
 
-                        if (ret is not null)
+                        ArraySegment<char> rentedChars = UrlBase64Encoding.RentEncode(encoded);
+                        byte[]? ret = null;
+
+                        for (int i = 0; i < _ocspUrls.Count; i++)
                         {
-                            if (!Interop.Crypto.X509DecodeOcspToExpiration(ret, ocspRequest, subject, issuerHandles.AsSpan(0, _privateIntermediateCertificates.Length + 1), out DateTimeOffset expiration))
+                            string url = MakeUrl(_ocspUrls[i], rentedChars);
+                            ret = await System.Net.Http.X509ResourceClient.DownloadAssetAsync(url, TimeSpan.MaxValue).ConfigureAwait(false);
+
+                            if (ret is not null)
                             {
-                                ret = null;
-                                continue;
+                                if (!Interop.Crypto.X509DecodeOcspToExpiration(ret, ocspRequest, subject, issuerHandles.AsSpan(0, _privateIntermediateCertificates.Length + 1), out DateTimeOffset expiration))
+                                {
+                                    ret = null;
+                                    continue;
+                                }
+
+                                // Swap the working URL in as the first one we'll try next time.
+                                if (i != 0)
+                                {
+                                    string tmp = _ocspUrls[0];
+                                    _ocspUrls[0] = _ocspUrls[i];
+                                    _ocspUrls[i] = tmp;
+                                }
+
+                                DateTimeOffset nextCheckA = DateTimeOffset.UtcNow.Add(DefaultOcspRefreshInterval);
+                                DateTimeOffset nextCheckB = expiration.Subtract(MinRefreshBeforeExpirationInterval);
+
+                                _ocspResponse = ret;
+                                _ocspExpiration = expiration;
+                                _nextDownload = nextCheckA < nextCheckB ? nextCheckA : nextCheckB;
+                                if (NetEventSource.Log.IsEnabled())
+                                {
+                                    NetEventSource.Info(this, $"Received {ret.Length} B OCSP response, Expiration: {_ocspExpiration}, Next refresh: {_nextDownload}");
+                                }
+                                break;
                             }
+                        }
 
-                            // Swap the working URL in as the first one we'll try next time.
-                            if (i != 0)
-                            {
-                                string tmp = _ocspUrls[0];
-                                _ocspUrls[0] = _ocspUrls[i];
-                                _ocspUrls[i] = tmp;
-                            }
+                        issuerHandles.AsSpan().Clear();
+                        ArrayPool<IntPtr>.Shared.Return(issuerHandles);
+                        ArrayPool<byte>.Shared.Return(rentedBytes);
+                        ArrayPool<char>.Shared.Return(rentedChars.Array!);
+                        GC.KeepAlive(TargetCertificate);
+                        GC.KeepAlive(_privateIntermediateCertificates);
+                        GC.KeepAlive(_rootCertificate);
+                        GC.KeepAlive(caCert);
 
-                            DateTimeOffset nextCheckA = DateTimeOffset.UtcNow.Add(DefaultOcspRefreshInterval);
-                            DateTimeOffset nextCheckB = expiration.Subtract(MinRefreshBeforeExpirationInterval);
-
-                            _ocspResponse = ret;
-                            _ocspExpiration = expiration;
-                            _nextDownload = nextCheckA < nextCheckB ? nextCheckA : nextCheckB;
+                        if (ret == null)
+                        {
+                            // All download attempts failed, don't try again for 5 seconds.
+                            // This backoff will be applied only if the OCSP staple is not expired.
+                            // If it is expired, we will force-refresh it during next GetOcspResponseAsync call.
+                            _nextDownload = DateTimeOffset.UtcNow.Add(RefreshAfterFailureBackOffInterval);
                             if (NetEventSource.Log.IsEnabled())
                             {
-                                NetEventSource.Info(this, $"Received {ret.Length} B OCSP response, Expiration: {_ocspExpiration}, Next refresh: {_nextDownload}");
+                                NetEventSource.Info(this, $"OCSP response fetch failed, backing off, Next refresh = {_nextDownload}");
                             }
-                            break;
                         }
+
+                        _pendingDownload = null;
+                        completionSource.SetResult(ret);
                     }
-
-                    issuerHandles.AsSpan().Clear();
-                    ArrayPool<IntPtr>.Shared.Return(issuerHandles);
-                    ArrayPool<byte>.Shared.Return(rentedBytes);
-                    ArrayPool<char>.Shared.Return(rentedChars.Array!);
-                    GC.KeepAlive(TargetCertificate);
-                    GC.KeepAlive(_privateIntermediateCertificates);
-                    GC.KeepAlive(_rootCertificate);
-                    GC.KeepAlive(caCert);
-
-                    if (ret == null)
-                    {
-                        // All download attempts failed, don't try again for 5 seconds.
-                        // This backoff will be applied only if the OCSP staple is not expired.
-                        // If it is expired, we will force-refresh it during next GetOcspResponseAsync call.
-                        _nextDownload = DateTimeOffset.UtcNow.Add(RefreshAfterFailureBackOffInterval);
-                        if (NetEventSource.Log.IsEnabled())
-                        {
-                            NetEventSource.Info(this, $"OCSP response fetch failed, backing off, Next refresh = {_nextDownload}");
-                        }
-                    }
-
-                    _pendingDownload = null;
-                    completionSource.SetResult(ret);
                 }
                 catch (Exception ex)
                 {
@@ -405,6 +423,20 @@ namespace System.Net.Security
             }
 
             return uriString;
+        }
+
+        partial void ReleasePlatformSpecificResources()
+        {
+            Debug.Assert(_staplingForbidden, "Shouldn't release resources while OCSP stapling may be happening on the background.");
+
+            CertificateHandle.Dispose();
+            KeyHandle.Dispose();
+            _rootCertificate?.Dispose();
+
+            foreach (X509Certificate2 cert in _privateIntermediateCertificates)
+            {
+                cert.Dispose();
+            }
         }
     }
 }
