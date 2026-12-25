@@ -7530,8 +7530,41 @@ public:
         &peepLdvirtftnDelegateCtor,
         NULL };
 
-    bool FindAndApplyPeep(InterpCompiler* compiler)
+    // Whether an instruction with this opcode can start a peep. This is checked for each instruction, and most can't.
+    static bool CanStartPeep(OPCODE opcode)
     {
+        switch (opcode)
+        {
+            case CEE_BOX:
+            case CEE_CONV_R_UN:
+            case CEE_DUP:
+            case CEE_LDFTN:
+            case CEE_LDTOKEN:
+            case CEE_STLOC:
+            case CEE_STLOC_0:
+            case CEE_STLOC_1:
+            case CEE_STLOC_2:
+            case CEE_STLOC_3:
+            case CEE_STLOC_S:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool FindAndApplyPeep(InterpCompiler* compiler, OPCODE opcode)
+    {
+        if (!CanStartPeep(opcode))
+        {
+#ifdef DEBUG
+            for (int i = 0; Peeps[i] != NULL; i++)
+            {
+                assert(Peeps[i]->pattern[0].opcode != opcode);
+            }
+#endif // DEBUG
+            return false;
+        }
+
         return compiler->FindAndApplyPeep(Peeps);
     }
 } ILOpcodePeeps;
@@ -9443,9 +9476,9 @@ retry_emit:
 
         // Check for IL opcode peephole optimizations
 
-        if (ILOpcodePeeps.FindAndApplyPeep(this))
+        const uint8_t* peepIp = m_ip;
+        if (ILOpcodePeeps.FindAndApplyPeep(this, CEEDecodeOpcode(&peepIp)))
             continue;
-
 
         // Empty stack at the beginning of the IL instruction implies IL stack being empty too
         m_isFirstInstForEmptyILStack = (m_pStackPointer - m_pStackBase) == 0;

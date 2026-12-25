@@ -101,69 +101,52 @@ const char* CEEOpName(OPCODE op)
     return ((const char*)&g_CEEOpNameCharacters) + g_CEEOpNameOffsets[op];
 }
 
-// Also updates ip to skip over prefix, if any
-OPCODE CEEDecodeOpcode(const uint8_t **pIp)
+// Size of the operand after the opcode. For a switch this is only the number of targets.
+static constexpr uint8_t GetOperandSize(OPCODE_FORMAT format)
 {
-    OPCODE res;
-    const uint8_t *ip = *pIp;
-
-    if (*ip == 0xFE)
+    switch (format)
     {
-        // Double byte encoding, offset
-        ip++;
-        res = (OPCODE)(*ip + CEE_ARGLIST);
+        case ShortInlineVar:
+        case ShortInlineI:
+        case ShortInlineBrTarget:
+            return 1;
+        case InlineVar:
+            return 2;
+        case InlineString:
+        case InlineType:
+        case InlineField:
+        case InlineMethod:
+        case InlineTok:
+        case InlineSig:
+        case ShortInlineR:
+        case InlineI:
+        case InlineBrTarget:
+        case InlineSwitch:
+            return 4;
+        case InlineR:
+        case InlineI8:
+            return 8;
+        default:
+            return 0;
     }
-    else
-    {
-        res = (OPCODE)*ip;
-    }
-    *pIp = ip;
-    return res;
 }
+
+static const uint8_t g_CEEOperandSizes[] = {
+#define OPDEF(c,s,pop,push,args,type,l,s1,s2,ctrl) GetOperandSize(args),
+#include "opcode.def"
+#undef OPDEF
+};
 
 int32_t CEEOpcodeSize(const uint8_t *ip, const uint8_t *codeEnd)
 {
     const uint8_t *p = ip;
     OPCODE opcode = CEEDecodeOpcode(&p);
-    OPCODE_FORMAT opArgs = g_CEEOpArgs[opcode];
 
-    size_t size = 0;
-
-    switch (opArgs)
+    size_t size = 1 + g_CEEOperandSizes[opcode];
+    if (opcode == CEE_SWITCH)
     {
-    case InlineNone:
-        size = 1;
-        break;
-    case InlineString:
-    case InlineType:
-    case InlineField:
-    case InlineMethod:
-    case InlineTok:
-    case InlineSig:
-    case ShortInlineR:
-    case InlineI:
-    case InlineBrTarget:
-        size = 5;
-        break;
-    case InlineVar:
-        size = 3;
-        break;
-    case ShortInlineVar:
-    case ShortInlineI:
-    case ShortInlineBrTarget:
-        size = 2;
-        break;
-    case InlineR:
-    case InlineI8:
-        size = 9;
-        break;
-    case InlineSwitch: {
         size_t entries = getI4LittleEndian(p + 1);
-        size = 5 + 4 * entries;
-        break;
-    }
-    default:
-        assert(0);
+        size += 4 * entries;
     }
 
     if ((ip + size) > codeEnd)
