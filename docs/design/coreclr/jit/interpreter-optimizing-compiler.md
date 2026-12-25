@@ -3,6 +3,9 @@
 Status: prototype, off by default. It builds on [dotnet/runtime#135775](https://github.com/dotnet/runtime/pull/135775) and
 [dotnet/runtime#132139](https://github.com/dotnet/runtime/pull/132139).
 
+Most of this document describes the prototype as it is, with two compilers. The next step of the experiment is a build in which
+RyuJIT is the only compiler of the interpreter, see [Direction: one compiler](#direction-one-compiler).
+
 ## Overview
 
 CoreCLR's interpreter (`src/coreclr/interpreter` and `vm/interpexec.cpp`) compiles IL to bytecode and runs it. Its compiler is
@@ -27,7 +30,8 @@ executable.
 ### Not goals
 
 - Replacing the JIT where the JIT can be used.
-- Supporting every method. Methods that need something rare keep the bytecode of the interpreter's own compiler.
+- Supporting every method, as long as there are two compilers. Methods that need something rare keep the bytecode of the
+  interpreter's own compiler. In the build with [one compiler](#direction-one-compiler), supporting every method is the goal.
 
 ## Components
 
@@ -374,6 +378,104 @@ because it only uses `ICorJitCompiler`.
 
 Configurations where size matters most can leave out the optimizer and its opcodes. Nothing else depends on them.
 
+## Direction: one compiler
+
+The experiment aims at the third way, to find out how good it can get. This needs a build that has nothing to fall back on. As
+long as the existing compiler is there, gaps in the optimizer stay hidden, and the size, the startup time and the compile time
+of the end state cannot be measured. Nothing is removed from the repository until there are results, see [Decision](#decision).
+
+This section describes the plan. None of it is implemented yet.
+
+### The feature flag
+
+`FEATURE_JIT_AS_INTERP_BACKEND` is a build-time flag, and is off by default. If it is on, the code that is not needed is not
+compiled. It is not enough to skip it at run time.
+
+| Part | With the flag |
+| --- | --- |
+| `interpreter/*.cpp` (IL importer, code generation, GC information, intrinsics, `ICorJitCompiler` implementation) | Not compiled. There is no `clrinterpreter` library. |
+| `interpreter/inc`, `interpreter/intops.h` | Kept. The JIT, the execution loop and the debugger share the bytecode format. |
+| RyuJIT with `TARGET_INTERP` | The compiler of the interpreter. It is loaded, or linked statically, in place of `clrinterpreter`. |
+| `vm/interpexec.cpp`, call stubs, code manager, stack walk, debugger support | Kept. Opcodes that only the existing compiler emits are left out. |
+| Separate loading of an optimizer, fallback in `invokeCompileMethod` | Not compiled. |
+| `vm/interptiering.cpp` | Kept. Both tiers come from the same compiler. |
+
+Runtimes that link the interpreter statically then contain one compiler and one GC information encoder, so the optimizer no
+longer needs [other names](#static-linking) for them. `FEATURE_INTERPRETER_DIRECT_CALLS` stays off until the JIT can use it.
+
+### No fallback
+
+`CORJIT_SKIPPED` is an error in this build. The runtime stops with the name of the method and the reason. A method that belongs
+to the interpreter must not fall back to the native JIT either, because that would hide the gap on platforms that have one.
+
+The reasons are the list of work. At the beginning, the runtime may not even start, so the first milestone is a program that
+prints a line with `DOTNET_InterpMode=3`.
+
+### What is missing
+
+| Today compiled by the existing compiler | Direction |
+| --- | --- |
+| Methods without optimizations, for example for debugging or Edit and Continue | Compile them with minimal optimizations. Debuggers need the locations of variables. |
+| Dynamic methods, IL stubs and methods that a profiler has rewritten | Compile them once, without tiering. Their resolvers then still have one block of code to keep track of. |
+| Runtime async methods | Emit the suspension and resumption opcodes, and the table of suspension points in `InterpMethod`. |
+| Explicit tail calls that need a helper, and `jmp` | Use the tail call opcodes of the interpreter instead of the helpers of the JIT. |
+| Methods with `UnmanagedCallersOnlyAttribute` | Follow the conventions of the existing compiler. |
+| `varargs` methods | The existing compiler rejects calls to them as well. The behavior only has to be the same. |
+| Very large methods that access arrays, and LIR nodes without an implementation | Implement them. |
+| Intrinsics that are left to the existing compiler | Give each of them an opcode or a call. |
+| 32-bit targets and wasm | Choose opcodes and immediates by the size of a pointer. Slots keep their eight bytes. |
+
+### Tiers
+
+1. **First version.** Minimal optimizations, with the counters that the existing compiler emits today. The compile time matters
+   most here. Lowering, register allocation and the native emitter do not run, which helps. The code generator runs twice to
+   find the size of the frame, and may need a cheaper way for this tier.
+2. **Optimized version.** The same as today.
+3. **On-stack replacement.** It moves long loops in methods that are called once to the optimized version. The JIT supports
+   patchpoints for other targets, and both versions come from one compiler that knows both frame layouts.
+
+Precompiled bytecode in ReadyToRun images could avoid the first compilation completely. It is a separate step, and only worth it
+if startup is still slower after the others.
+
+### Steps
+
+1. Add the flag, and make the build work without the existing compiler.
+2. Close the gaps until the build passes the same tests in `src/tests` as the existing compiler, with the same settings. Tests
+   that depend on [earlier garbage collection](#gc-information) are listed separately.
+3. Improve what the measurements show: the compile time of the first version, on-stack replacement, and the size of the library.
+   Parts of the JIT that this target never uses should not be linked.
+4. Measure again and decide.
+
+A CI leg that builds with the flag shows the progress, and keeps gaps that are closed from opening again.
+
+### Measurements
+
+All of them compare three builds from the same commit: the existing compiler alone, two compilers, and one compiler. The native
+JIT is a useful reference where it is available.
+
+| What | How |
+| --- | --- |
+| Correctness | Pass rate of `src/tests` |
+| Size | `coreclr` with static linking, trimmed, raw and compressed. Also the size of a whole application at the same speed, because faster interpreted code allows for less precompiled code. |
+| Startup | Time to `Main` and to the first screen of an application, with and without ReadyToRun |
+| Compile time | Time per byte of IL, with minimal and with full optimizations |
+| Speed | The benchmarks and the application that have been used so far, also the slowest single iteration |
+| Memory | Peak and after startup |
+
+### Decision
+
+With these numbers, the advantages and disadvantages can be weighed. The options are
+
+1. **One compiler.** The flag becomes the default and is then removed, together with the existing compiler. This fits if the
+   optimizer supports every method, and if its size and startup time are acceptable on all platforms.
+2. **Both compilers.** Each platform or configuration selects one, or uses both as in the prototype. Two IL importers have to be
+   maintained in this case, so it needs a clear benefit that one compiler cannot offer.
+3. **The existing compiler only.** The experiment ends, and the results that do not depend on RyuJIT move to the existing
+   compiler, for example the additional opcodes.
+
+The results can differ between platforms. On iOS, there is no other way to run code that was not compiled ahead of time. Wasm is
+more sensitive to size, and may be able to tier up to compiled code instead.
+
 ## Static linking
 
 Runtimes without `FEATURE_DYNAMIC_CODE_COMPILED` contain the interpreter's compiler instead of loading it. This applies to iOS,
@@ -409,6 +511,8 @@ This was tested on macOS arm64 with `FEATURE_DYNAMIC_CODE_COMPILED=0`, which is 
   `DOTNET_JitDisasmSummary` lists the methods that the optimizer has compiled. It works in release builds too.
 
 ## Open points
+
+These apply to the prototype. [What is missing](#what-is-missing) lists what a build with one compiler needs in addition.
 
 - **On-stack replacement.** The mechanism of the JIT fits: the optimized version can use the same frame base, find the locals of
   tier 0 at their old offsets and place its own slots behind them. `INTOP_TIER_COUNT` in loops would be the patchpoint.
