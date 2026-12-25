@@ -1054,6 +1054,58 @@ public unsafe class InterpreterOptimizer
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // Remainder of floating-point numbers
+
+    [MethodImpl(NoInlining)]
+    private static string Remainders(float a, double b, int c, double[] results)
+    {
+        float f = (float)b;
+        results[0] = a % f;
+        results[1] = b % 2.5;
+        results[2] = a % b;
+        results[3] = b % a;
+        results[4] = a % c;
+        results[5] = 100f % a;
+        results[6] = a % 0f;
+        results[7] = -7.5f % 2f + a % 1f;
+        return InterpreterOptimizerInlinee.Inlinee();
+    }
+
+    [Fact]
+    public static void FloatingPointRemainders()
+    {
+        double[] results = new double[8];
+        string Check(float a, double b, int c, params double[] expected)
+        {
+            string caller = Remainders(a, b, c, results);
+            for (int i = 0; i < results.Length; i++)
+            {
+                // The bits, because of -0.0
+                Assert.Equal(BitConverter.DoubleToInt64Bits(expected[i]), BitConverter.DoubleToInt64Bits(double.IsNaN(results[i]) ? double.NaN : results[i]));
+            }
+            return caller;
+        }
+        string Run()
+        {
+            Check(-7.5f, 2, 4, -1.5, 2, -1.5, 2, -3.5, 2.5, double.NaN, -2);
+            Check(5.25f, -10.5, -3, 5.25, -0.5, 5.25, -0.0, 2.25, 0.25, double.NaN, -1.25);
+            Check(-4, 2, 2, -0.0, 2, -0.0, 2, -0.0, 0, double.NaN, -1.5);
+            Check(3, 0, 0, double.NaN, 0, double.NaN, 0, double.NaN, 1, double.NaN, -1.5);
+            Check(1.5f, double.PositiveInfinity, 1, 1.5, double.NaN, 1.5, double.NaN, 0.5, 1, double.NaN, -1);
+            return Check(float.NaN, double.NaN, 1, double.NaN, double.NaN, double.NaN, double.NaN, double.NaN, double.NaN, double.NaN, double.NaN);
+        }
+
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Run();
+        }
+        if (HasOptimizer())
+        {
+            CheckOptimized(Run, "Remainders!");
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
     // Memory order of volatile accesses
 
     private class Message

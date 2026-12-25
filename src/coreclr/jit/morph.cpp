@@ -7375,6 +7375,15 @@ GenTree* Compiler::fgMorphSmpOp(GenTree* tree, bool* optAssertionPropDone)
                 {
                     tree->AsOp()->gtOp2 = op2 = gtNewCastNode(TYP_DOUBLE, op2, false, TYP_DOUBLE);
                 }
+#ifdef TARGET_INTERP
+                const bool useHelper = false; // the interpreter has instructions for it
+#else
+                const bool useHelper = true;
+#endif
+                if (!useHelper)
+                {
+                    break;
+                }
                 goto USE_HELPER_FOR_ARITH;
             }
 
