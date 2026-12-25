@@ -3051,6 +3051,187 @@ public unsafe class InterpreterOptimizer
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // The source and the target of a copy become one local if they never hold different values that are still needed
+
+    private struct Point3
+    {
+        public float X, Y, Z;
+        public Point3(float x, float y, float z) { X = x; Y = y; Z = z; }
+    }
+
+    private struct ByteAndObject
+    {
+        public byte B;
+        public object O;
+        public int I;
+    }
+
+    // Both values are needed after the copy, so `a` and `b` can't become one local.
+    [MethodImpl(NoInlining)]
+    private static long SwapInLoop(long a, long b, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            long old = a;
+            a = b;
+            b = old + b;
+        }
+        return a * 1000 + b;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int OldValueOfIncrement(int[] array)
+    {
+        int index = 0;
+        int result = 0;
+        while (index < array.Length)
+        {
+            int old = index++;
+            result = result * 3 + array[old] * index;
+        }
+        return result;
+    }
+
+    // Only one byte of the slot is written for a small field, but all of the slot of a small local is read.
+    [MethodImpl(NoInlining)]
+    private static int SmallFieldToLocal(byte[] values, int index)
+    {
+        // Their slots are used again, and all bytes of them are set.
+        int negative1 = index * -3;
+        int negative2 = negative1 - 5;
+        int result = negative1 / negative2 + (negative1 ^ negative2);
+        return result * 1000 + SumOfValues(values[index], values[index + 1]);
+    }
+
+    private static int SumOfValues(byte? first, byte? second)
+    {
+        byte a = first is byte value1 && first.HasValue ? value1 : (byte)0;
+        byte b = second is byte value2 && second.HasValue ? value2 : (byte)0;
+        return a + b;
+    }
+
+    // The handler needs the value from before the copy.
+    [MethodImpl(NoInlining)]
+    private static int CopyInTry(int before, int[] array, int index)
+    {
+        int kept = before;
+        try
+        {
+            int next = array[0] * 2;
+            int sum = array[index];
+            kept = next;
+            next = sum * 3;
+            sum += array[index + 1];
+            kept = next;
+            array[0] = sum;
+        }
+        catch (IndexOutOfRangeException)
+        {
+            return kept;
+        }
+        return -kept;
+    }
+
+    // The locals can be the fields of the parameter, until the parameter changes.
+    [MethodImpl(NoInlining)]
+    private static float FieldsOfParameter(Point3 p, float f)
+    {
+        float x = p.X;
+        float y = p.Y;
+        float z = p.Z;
+        float sum = x * y + y * z + z * x;
+        p.Y = f;
+        p.X = sum;
+        return sum + x + y * 10 + p.X * 100 + p.Y * 1000 + p.Z + z;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static float SumOf(Point3 p) => p.X + p.Y * 10 + p.Z * 100;
+
+    // The field is still needed when the local changes.
+    [MethodImpl(NoInlining)]
+    private static float ChangedCopyOfField(Point3 p, int count)
+    {
+        float x = p.X;
+        for (int i = 0; i < count; i++)
+        {
+            x *= 2;
+        }
+        return x + SumOf(p) * 1000;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static Point3 Combine(Point3 a, Point3 b)
+    {
+        float x = a.X * b.X;
+        float y = a.Y + b.X;
+        float z = a.Z - b.Y * x;
+        Point3 result = default;
+        result.X = x;
+        x += y;
+        result.Y = y;
+        y -= z;
+        result.Z = z;
+        z = x * y;
+        return z > 0 ? result : new Point3(z, y, x);
+    }
+
+    [MethodImpl(NoInlining)]
+    private static Point3 CombineInLoop(int count)
+    {
+        Point3 current = new Point3(1, 2, 3);
+        Point3 last = default;
+        for (int i = 0; i < count; i++)
+        {
+            Point3 next = Combine(current, new Point3(1, i, 2));
+            last = current;
+            current = next;
+        }
+        return new Point3(last.X + current.X * 2, last.Y + current.Y * 2, last.Z + current.Z * 2);
+    }
+
+    // The struct and the locals hold references, and a GC runs while only one of them is in use.
+    [MethodImpl(NoInlining)]
+    private static string ReferencesInFields(string text, int i)
+    {
+        ByteAndObject first = new ByteAndObject { O = text + i, I = i };
+        object o = first.O;
+        if (i % 50 == 0)
+        {
+            GC.Collect();
+        }
+        ByteAndObject second = first;
+        second.O = o + "x";
+        string result = (string)second.O + first.O;
+        o = result.Length;
+        first.O = o;
+        return result + first.O + second.I;
+    }
+
+    [Fact]
+    public static void CopiesBetweenLocals()
+    {
+        int[] array = { 5, 7, 11, 13 };
+        byte[] bytes = { 1, 200, 30 };
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(55089, SwapInLoop(0, 1, 10));
+            Assert.Equal(((5 * 3 + 14) * 3 + 33) * 3 + 52, OldValueOfIncrement(array));
+            Assert.Equal((-3 ^ -8) * 1000 + 200 + 30, SmallFieldToLocal(bytes, 1));
+            array[0] = 5;
+            Assert.Equal(-7 * 3, CopyInTry(i, array, 1));
+            Assert.Equal(7 + 11, array[0]);
+            Assert.Equal(2 * (7 + 11), CopyInTry(i, array, 3));
+            Assert.Equal(i, CopyInTry(i, array, 4));
+            array[0] = 5;
+            Assert.Equal(11 + 1 + 20 + 1100 + 4000 + 3 + 3, FieldsOfParameter(new Point3(1, 2, 3), 4));
+            Assert.Equal(321008, ChangedCopyOfField(new Point3(1, 2, 3), 3));
+            Assert.Equal(new Point3(-9, -7, 15), CombineInLoop(3));
+            Assert.Equal($"t{i}xt{i}{2 * i.ToString().Length + 3}{i}", ReferencesInFields("t", i));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
     // Calls with the prefix tail., which the C# compiler doesn't emit
 
     [Fact]

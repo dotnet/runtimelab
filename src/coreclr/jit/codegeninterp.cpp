@@ -3020,6 +3020,11 @@ void InterpCodeGen::EmitNode(int32_t index)
             {
                 EmitStructTo(dst, store->Data(), store->GetLayout());
             }
+            else if (store->Data()->OperIs(GT_CNS_INT, GT_CNS_DBL) &&
+                     (genTypeSize(store) == genTypeSize(genActualType(store->Data()))))
+            {
+                EmitValue(store->Data(), dst);
+            }
             else
             {
                 EmitLocalStore(store->TypeGet(), dst, UseAs(store->TypeGet(), store->Data()));
@@ -3305,6 +3310,924 @@ void InterpCodeGen::FindUsedLocals()
                 if (varDsc->lvIsStructField)
                 {
                     m_lclUsed[varDsc->lvParentLcl] = true;
+                }
+            }
+        }
+    }
+}
+
+//------------------------------------------------------------------------
+// LocalCoalescer: Makes one local out of the source and the target of a copy, so that the copy disappears.
+//
+// Two locals can be one if neither is written while the other one holds a value that is still needed. An exception is
+// a copy from one to the other, because they hold the same value then. This runs on the LIR, right after the liveness
+// has been computed, so for the rest of the code generation the method was written with fewer locals.
+//
+// In a second round, a local can also move into the field of a struct that it is copied from or to. The liveness of the
+// JIT has no information about single fields, so this round computes its own for the fields that take part in a copy.
+//
+// A register allocator does all this with preferences for registers. There, a copy that stays costs next to nothing.
+// Here it costs as much as any other instruction.
+//
+class LocalCoalescer
+{
+    // A copy between two locals, or between a local and a field (then src is the index of the field)
+    struct Copy
+    {
+        unsigned dst;
+        unsigned src;
+        weight_t weight;
+        unsigned order;
+    };
+
+    struct Field
+    {
+        unsigned  lclNum;
+        unsigned  offset;
+        unsigned  size;
+        int       next;      // next field of the same local, or -1
+        unsigned  owner;     // the local (tracked index) that lives in the field, or BAD_VAR_NUM
+        VARSET_TP conflicts; // locals that can't live in the field
+    };
+
+    typedef uint64_t      FieldSet;
+    static const unsigned MaxFields = 64;
+
+    struct BlockFields
+    {
+        FieldSet use;
+        FieldSet def;
+        FieldSet in;
+        FieldSet out;
+    };
+
+    // The nodes of a block that access locals, in m_nodes
+    struct BlockNodes
+    {
+        BasicBlock* block;
+        size_t      begin;
+        size_t      end;
+    };
+
+    Compiler*             m_compiler;
+    bool                  m_withFields   = false;
+    bool                  m_hasFieldCopy = false;
+    jitstd::vector<Copy>  m_copies;
+    jitstd::vector<Field> m_fields;
+
+    jitstd::vector<GenTree*>   m_nodes; // null if the node was removed
+    jitstd::vector<BlockNodes> m_blocks;
+
+    int*         m_firstField  = nullptr; // for each local, the first of its fields, or -1
+    BlockFields* m_blockFields = nullptr;
+    bool*        m_excluded; // for each local
+    VARSET_TP    m_candidates;
+    VARSET_TP    m_live;
+    FieldSet     m_liveFields = 0;
+    VARSET_TP*   m_conflicts; // locals that are live with another value where this one is written
+    VARSET_TP*   m_members;   // locals that became one with this one
+    unsigned*    m_merged;    // the local that this one becomes
+    int*         m_home;      // the field that the local lives in, or -1
+
+public:
+    LocalCoalescer(Compiler* compiler)
+        : m_compiler(compiler)
+        , m_copies(compiler->getAllocator(CMK_Codegen))
+        , m_fields(compiler->getAllocator(CMK_Codegen))
+        , m_nodes(compiler->getAllocator(CMK_Codegen))
+        , m_blocks(compiler->getAllocator(CMK_Codegen))
+        , m_candidates(VarSetOps::MakeEmpty(compiler))
+        , m_live(VarSetOps::MakeEmpty(compiler))
+    {
+    }
+
+    void Run()
+    {
+        if (m_compiler->lvaTrackedCount == 0)
+        {
+            return;
+        }
+        CollectNodes();
+        RunRound();
+        if (m_hasFieldCopy)
+        {
+            m_withFields = true;
+            m_copies.clear();
+            VarSetOps::ClearD(m_compiler, m_candidates);
+            RunRound();
+        }
+    }
+
+private:
+    void RunRound()
+    {
+        if (FindCopies())
+        {
+            if (m_withFields)
+            {
+                ComputeFieldLiveness();
+            }
+            FindConflicts();
+            if (Merge())
+            {
+                Rewrite();
+            }
+        }
+    }
+
+    // The operand comes right before the store, so the local or field that it reads still has the same value.
+    static bool IsCopy(GenTreeLclVarCommon* store)
+    {
+        return store->Data()->OperIs(GT_LCL_VAR, GT_LCL_FLD) && (store->Data() == store->gtPrev);
+    }
+
+    void     CollectNodes();
+    bool     FindCopies();
+    void     AddFieldCopy(unsigned lclNum, GenTreeLclFld* fieldNode, weight_t weight);
+    bool     CanCoalesce(unsigned lclNum);
+    bool     CanHaveFields(unsigned lclNum);
+    void     ComputeFieldLiveness();
+    FieldSet HandlerFields(BasicBlock* block);
+    void     FindConflicts();
+    void     VisitNode(BasicBlock* block, GenTree* node, FieldSet handlerFields);
+    void     WriteLocal(unsigned varIndex, unsigned sameLocal, int sameField);
+    void     EndLife(BasicBlock* block, unsigned varIndex);
+    unsigned Candidate(unsigned lclNum);
+    bool     Merge();
+    bool     Conflict(unsigned a, unsigned b);
+    void     Rewrite();
+
+    unsigned Find(unsigned varIndex)
+    {
+        while (m_merged[varIndex] != varIndex)
+        {
+            varIndex = m_merged[varIndex];
+        }
+        return varIndex;
+    }
+
+    // Calls func(field index, does the access cover the whole field) for the fields that an access touches.
+    template <typename TFunc>
+    void ForEachField(unsigned lclNum, unsigned offset, unsigned size, TFunc func)
+    {
+        if (!m_withFields)
+        {
+            return;
+        }
+        for (int i = m_firstField[lclNum]; i >= 0; i = m_fields[i].next)
+        {
+            const Field& field = m_fields[i];
+            if ((offset < field.offset + field.size) && (field.offset < offset + size))
+            {
+                func(i, (offset <= field.offset) && (field.offset + field.size <= offset + size));
+            }
+        }
+    }
+
+    // The part of a struct local that a node reads or writes. Returns false if the node isn't an access to one.
+    // The result of a call that is written through a hidden buffer counts as a write by the call.
+    bool StructAccess(GenTree* node, unsigned* lclNum, unsigned* offset, unsigned* size, bool* isWrite);
+};
+
+//------------------------------------------------------------------------
+// CanCoalesce: Can the local become one with another local, or live in a field?
+//
+bool LocalCoalescer::CanCoalesce(unsigned lclNum)
+{
+    LclVarDsc* varDsc = m_compiler->lvaGetDesc(lclNum);
+    if (!varDsc->lvTracked || varDsc->IsAddressExposed() || varDsc->lvPinned || varDsc->lvPromoted ||
+        m_excluded[lclNum])
+    {
+        return false;
+    }
+    // The runtime reads "this" and the generic context from the frame.
+    if ((lclNum == m_compiler->info.compRetBuffArg) || (lclNum == m_compiler->info.compThisArg) ||
+        (lclNum == m_compiler->info.compTypeCtxtArg))
+    {
+        return false;
+    }
+    // Some small locals are extended when they are written, others when they are read.
+    if (varDsc->lvNormalizeOnLoad())
+    {
+        return false;
+    }
+    // The fields of some promoted structs have a fixed place.
+    return !varDsc->lvIsStructField ||
+           (!m_compiler->lvaGetDesc(varDsc->lvParentLcl)->lvIsParam &&
+            (m_compiler->lvaGetPromotionType(varDsc->lvParentLcl) == Compiler::PROMOTION_TYPE_INDEPENDENT));
+}
+
+bool LocalCoalescer::CanHaveFields(unsigned lclNum)
+{
+    LclVarDsc* varDsc = m_compiler->lvaGetDesc(lclNum);
+    return varDsc->TypeIs(TYP_STRUCT) && !varDsc->IsAddressExposed() && !varDsc->lvPinned && !varDsc->lvPromoted &&
+           !m_excluded[lclNum];
+}
+
+bool LocalCoalescer::StructAccess(GenTree* node, unsigned* lclNum, unsigned* offset, unsigned* size, bool* isWrite)
+{
+    if (node->IsCall())
+    {
+        CallArg* retBuf = node->AsCall()->gtArgs.GetRetBufferArg();
+        if ((retBuf == nullptr) || !retBuf->GetNode()->OperIs(GT_LCL_ADDR))
+        {
+            return false;
+        }
+        GenTreeLclFld* addr = retBuf->GetNode()->AsLclFld();
+        *lclNum             = addr->GetLclNum();
+        *offset             = addr->GetLclOffs();
+        *size               = m_compiler->typGetObjLayout(node->AsCall()->gtRetClsHnd)->GetSize();
+        *isWrite            = true;
+        return true;
+    }
+    if (!node->OperIs(GT_LCL_VAR, GT_LCL_FLD, GT_STORE_LCL_VAR, GT_STORE_LCL_FLD))
+    {
+        return false;
+    }
+    GenTreeLclVarCommon* local  = node->AsLclVarCommon();
+    LclVarDsc*           varDsc = m_compiler->lvaGetDesc(local);
+    if (!varDsc->TypeIs(TYP_STRUCT))
+    {
+        return false;
+    }
+    *lclNum = local->GetLclNum();
+    *offset = local->GetLclOffs();
+    *size = local->OperIs(GT_LCL_VAR, GT_STORE_LCL_VAR) ? varDsc->GetLayout()->GetSize() : local->AsLclFld()->GetSize();
+    *isWrite = local->OperIsLocalStore();
+    return true;
+}
+
+//------------------------------------------------------------------------
+// CollectNodes: Find the nodes that access locals. That is a fraction of all nodes, and they are visited several times.
+//
+void LocalCoalescer::CollectNodes()
+{
+    for (BasicBlock* const block : m_compiler->Blocks())
+    {
+        BlockNodes nodes = {block, m_nodes.size(), 0};
+        for (GenTree* const node : LIR::AsRange(block))
+        {
+            if (node->OperIsAnyLocal() || node->OperIs(GT_STORE_LCL_VARS) ||
+                (node->IsCall() && node->AsCall()->gtArgs.HasRetBuffer()))
+            {
+                m_nodes.push_back(node);
+            }
+        }
+        nodes.end = m_nodes.size();
+        m_blocks.push_back(nodes);
+    }
+}
+
+//------------------------------------------------------------------------
+// FindCopies: Collect the copies and the locals that they are between.
+//
+// Return Value:
+//    False if there is nothing to do.
+//
+bool LocalCoalescer::FindCopies()
+{
+    Compiler* comp = m_compiler;
+    m_excluded     = new (comp, CMK_Codegen) bool[comp->lvaCount];
+    memset(m_excluded, 0, comp->lvaCount * sizeof(bool));
+    int* addressCount = new (comp, CMK_Codegen) int[comp->lvaCount];
+    memset(addressCount, 0, comp->lvaCount * sizeof(int));
+
+    struct Pair
+    {
+        GenTree*    store;
+        BasicBlock* block;
+    };
+    jitstd::vector<Pair> pairs(comp->getAllocator(CMK_Codegen));
+
+    for (const BlockNodes& nodes : m_blocks)
+    {
+        BasicBlock* const block    = nodes.block;
+        const bool        inFilter = comp->bbInFilterBBRange(block);
+        if (inFilter)
+        {
+            // A filter accesses the locals of the method in another way.
+            VarSetOps::Assign(comp, m_live, block->bbLiveIn);
+            VarSetOps::UnionD(comp, m_live, block->bbLiveOut);
+            VarSetOps::Iter iter(comp, m_live);
+            unsigned        varIndex = 0;
+            while (iter.NextElem(&varIndex))
+            {
+                m_excluded[comp->lvaTrackedIndexToLclNum(varIndex)] = true;
+            }
+        }
+        for (size_t i = nodes.begin; i < nodes.end; i++)
+        {
+            GenTree* const node = m_nodes[i];
+            if (node == nullptr)
+            {
+                continue;
+            }
+            if (node->IsCall())
+            {
+                // The result goes straight to the local, see StructAccess.
+                CallArg* retBuf = node->AsCall()->gtArgs.GetRetBufferArg();
+                if ((retBuf != nullptr) && retBuf->GetNode()->OperIs(GT_LCL_ADDR))
+                {
+                    addressCount[retBuf->GetNode()->AsLclVarCommon()->GetLclNum()]--;
+                }
+                continue;
+            }
+            if (node->OperIs(GT_STORE_LCL_VARS))
+            {
+                GenTreeStoreLclVars* store = node->AsStoreLclVars();
+                for (unsigned j = 0; j < store->gtCount; j++)
+                {
+                    // The store can't write to fields.
+                    m_excluded[store->GetDestination(j).LclNum] |= m_withFields || inFilter;
+                }
+                continue;
+            }
+            unsigned lclNum = node->AsLclVarCommon()->GetLclNum();
+            if (inFilter)
+            {
+                m_excluded[lclNum] = true;
+                continue;
+            }
+            if (node->OperIs(GT_LCL_ADDR))
+            {
+                addressCount[lclNum]++;
+                m_excluded[lclNum] |= m_withFields && !varTypeIsStruct(comp->lvaGetDesc(lclNum));
+                continue;
+            }
+            if (!node->OperIsLocalStore())
+            {
+                continue;
+            }
+            GenTree*   data   = node->AsLclVarCommon()->Data();
+            const bool isCopy = IsCopy(node->AsLclVarCommon());
+            if (m_withFields)
+            {
+                // Calls write a full slot.
+                m_excluded[lclNum] |=
+                    data->IsCall() && !varTypeIsStruct(data) && (genTypeSize(genActualType(data)) < 8);
+                if (isCopy && (node->OperIs(GT_STORE_LCL_VAR) ? data->OperIs(GT_LCL_FLD) : data->OperIs(GT_LCL_VAR)))
+                {
+                    pairs.push_back({node, block});
+                }
+            }
+            else if (isCopy && node->OperIs(GT_STORE_LCL_VAR) && data->OperIs(GT_LCL_VAR))
+            {
+                pairs.push_back({node, block});
+            }
+            else if (isCopy)
+            {
+                m_hasFieldCopy = true;
+            }
+        }
+    }
+
+    if (pairs.empty())
+    {
+        return false;
+    }
+    for (unsigned i = 0; i < comp->lvaCount; i++)
+    {
+        m_excluded[i] |= (addressCount[i] != 0);
+    }
+    if (m_withFields)
+    {
+        m_firstField = new (comp, CMK_Codegen) int[comp->lvaCount];
+        for (unsigned i = 0; i < comp->lvaCount; i++)
+        {
+            m_firstField[i] = -1;
+        }
+    }
+    for (const Pair& pair : pairs)
+    {
+        GenTreeLclVarCommon* store  = pair.store->AsLclVarCommon();
+        GenTreeLclVarCommon* data   = store->Data()->AsLclVarCommon();
+        const weight_t       weight = pair.block->getBBWeight(comp);
+        if (m_withFields)
+        {
+            const bool toField = store->OperIs(GT_STORE_LCL_FLD);
+            AddFieldCopy((toField ? data : store)->GetLclNum(), (toField ? store : data)->AsLclFld(), weight);
+            continue;
+        }
+
+        unsigned   dst     = store->GetLclNum();
+        unsigned   src     = data->GetLclNum();
+        LclVarDsc* dstDesc = comp->lvaGetDesc(dst);
+        LclVarDsc* srcDesc = comp->lvaGetDesc(src);
+        if ((dst == src) || (dstDesc->TypeGet() != srcDesc->TypeGet()) || !CanCoalesce(dst) || !CanCoalesce(src))
+        {
+            continue;
+        }
+        if (varTypeIsStruct(dstDesc) ? !ClassLayout::AreCompatible(dstDesc->GetLayout(), srcDesc->GetLayout())
+                                     : (genActualType(data) != genActualType(srcDesc)))
+        {
+            continue;
+        }
+        m_copies.push_back({dst, src, weight, (unsigned)m_copies.size()});
+        VarSetOps::AddElemD(comp, m_candidates, dstDesc->lvVarIndex);
+        VarSetOps::AddElemD(comp, m_candidates, srcDesc->lvVarIndex);
+    }
+    return !m_copies.empty();
+}
+
+void LocalCoalescer::AddFieldCopy(unsigned lclNum, GenTreeLclFld* fieldNode, weight_t weight)
+{
+    Compiler*  comp      = m_compiler;
+    LclVarDsc* varDsc    = comp->lvaGetDesc(lclNum);
+    unsigned   structNum = fieldNode->GetLclNum();
+    var_types  type      = varDsc->TypeGet();
+    if (varTypeIsStruct(type) || varTypeIsSmall(type) || varDsc->lvIsParam || (fieldNode->TypeGet() != type) ||
+        !CanCoalesce(lclNum) || !CanHaveFields(structNum) ||
+        VarSetOps::IsMember(comp, comp->fgFirstBB->bbLiveIn, varDsc->lvVarIndex))
+    {
+        return;
+    }
+
+    // The GC must see the same kind of value in the slot.
+    ClassLayout* layout = comp->lvaGetDesc(structNum)->GetLayout();
+    unsigned     size   = genTypeSize(type);
+    unsigned     offset = fieldNode->GetLclOffs();
+    unsigned     slot   = offset / TARGET_POINTER_SIZE;
+    if ((offset % size != 0) || (offset + size > layout->GetSize()) || (layout->IsGCRef(slot) != (type == TYP_REF)) ||
+        (layout->IsGCByRef(slot) != (type == TYP_BYREF)))
+    {
+        return;
+    }
+
+    // The fields must not overlap.
+    int index = m_firstField[structNum];
+    while ((index >= 0) &&
+           ((m_fields[index].offset + m_fields[index].size <= offset) || (offset + size <= m_fields[index].offset)))
+    {
+        index = m_fields[index].next;
+    }
+    if (index < 0)
+    {
+        if (m_fields.size() == MaxFields)
+        {
+            return;
+        }
+        index = (int)m_fields.size();
+        m_fields.push_back({structNum, offset, size, m_firstField[structNum], BAD_VAR_NUM, VarSetOps::MakeEmpty(comp)});
+        m_firstField[structNum] = index;
+    }
+    else if ((m_fields[index].offset != offset) || (m_fields[index].size != size))
+    {
+        return;
+    }
+    m_copies.push_back({lclNum, (unsigned)index, weight, (unsigned)m_copies.size()});
+    VarSetOps::AddElemD(comp, m_candidates, varDsc->lvVarIndex);
+}
+
+//------------------------------------------------------------------------
+// ComputeFieldLiveness: Find out which fields are live at the start and at the end of each block.
+//
+void LocalCoalescer::ComputeFieldLiveness()
+{
+    Compiler* comp = m_compiler;
+    m_blockFields  = new (comp, CMK_Codegen) BlockFields[comp->fgBBNumMax + 1];
+    for (const BlockNodes& nodes : m_blocks)
+    {
+        BlockFields& info = m_blockFields[nodes.block->bbNum];
+        info              = {0, 0, 0, 0};
+        for (size_t i = nodes.begin; i < nodes.end; i++)
+        {
+            unsigned lclNum;
+            unsigned offset;
+            unsigned size;
+            bool     isWrite;
+            if ((m_nodes[i] != nullptr) && StructAccess(m_nodes[i], &lclNum, &offset, &size, &isWrite))
+            {
+                ForEachField(lclNum, offset, size, [&](int index, bool isFull) {
+                    FieldSet bit = (FieldSet)1 << index;
+                    if (!isWrite)
+                    {
+                        info.use |= bit & ~info.def;
+                    }
+                    else if (isFull)
+                    {
+                        info.def |= bit;
+                    }
+                });
+            }
+        }
+    }
+
+    bool changed;
+    do
+    {
+        changed = false;
+        for (BasicBlock* block = comp->fgLastBB; block != nullptr; block = block->Prev())
+        {
+            BlockFields& info = m_blockFields[block->bbNum];
+            FieldSet     out  = 0;
+            block->VisitRegularSuccs(comp, [&](BasicBlock* succ) {
+                out |= m_blockFields[succ->bbNum].in;
+                return BasicBlockVisit::Continue;
+            });
+            // What a handler needs is live in the whole block.
+            FieldSet handler = HandlerFields(block);
+            FieldSet in      = info.use | (out & ~info.def) | handler;
+            out |= handler;
+            changed |= (in != info.in) || (out != info.out);
+            info.in  = in;
+            info.out = out;
+        }
+    } while (changed);
+}
+
+LocalCoalescer::FieldSet LocalCoalescer::HandlerFields(BasicBlock* block)
+{
+    FieldSet fields = 0;
+    block->VisitEHSuccs(m_compiler, [&](BasicBlock* succ) {
+        fields |= m_blockFields[succ->bbNum].in;
+        return BasicBlockVisit::Continue;
+    });
+    return fields;
+}
+
+//------------------------------------------------------------------------
+// FindConflicts: For each candidate, find the locals that hold another value that is still needed where it is written.
+//
+void LocalCoalescer::FindConflicts()
+{
+    Compiler* comp = m_compiler;
+    m_conflicts    = new (comp, CMK_Codegen) VARSET_TP[comp->lvaTrackedCount];
+    m_members      = new (comp, CMK_Codegen) VARSET_TP[comp->lvaTrackedCount];
+    m_merged       = new (comp, CMK_Codegen) unsigned[comp->lvaTrackedCount];
+    m_home         = new (comp, CMK_Codegen) int[comp->lvaTrackedCount];
+    for (unsigned i = 0; i < comp->lvaTrackedCount; i++)
+    {
+        m_merged[i] = i;
+        m_home[i]   = -1;
+        if (VarSetOps::IsMember(comp, m_candidates, i))
+        {
+            VarSetOps::AssignNoCopy(comp, m_conflicts[i], VarSetOps::MakeEmpty(comp));
+            VarSetOps::AssignNoCopy(comp, m_members[i], VarSetOps::MakeSingleton(comp, i));
+        }
+    }
+
+    // All parameters, and all locals that need a zero, are written at the start of the method.
+    VarSetOps::Assign(comp, m_live, comp->fgFirstBB->bbLiveIn);
+    for (unsigned lclNum = 0; lclNum < comp->info.compArgsCount; lclNum++)
+    {
+        if (comp->lvaGetDesc(lclNum)->lvTracked)
+        {
+            VarSetOps::AddElemD(comp, m_live, comp->lvaGetDesc(lclNum)->lvVarIndex);
+        }
+    }
+    VarSetOps::IntersectionD(comp, m_live, m_candidates);
+    {
+        VarSetOps::Iter iter(comp, m_live);
+        unsigned        varIndex = 0;
+        while (iter.NextElem(&varIndex))
+        {
+            VarSetOps::Assign(comp, m_conflicts[varIndex], m_live);
+            VarSetOps::RemoveElemD(comp, m_conflicts[varIndex], varIndex);
+        }
+    }
+
+    for (const BlockNodes& nodes : m_blocks)
+    {
+        BasicBlock* const block = nodes.block;
+        VarSetOps::Assign(comp, m_live, block->bbLiveOut);
+        VarSetOps::IntersectionD(comp, m_live, m_candidates);
+        FieldSet handlerFields = 0;
+        if (m_withFields)
+        {
+            m_liveFields  = m_blockFields[block->bbNum].out;
+            handlerFields = HandlerFields(block);
+        }
+        for (size_t i = nodes.end; i > nodes.begin; i--)
+        {
+            if (m_nodes[i - 1] != nullptr)
+            {
+                VisitNode(block, m_nodes[i - 1], handlerFields);
+            }
+        }
+    }
+}
+
+// Returns the tracked index of the local, or BAD_VAR_NUM if it takes no part in a copy.
+unsigned LocalCoalescer::Candidate(unsigned lclNum)
+{
+    LclVarDsc* varDsc = m_compiler->lvaGetDesc(lclNum);
+    return (varDsc->lvTracked && VarSetOps::IsMember(m_compiler, m_candidates, varDsc->lvVarIndex)) ? varDsc->lvVarIndex
+                                                                                                    : BAD_VAR_NUM;
+}
+
+void LocalCoalescer::WriteLocal(unsigned varIndex, unsigned sameLocal, int sameField)
+{
+    // The local that has the same value after the write is no conflict.
+    const bool isSameLive = (sameLocal != BAD_VAR_NUM) && VarSetOps::IsMember(m_compiler, m_live, sameLocal);
+    if (isSameLive)
+    {
+        VarSetOps::RemoveElemD(m_compiler, m_live, sameLocal);
+    }
+    VarSetOps::UnionD(m_compiler, m_conflicts[varIndex], m_live);
+    VarSetOps::RemoveElemD(m_compiler, m_conflicts[varIndex], varIndex);
+    if (isSameLive)
+    {
+        VarSetOps::AddElemD(m_compiler, m_live, sameLocal);
+    }
+
+    FieldSet fields = m_liveFields;
+    for (int i = 0; fields != 0; i++, fields >>= 1)
+    {
+        if (((fields & 1) != 0) && (i != sameField))
+        {
+            VarSetOps::AddElemD(m_compiler, m_fields[i].conflicts, varIndex);
+        }
+    }
+}
+
+void LocalCoalescer::EndLife(BasicBlock* block, unsigned varIndex)
+{
+    // A handler can need the value before a write as well as the value after it.
+    if (!block->HasPotentialEHSuccs(m_compiler) || !VarSetOps::IsMember(m_compiler, block->bbLiveIn, varIndex))
+    {
+        VarSetOps::RemoveElemD(m_compiler, m_live, varIndex);
+    }
+}
+
+//------------------------------------------------------------------------
+// VisitNode: Update the sets of live locals and fields from the state after a node to the state before it.
+//
+void LocalCoalescer::VisitNode(BasicBlock* block, GenTree* node, FieldSet handlerFields)
+{
+    Compiler* comp = m_compiler;
+    if (node->OperIs(GT_STORE_LCL_VARS))
+    {
+        // The locals are written one after the other, so they conflict with each other too.
+        GenTreeStoreLclVars* store = node->AsStoreLclVars();
+        for (unsigned i = 0; i < store->gtCount; i++)
+        {
+            unsigned varIndex = Candidate(store->GetDestination(i).LclNum);
+            if (varIndex != BAD_VAR_NUM)
+            {
+                VarSetOps::AddElemD(comp, m_live, varIndex);
+            }
+        }
+        for (unsigned i = 0; i < store->gtCount; i++)
+        {
+            unsigned varIndex = Candidate(store->GetDestination(i).LclNum);
+            if (varIndex != BAD_VAR_NUM)
+            {
+                WriteLocal(varIndex, BAD_VAR_NUM, -1);
+            }
+        }
+        for (unsigned i = 0; i < store->gtCount; i++)
+        {
+            unsigned varIndex = Candidate(store->GetDestination(i).LclNum);
+            if (varIndex != BAD_VAR_NUM)
+            {
+                EndLife(block, varIndex);
+            }
+        }
+        return;
+    }
+
+    // Find out whether the node is a copy.
+    unsigned sameLocal = BAD_VAR_NUM;
+    int      sameField = -1;
+    if (node->OperIsLocalStore() && IsCopy(node->AsLclVarCommon()))
+    {
+        GenTree* data = node->AsLclVarCommon()->Data();
+        if (data->OperIs(GT_LCL_VAR) && (genActualType(data) == genActualType(comp->lvaGetDesc(data->AsLclVar()))))
+        {
+            sameLocal = Candidate(data->AsLclVar()->GetLclNum());
+        }
+        else if (data->OperIs(GT_LCL_FLD) && node->OperIs(GT_STORE_LCL_VAR))
+        {
+            GenTreeLclFld* field = data->AsLclFld();
+            ForEachField(field->GetLclNum(), field->GetLclOffs(), field->GetSize(), [&](int index, bool isFull) {
+                sameField = (isFull && (m_fields[index].size == field->GetSize())) ? index : -1;
+            });
+        }
+    }
+
+    unsigned lclNum;
+    unsigned offset;
+    unsigned size;
+    bool     isWrite;
+    if (m_withFields && StructAccess(node, &lclNum, &offset, &size, &isWrite))
+    {
+        ForEachField(lclNum, offset, size, [&](int index, bool isFull) {
+            FieldSet bit = (FieldSet)1 << index;
+            if (!isWrite)
+            {
+                m_liveFields |= bit;
+                return;
+            }
+            Field&     field      = m_fields[index];
+            const bool isSame     = (sameLocal != BAD_VAR_NUM) && (field.offset == offset) && (field.size == size);
+            const bool isConflict = isSame && VarSetOps::IsMember(comp, field.conflicts, sameLocal);
+            VarSetOps::UnionD(comp, field.conflicts, m_live);
+            if (isSame && !isConflict)
+            {
+                VarSetOps::RemoveElemD(comp, field.conflicts, sameLocal);
+            }
+            if (isFull && ((handlerFields & bit) == 0))
+            {
+                m_liveFields &= ~bit;
+            }
+        });
+    }
+
+    if (node->IsCall())
+    {
+        if (StructAccess(node, &lclNum, &offset, &size, &isWrite) && (Candidate(lclNum) != BAD_VAR_NUM))
+        {
+            WriteLocal(Candidate(lclNum), BAD_VAR_NUM, -1);
+            if ((offset == 0) && (size >= comp->lvaLclValueSize(lclNum).GetExact()))
+            {
+                EndLife(block, Candidate(lclNum));
+            }
+        }
+        return;
+    }
+    if (node->OperIs(GT_LCL_ADDR))
+    {
+        return;
+    }
+    unsigned varIndex = Candidate(node->AsLclVarCommon()->GetLclNum());
+    if (varIndex == BAD_VAR_NUM)
+    {
+        return;
+    }
+    if (!node->OperIsLocalStore())
+    {
+        VarSetOps::AddElemD(comp, m_live, varIndex);
+        return;
+    }
+    WriteLocal(varIndex, node->OperIs(GT_STORE_LCL_VAR) ? sameLocal : BAD_VAR_NUM, sameField);
+    if (node->OperIs(GT_STORE_LCL_VAR) || ((node->gtFlags & GTF_VAR_USEASG) == 0))
+    {
+        EndLife(block, varIndex);
+    }
+}
+
+bool LocalCoalescer::Conflict(unsigned a, unsigned b)
+{
+    return !VarSetOps::IsEmptyIntersection(m_compiler, m_conflicts[a], m_members[b]) ||
+           !VarSetOps::IsEmptyIntersection(m_compiler, m_conflicts[b], m_members[a]);
+}
+
+//------------------------------------------------------------------------
+// Merge: Decide which locals become one.
+//
+bool LocalCoalescer::Merge()
+{
+    Compiler* comp = m_compiler;
+    // The copies that run most often come first.
+    jitstd::sort(m_copies.begin(), m_copies.end(), [](const Copy& a, const Copy& b) {
+        return (a.weight != b.weight) ? (a.weight > b.weight) : (a.order < b.order);
+    });
+
+    bool any = false;
+    for (const Copy& copy : m_copies)
+    {
+        unsigned a = Find(comp->lvaGetDesc(copy.dst)->lvVarIndex);
+        unsigned b;
+        if (m_withFields)
+        {
+            Field& field = m_fields[copy.src];
+            if ((m_home[a] >= 0) || !VarSetOps::IsEmptyIntersection(comp, field.conflicts, m_members[a]))
+            {
+                continue;
+            }
+            if (field.owner == BAD_VAR_NUM)
+            {
+                JITDUMP("V%02u moves to V%02u+%u\n", comp->lvaTrackedIndexToLclNum(a), field.lclNum, field.offset);
+                field.owner = a;
+                m_home[a]   = (int)copy.src;
+                any         = true;
+                continue;
+            }
+            b = field.owner;
+        }
+        else
+        {
+            b = Find(comp->lvaGetDesc(copy.src)->lvVarIndex);
+        }
+        if ((a == b) || Conflict(a, b))
+        {
+            continue;
+        }
+        if (comp->lvaGetDesc(comp->lvaTrackedIndexToLclNum(a))->lvIsParam)
+        {
+            // A parameter has to stay in its place.
+            std::swap(a, b);
+        }
+        JITDUMP("V%02u becomes V%02u\n", comp->lvaTrackedIndexToLclNum(a), comp->lvaTrackedIndexToLclNum(b));
+        m_merged[a] = b;
+        VarSetOps::UnionD(comp, m_conflicts[b], m_conflicts[a]);
+        VarSetOps::UnionD(comp, m_members[b], m_members[a]);
+        any = true;
+    }
+    return any;
+}
+
+//------------------------------------------------------------------------
+// Rewrite: Use the new locals everywhere, and remove the copies that have nothing to do.
+//
+void LocalCoalescer::Rewrite()
+{
+    Compiler* comp = m_compiler;
+    for (unsigned i = 0; i < comp->lvaTrackedCount; i++)
+    {
+        if ((m_merged[i] == i) && (m_home[i] < 0))
+        {
+            VarSetOps::RemoveElemD(comp, m_candidates, i);
+        }
+    }
+
+    for (const BlockNodes& nodes : m_blocks)
+    {
+        BasicBlock* const block = nodes.block;
+        for (size_t i = nodes.begin; i < nodes.end; i++)
+        {
+            GenTree* const node = m_nodes[i];
+            if ((node == nullptr) || node->IsCall())
+            {
+                continue;
+            }
+            if (node->OperIs(GT_STORE_LCL_VARS))
+            {
+                GenTreeStoreLclVars* store = node->AsStoreLclVars();
+                for (unsigned j = 0; j < store->gtCount; j++)
+                {
+                    unsigned varIndex = Candidate(store->GetDestination(j).LclNum);
+                    if (varIndex != BAD_VAR_NUM)
+                    {
+                        store->GetDestination(j).LclNum = comp->lvaTrackedIndexToLclNum(Find(varIndex));
+                    }
+                }
+                continue;
+            }
+            GenTreeLclVarCommon* local    = node->AsLclVarCommon();
+            unsigned             varIndex = Candidate(local->GetLclNum());
+            if (varIndex != BAD_VAR_NUM)
+            {
+                varIndex = Find(varIndex);
+                local->gtFlags &= ~GTF_VAR_DEATH;
+                if (m_home[varIndex] >= 0)
+                {
+                    const Field&   field  = m_fields[m_home[varIndex]];
+                    const unsigned offset = field.offset + local->GetLclOffs();
+                    assert(!local->OperIs(GT_LCL_ADDR));
+                    if (local->OperIs(GT_LCL_VAR, GT_STORE_LCL_VAR))
+                    {
+                        local->SetOper(local->OperIs(GT_LCL_VAR) ? GT_LCL_FLD : GT_STORE_LCL_FLD);
+                        local->AsLclFld()->SetLayout(nullptr);
+                    }
+                    local->AsLclFld()->SetLclOffs(offset);
+                    local->SetLclNum(field.lclNum);
+                    if (local->OperIsLocalStore() &&
+                        (field.size < comp->lvaGetDesc(field.lclNum)->GetLayout()->GetSize()))
+                    {
+                        local->gtFlags |= GTF_VAR_USEASG;
+                    }
+                }
+                else
+                {
+                    local->SetLclNum(comp->lvaTrackedIndexToLclNum(varIndex));
+                }
+            }
+
+            if (local->OperIsLocalStore() && IsCopy(local))
+            {
+                GenTreeLclVarCommon* data = local->Data()->AsLclVarCommon();
+                if ((data->GetLclNum() == local->GetLclNum()) && (data->GetLclOffs() == local->GetLclOffs()) &&
+                    (data->TypeGet() == local->TypeGet()) &&
+                    (data->OperIs(GT_LCL_VAR) == local->OperIs(GT_STORE_LCL_VAR)))
+                {
+                    LIR::AsRange(block).Remove(data);
+                    LIR::AsRange(block).Remove(node);
+                    m_nodes[i - 1] = nullptr;
+                    m_nodes[i]     = nullptr;
+                }
+            }
+        }
+
+        for (VARSET_TP* set : {&block->bbLiveIn, &block->bbLiveOut})
+        {
+            VarSetOps::Assign(comp, m_live, *set);
+            VarSetOps::IntersectionD(comp, m_live, m_candidates);
+            VarSetOps::DiffD(comp, *set, m_live);
+            VarSetOps::Iter iter(comp, m_live);
+            unsigned        varIndex = 0;
+            while (iter.NextElem(&varIndex))
+            {
+                unsigned newIndex = Find(varIndex);
+                if (m_home[newIndex] < 0)
+                {
+                    VarSetOps::AddElemD(comp, *set, newIndex);
+                    continue;
+                }
+                LclVarDsc* parentDesc = comp->lvaGetDesc(m_fields[m_home[newIndex]].lclNum);
+                if (parentDesc->lvTracked)
+                {
+                    VarSetOps::AddElemD(comp, *set, parentDesc->lvVarIndex);
                 }
             }
         }
@@ -4036,6 +4959,7 @@ void InterpCodeGen::CompileMethod(void** methodCodePtr, uint32_t* methodCodeSize
     if (comp->opts.OptimizationEnabled())
     {
         comp->fgLateLiveness();
+        LocalCoalescer(comp).Run();
         m_lclRanges = new (comp, CMK_Codegen) LiveRange[comp->lvaCount + 1];
         m_blockPos  = new (comp, CMK_Codegen) int32_t[comp->fgBBNumMax + 1];
     }
