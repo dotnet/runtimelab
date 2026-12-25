@@ -46,12 +46,20 @@ private:
 
     bool PushInfo(InterpMethodContextFrame *pFrame);
     void FreeFragments(FrameDataFragment *pFrag);
+    void PopLastInfo(InterpMethodContextFrame *pFrame);
 public:
     FrameDataAllocator();
     ~FrameDataAllocator();
 
     void *Alloc(InterpMethodContextFrame *pFrame, size_t size);
-    void PopInfo(InterpMethodContextFrame *pFrame);
+    void PopInfo(InterpMethodContextFrame *pFrame)
+    {
+        // Few methods use localloc
+        if (infosLen > 0)
+        {
+            PopLastInfo(pFrame);
+        }
+    }
 };
 
 #endif

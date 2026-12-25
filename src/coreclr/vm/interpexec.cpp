@@ -904,6 +904,7 @@ InterpThreadContext::InterpThreadContext(Thread *pThread)
     // RuntimeHelpers.EnsureSufficientExecutionStack guarantees
     nativeStackLimit = dac_cast<TADDR>(pThread->GetCachedStackLimit());
     nativeStackReserve = min((size_t)(64 * 1024), (size_t)(dac_cast<TADDR>(pThread->GetCachedStackBase()) - nativeStackLimit) / 4);
+    interruptedHandler = {};
 #ifdef DEBUGGING_SUPPORTED
     m_bypassAddress = NULL;
     m_bypassOpcode = 0;
@@ -1146,34 +1147,61 @@ NOINLINE static void InterpTryActivateDelayedR2RCode(InterpreterFrame* pInterpre
 #define USE_COMPUTED_GOTO 1
 #endif
 
-// The slot of an opcode also holds the position of its handler, see InterpEncodeOpcode, so the dispatch doesn't have to load
-// the address of the handler from a table. GCC can move unlikely handlers to another section, where they are too far away.
-#if USE_COMPUTED_GOTO && defined(HOST_ARM64) && defined(__clang__)
-#define USE_DIRECT_DISPATCH 1
+// Handlers as functions, see interpexechandlers.h. The slot of an opcode also holds the position of its handler, see
+// InterpEncodeOpcode, so the dispatch doesn't have to load the address of the handler from a table.
+#if defined(HOST_ARM64) && defined(__clang__) && !defined(TARGET_WINDOWS)
+#if __has_attribute(preserve_none) && __has_cpp_attribute(clang::musttail)
+#define USE_HANDLER_FUNCTIONS 1
+#endif
 #endif
 
-#if USE_DIRECT_DISPATCH
-static FORCEINLINE const void* GetHandler(const char* firstHandler, uint32_t opcode)
-{
-    // One instruction. The compiler would use a second one for the shift.
-    const void* handler;
-    asm("add %0, %1, %2, lsr %3" : "=r"(handler) : "r"(firstHandler), "r"((uint64_t)opcode), "I"(INTERP_OPCODE_BITS));
-    return handler;
-}
-
-#define INTOP_CASE(x) LABEL_ ## x:
-#define INTOP_DISPATCH(op) opcode = (uint32_t)(op); goto *(void*)GetHandler(firstHandler, opcode)
-#elif USE_COMPUTED_GOTO
+#if !USE_HANDLER_FUNCTIONS
+#if USE_COMPUTED_GOTO
 #define INTOP_CASE(x) LABEL_ ## x:
 #define INTOP_DISPATCH(op) opcode = (uint32_t)(op); goto *s_dispatchTable[opcode]
 #else
 #define INTOP_CASE(x) case x:
 #define INTOP_DISPATCH(op) opcode = (uint32_t)(op); goto SWITCH_OPCODE
-#endif // USE_DIRECT_DISPATCH
+#endif // USE_COMPUTED_GOTO
 #define INTOP_NEXT INTOP_DISPATCH(ip[0])
-#define INTOP_EXIT_FRAME_NO_LOCALLOC goto EXIT_FRAME_IN_LOOP
-#define INTOP_EXIT_FRAME do { pThreadContext->frameDataAllocator.PopInfo(pFrame); INTOP_EXIT_FRAME_NO_LOCALLOC; } while (0)
+#define INTOP_RETURN goto EXIT_FRAME
+#define INTOP_JUMP(offset) do { ip += (offset); INTOP_NEXT; } while (0)
+#define INTOP_LOOP(offset) INTOP_JUMP(offset)
+#define INTOP_POLL() do { if (UNLIKELY(g_TrapReturningThreads)) { pFrame->ip = ip; InterpHandleThreadTrap(); } } while (0)
+#define INTOP_GOTO(label) goto label
+#define INTOP_LABEL(label) label:
+// Adds an InterpMethodContextFrame if pFrame is the last one
+#define INTOP_ENSURE_CHILD_FRAME(handler) \
+    if (UNLIKELY(pFrame->pNext == NULL)) \
+    { \
+        InterpMethodContextFrame* pNewFrame = (InterpMethodContextFrame*)alloca(sizeof(InterpMethodContextFrame)); \
+        AddFrame(pInterpreterFrame, pThreadContext, pFrame, pNewFrame); \
+    }
+#endif // !USE_HANDLER_FUNCTIONS
 
+// Exit the current frame, MAKE CERTAIN not to trigger any GC between here and the return, since the interpreter
+// async resumption logic depends on not triggering a GC here for correctness.
+// A return to a parent interpreter frame continues with the next instruction there, like a call does, instead of leaving
+// the try and re-installing the exception handlers.
+#define INTOP_EXIT_FRAME_NO_LOCALLOC \
+    do \
+    { \
+        InterpMethodContextFrame* pParentFrame = pFrame->pParent; \
+        if (UNLIKELY(pParentFrame == NULL || pParentFrame->ip == NULL)) \
+        { \
+            INTOP_RETURN; \
+        } \
+        pFrame->ip = NULL; \
+        pFrame = pParentFrame; \
+        ip = pFrame->ip; \
+        stack = pFrame->pStack; \
+        pMethod = pFrame->startIp->Method; \
+        _ASSERTE(pMethod->CheckIntegrity()); \
+        pFrame->ip = NULL; \
+        pThreadContext->pStackPointer = stack + pMethod->allocaSize; \
+        INTOP_NEXT; \
+    } while (0)
+#define INTOP_EXIT_FRAME do { pThreadContext->frameDataAllocator.PopInfo(pFrame); INTOP_EXIT_FRAME_NO_LOCALLOC; } while (0)
 
 static OBJECTREF CreateMultiDimArray(MethodTable* arrayClass, int8_t* stack, int32_t dimsOffset, int numArgs)
 {
@@ -1816,45 +1844,27 @@ static MethodDesc* TryGetUnboxedTarget(MethodDesc* pMD, UnboxedThis* pUnboxedThi
     return pTarget;
 }
 
-#if USE_DIRECT_DISPATCH
+#if USE_HANDLER_FUNCTIONS
 static const char* s_firstHandler; // the one with the lowest address
 static int32_t s_opcodeSlots[INTOP_LAST];
 
-static void InitializeOpcodeSlots(const void* const* handlers)
-{
-    const char* first = (const char*)handlers[0];
-    for (int i = 1; i < INTOP_LAST; i++)
-    {
-        first = min(first, (const char*)handlers[i]);
-    }
-    for (int i = 0; i < INTOP_LAST; i++)
-    {
-        size_t position = (const char*)handlers[i] - first;
-        if (position >= ((size_t)1 << (32 - INTERP_OPCODE_BITS)))
-        {
-            EEPOLICY_HANDLE_FATAL_ERROR_WITH_MESSAGE(COR_E_EXECUTIONENGINE, W("The interpreter loop is too large\n"));
-        }
-        s_opcodeSlots[i] = (int32_t)((uint32_t)i | ((uint32_t)position << INTERP_OPCODE_BITS));
-    }
-    s_firstHandler = first;
-}
-#endif // USE_DIRECT_DISPATCH
+static void InitializeOpcodeSlots();
+#endif // USE_HANDLER_FUNCTIONS
 
 void InterpInitialize()
 {
     WRAPPER_NO_CONTRACT;
 
-#if USE_DIRECT_DISPATCH
-    // Only the function itself has access to the addresses of its labels
-    InterpExecMethod(NULL, NULL, NULL, NULL);
-#endif // USE_DIRECT_DISPATCH
+#if USE_HANDLER_FUNCTIONS
+    InitializeOpcodeSlots();
+#endif // USE_HANDLER_FUNCTIONS
 }
 
 int32_t InterpEncodeOpcode(InterpOpcode opcode)
 {
     LIMITED_METHOD_CONTRACT;
 
-#if USE_DIRECT_DISPATCH
+#if USE_HANDLER_FUNCTIONS
     return s_opcodeSlots[opcode];
 #elif defined(_DEBUG)
     // Find code that uses the slot as the opcode
@@ -1868,7 +1878,7 @@ void InterpEncodeOpcodes(InterpByteCodeStart* pCode)
 {
     LIMITED_METHOD_CONTRACT;
 
-#if USE_DIRECT_DISPATCH || defined(_DEBUG)
+#if USE_HANDLER_FUNCTIONS || defined(_DEBUG)
     static const uint8_t s_instructionLengths[] = {
         #define OPDEF(a,b,c,d,e,f) c,
         #include "intops.def"
@@ -1885,50 +1895,141 @@ void InterpEncodeOpcodes(InterpByteCodeStart* pCode)
         ip += (opcode == INTOP_SWITCH) ? 3 + ip[2] : s_instructionLengths[opcode];
     }
     _ASSERTE(ip == end);
-#endif // USE_DIRECT_DISPATCH || _DEBUG
+#endif // USE_HANDLER_FUNCTIONS || _DEBUG
 }
 
-void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFrame *pFrame, InterpThreadContext *pThreadContext, ExceptionClauseArgs *pExceptionClauseArgs)
+static void AddFrame(InterpreterFrame* pInterpreterFrame, InterpThreadContext* pThreadContext, InterpMethodContextFrame* pLastFrame, InterpMethodContextFrame* pNewFrame)
+{
+    WRAPPER_NO_CONTRACT;
+
+    if (pThreadContext->IsNativeStackExhausted(pNewFrame))
+    {
+        HandleInterpreterStackOverflow(pInterpreterFrame);
+        UNREACHABLE();
+    }
+    // We make sure that a new frame can't be seen with invalid ip/next when a stack
+    // overflow is triggered at a location outside of our control.
+    pNewFrame->ip = NULL;
+    pNewFrame->pNext = NULL;
+    pNewFrame->pParent = pLastFrame;
+    CompilerBarrier();
+    pLastFrame->pNext = pNewFrame;
+}
+
+// Unwinds the frames of an InterpExecMethod up to the one that execution resumes in after a catch. Returns NULL if it is not one of them.
+static InterpMethodContextFrame* UnwindToResumeFrame(InterpreterFrame* pInterpreterFrame, InterpThreadContext* pThreadContext, InterpMethodContextFrame* pFrame, TADDR resumeSP, TADDR resumeIP)
 {
     CONTRACTL
     {
-        GC_TRIGGERS;
+        NOTHROW;
+        GC_NOTRIGGER;
         MODE_COOPERATIVE;
     }
     CONTRACTL_END;
 
-#if USE_COMPUTED_GOTO
-    static const void* const s_dispatchTable[] = {
-        #define OPDEF(a,b,c,d,e,f) &&LABEL_ ## a,
-        #include "intops.def"
-        #undef OPDEF
-    };
-    static_assert(sizeof(s_dispatchTable) / sizeof(s_dispatchTable[0]) == INTOP_LAST, "Dispatch table size mismatch");
-#endif // USE_COMPUTED_GOTO
+    _ASSERTE(resumeSP != 0 && resumeIP != 0);
 
-#if USE_DIRECT_DISPATCH
-    if (UNLIKELY(pFrame == NULL))
+    InterpMethodContextFrame* pResumeFrame = (InterpMethodContextFrame*)resumeSP;
+    // Unwind the interpreter stack upto the resume frame
+    while (pFrame != pResumeFrame)
     {
-        InitializeOpcodeSlots(s_dispatchTable);
-        return;
+        if (pFrame == NULL)
+        {
+            // In scenarios when the interpreted code ends up calling other interpreted code through the precode, there are two separate
+            // sequences of interpreted frames without any AOTed/JITted frames in between. In such case, the topmost native frame
+            // the ResumeAfterCatchException is thrown from may not be the one that corresponds to the target interpreted frame.
+            // Thus, we need to rethrow it to let it propagate further.
+            // We don't rethrow the exception here to work around a Windows bug in shadow stack pointer updating,
+            // tracked by (internal) OS issue: https://microsoft.visualstudio.com/OS/_workitems/edit/62622295
+            return NULL;
+        }
+#if defined(TARGET_BROWSER) && defined(PERFTRACING_DISABLE_THREADS)
+        BrowserProfiler_OnMethodLeave(pFrame->startIp->Method->methodHnd);
+#endif
+        pThreadContext->frameDataAllocator.PopInfo(pFrame);
+        pFrame->ip = 0;
+        pFrame = pFrame->pParent;
     }
 
-    const char* firstHandler = s_firstHandler;
-#endif // USE_DIRECT_DISPATCH
+    InterpMethod* pMethod = pFrame->startIp->Method;
+    _ASSERTE(pMethod->CheckIntegrity());
 
-    TADDR resumeSP = 0;
-    TADDR resumeIP = 0;
+    pThreadContext->pStackPointer = pFrame->pStack + pMethod->allocaSize;
 
-#if defined(HOST_AMD64) && defined(HOST_WINDOWS)
-    pInterpreterFrame->SetInterpExecMethodSSP((TADDR)_rdsspq());
-#endif // HOST_AMD64 && HOST_WINDOWS
+    pInterpreterFrame->SetIsFaulting(false);
+    pInterpreterFrame->SetIsPreparingCall(false);
 
-    const int32_t *ip;
-    int8_t *stack;
+    // Record the resume IP in the pFrame so that the exception handling unwinds from there
+    pFrame->ip = (const int32_t*)resumeIP;
+
+    // COMPlusCheckForAbort expects Thread::m_OSContext to describe the place where the execution resumes. It
+    // uses that context to find out whether the thread can be aborted there.
+    pInterpreterFrame->SetContextToInterpMethodContextFrame(GetThread()->m_OSContext);
+    return pFrame;
+}
+
+// Called when the counter of a method reaches zero. Returns the address of the instruction that follows.
+static NOINLINE const int32_t* OnMethodHot(InterpreterFrame* pInterpreterFrame, InterpMethodContextFrame* pFrame, InterpThreadContext* pThreadContext, const int32_t* ip, int32_t weight)
+{
+    WRAPPER_NO_CONTRACT;
+
+    pFrame->ip = ip;
+    InterpMethod* pMethod = pFrame->startIp->Method;
+    if (!InterpreterTieringManager::OnMethodHot(pMethod) || (weight != INTERP_TIER_COUNT_CALL))
+    {
+        return ip;
+    }
+
+    // Nothing but the arguments of the frame is in use yet, so run the new bytecode instead
+    InterpByteCodeStart* pNewCode = pMethod->methodHnd->GetInterpreterCode();
+    if (pNewCode == NULL)
+    {
+        return ip;
+    }
+
+    pFrame->startIp = pNewCode;
+    ip = pNewCode->GetByteCodes();
+    pFrame->ip = ip;
+    int8_t* pFrameEnd = pFrame->pStack + pNewCode->Method->allocaSize;
+    if (UNLIKELY(!pThreadContext->EnsureStack(pFrameEnd)))
+    {
+        HandleInterpreterStackOverflow(pInterpreterFrame);
+        UNREACHABLE();
+    }
+    pThreadContext->pStackPointer = pFrameEnd;
+    return ip;
+}
+
+static FORCEINLINE void ZeroSlots(int8_t* start, int32_t count)
+{
+    LIMITED_METHOD_CONTRACT;
+
+    int64_t* slot = (int64_t*)start;
+    for (; count > 0; count--)
+    {
+        *slot++ = 0;
+#if USE_HANDLER_FUNCTIONS
+        __asm__ volatile("" : "+r"(slot)); // The compiler would call memset, but there are only a few slots
+#endif // USE_HANDLER_FUNCTIONS
+    }
+}
+
+static FORCEINLINE float FloatFromBits(int32_t bits)
+{
+    float value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+// Prepares the frame that InterpExecMethod starts with, and returns the address of the first instruction
+static const int32_t* StartFirstFrame(InterpreterFrame* pInterpreterFrame, InterpMethodContextFrame* pFrame, InterpThreadContext* pThreadContext, ExceptionClauseArgs* pExceptionClauseArgs)
+{
+    WRAPPER_NO_CONTRACT;
 
     InterpMethod *pMethod = pFrame->startIp->Method;
     _ASSERTE(pMethod->CheckIntegrity());
 
+    const int32_t* ip;
     bool isFilter = false;
     if (LIKELY(pExceptionClauseArgs == NULL))
     {
@@ -1950,7 +2051,6 @@ void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFr
     }
 
     pThreadContext->pStackPointer = pFrame->pStack + pMethod->allocaSize;
-    stack = pFrame->pStack;
 
     if (UNLIKELY(isFilter))
     {
@@ -1964,6 +2064,43 @@ void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFr
         // so that GC doesn't pick garbage in variables that were not yet written to.
         memset(pFrame->pStack, 0, pMethod->allocaSize);
     }
+    return ip;
+}
+
+#if USE_HANDLER_FUNCTIONS
+#include "interpexechandlers.h"
+#else
+void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFrame *pFrame, InterpThreadContext *pThreadContext, ExceptionClauseArgs *pExceptionClauseArgs)
+{
+    CONTRACTL
+    {
+        GC_TRIGGERS;
+        MODE_COOPERATIVE;
+    }
+    CONTRACTL_END;
+
+#if USE_COMPUTED_GOTO
+    static const void* const s_dispatchTable[] = {
+        #define OPDEF(a,b,c,d,e,f) &&LABEL_ ## a,
+        #include "intops.def"
+        #undef OPDEF
+    };
+    static_assert(sizeof(s_dispatchTable) / sizeof(s_dispatchTable[0]) == INTOP_LAST, "Dispatch table size mismatch");
+#endif // USE_COMPUTED_GOTO
+
+    TADDR resumeSP = 0;
+    TADDR resumeIP = 0;
+
+#if defined(HOST_AMD64) && defined(HOST_WINDOWS)
+    pInterpreterFrame->SetInterpExecMethodSSP((TADDR)_rdsspq());
+#endif // HOST_AMD64 && HOST_WINDOWS
+
+    const int32_t *ip;
+    int8_t *stack;
+
+    ip = StartFirstFrame(pInterpreterFrame, pFrame, pThreadContext, pExceptionClauseArgs);
+    stack = pFrame->pStack;
+    InterpMethod *pMethod = pFrame->startIp->Method;
 
     // Calls from a frame at or below this address start another InterpExecMethod. It depends on the calling frame only, not on
     // whether that already has a next one: INTOP_CALL_FINALLY can add a frame here too. A P/Invoke method is the exception,
@@ -1994,6 +2131,7 @@ SWITCH_OPCODE:
             switch (InterpGetOpcode(opcode))
             {
 #endif // !USE_COMPUTED_GOTO
+#endif // !USE_HANDLER_FUNCTIONS
 #ifdef DEBUG
                 INTOP_CASE(INTOP_HALT)
                     InterpHalt();
@@ -2004,7 +2142,7 @@ SWITCH_OPCODE:
                 INTOP_CASE(INTOP_BREAKPOINT)
                 {
                     pFrame->ip = ip;
-                    LOG((LF_CORDB, LL_INFO10000, "InterpExecMethod: Hit breakpoint at IP %p\n", ip));
+                    LOG((LF_CORDB, LL_INFO10000, "InterpExecMethod: Hit breakpoint at IP %p\n", (const int32_t*)ip));
                     InterpBreakpoint(ip, pFrame, stack, pInterpreterFrame);
 
                     int32_t bypassOpcode = 0;
@@ -2012,13 +2150,13 @@ SWITCH_OPCODE:
                     // After debugger callback, check if bypass was set on the thread context
                     if (pThreadContext->HasBypass(ip, &bypassOpcode))
                     {
-                        LOG((LF_CORDB, LL_INFO10000, "InterpExecMethod: Post-callback bypass at IP %p with opcode 0x%x\n", ip, bypassOpcode));
+                        LOG((LF_CORDB, LL_INFO10000, "InterpExecMethod: Post-callback bypass at IP %p with opcode 0x%x\n", (const int32_t*)ip, bypassOpcode));
                         pThreadContext->ClearBypass();
                         INTOP_DISPATCH(bypassOpcode);
                     }
 
                     // No bypass
-                    LOG((LF_CORDB, LL_INFO10000, "InterpExecMethod: No bypass after callback at IP %p - staying on breakpoint\n", ip));
+                    LOG((LF_CORDB, LL_INFO10000, "InterpExecMethod: No bypass after callback at IP %p - staying on breakpoint\n", (const int32_t*)ip));
                     INTOP_NEXT;
                 }
                 INTOP_CASE(INTOP_DEBUG_METHOD_ENTER)
@@ -2059,25 +2197,8 @@ SWITCH_OPCODE:
                     ip += 2;
                     if (UNLIKELY(left <= 0))
                     {
-                        pFrame->ip = ip;
-                        if (InterpreterTieringManager::OnMethodHot(pMethod) && (weight == INTERP_TIER_COUNT_CALL))
-                        {
-                            // Nothing but the arguments of the frame is in use yet, so run the new bytecode instead
-                            InterpByteCodeStart* pNewCode = pMethod->methodHnd->GetInterpreterCode();
-                            if (pNewCode != NULL)
-                            {
-                                pFrame->startIp = pNewCode;
-                                ip = pNewCode->GetByteCodes();
-                                pFrame->ip = ip;
-                                pMethod = pNewCode->Method;
-                                if (UNLIKELY(!pThreadContext->EnsureStack(stack + pMethod->allocaSize)))
-                                {
-                                    HandleInterpreterStackOverflow(pInterpreterFrame);
-                                    UNREACHABLE();
-                                }
-                                pThreadContext->pStackPointer = stack + pMethod->allocaSize;
-                            }
-                        }
+                        ip = OnMethodHot(pInterpreterFrame, pFrame, pThreadContext, ip, weight);
+                        pMethod = pFrame->startIp->Method;
                     }
                     INTOP_NEXT;
                 }
@@ -2619,9 +2740,8 @@ SWITCH_OPCODE:
 
 #define BR_UNOP(datatype, op)           \
     if (LOCAL_VAR(ip[1], datatype) op)  \
-        ip += ip[2];                    \
-    else \
-        ip += 3;
+        INTOP_JUMP(ip[2]);              \
+    ip += 3;
 
                 INTOP_CASE(INTOP_BRFALSE_I4)
                     BR_UNOP(int32_t, == 0);
@@ -2639,9 +2759,8 @@ SWITCH_OPCODE:
 
 #define BR_BINOP_COND(cond) \
     if (cond)               \
-        ip += ip[3];        \
-    else                    \
-        ip += 4;
+        INTOP_JUMP(ip[3]);  \
+    ip += 4;
 
 #define BR_BINOP(datatype, op) \
     BR_BINOP_COND(LOCAL_VAR(ip[1], datatype) op LOCAL_VAR(ip[2], datatype))
@@ -3436,7 +3555,7 @@ SWITCH_OPCODE:
 
                         targetMethod = pILTargetMethod;
                         ip += 4;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     _ASSERTE(helperFtn != NULL);
@@ -3465,7 +3584,7 @@ SWITCH_OPCODE:
                         LOCAL_VAR(callArgsOffset, void*) = helperArg;
                         targetMethod = pILTargetMethod;
                         ip += 4;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     _ASSERTE(helperFtn != NULL);
@@ -3519,7 +3638,7 @@ SWITCH_OPCODE:
 
                         targetMethod = pILTargetMethod;
                         ip += 5;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     _ASSERTE(helperFtn != NULL);
@@ -3548,7 +3667,7 @@ SWITCH_OPCODE:
 
                         targetMethod = pILTargetMethod;
                         ip += 5;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     _ASSERTE(helperFtn != NULL);
@@ -3579,7 +3698,7 @@ SWITCH_OPCODE:
 
                         targetMethod = pILTargetMethod;
                         ip += 5;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     _ASSERTE(helperFtn != NULL);
@@ -3610,7 +3729,7 @@ SWITCH_OPCODE:
 
                         targetMethod = pILTargetMethod;
                         ip += 6;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     _ASSERTE(helperFtn != NULL);
@@ -3641,7 +3760,7 @@ SWITCH_OPCODE:
 
                         targetMethod = pILTargetMethod;
                         ip += 6;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     _ASSERTE(helperFtn != NULL);
@@ -3670,7 +3789,7 @@ SWITCH_OPCODE:
 
                         targetMethod = pILTargetMethod;
                         ip += 5;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     int32_t resultVar = ip[1];
@@ -3702,7 +3821,7 @@ SWITCH_OPCODE:
 
                         targetMethod = pILTargetMethod;
                         ip += 6;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     _ASSERTE(helperFtn != NULL);
@@ -3732,7 +3851,7 @@ SWITCH_OPCODE:
 
                         targetMethod = pILTargetMethod;
                         ip += 5;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     _ASSERTE(helperFtn != NULL);
@@ -3760,7 +3879,7 @@ SWITCH_OPCODE:
 
                         targetMethod = pILTargetMethod;
                         ip += 4;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     _ASSERTE(helperFtn != NULL);
@@ -3786,7 +3905,7 @@ SWITCH_OPCODE:
 
                         targetMethod = pILTargetMethod;
                         ip += 4;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     _ASSERTE(helperFtn != NULL);
@@ -3815,7 +3934,7 @@ SWITCH_OPCODE:
 
                         targetMethod = pILTargetMethod;
                         ip += 5;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     _ASSERTE(helperFtn != NULL);
@@ -3827,10 +3946,10 @@ SWITCH_OPCODE:
 
                 INTOP_CASE(INTOP_CALLVIRT_TAIL)
                     frameNeedsTailcallUpdate = true;
-                    goto CALLVIRT_OR_TAIL;
+                    INTOP_GOTO(CALLVIRT_OR_TAIL);
                 INTOP_CASE(INTOP_CALLVIRT)
                     frameNeedsTailcallUpdate = false;
-CALLVIRT_OR_TAIL:
+INTOP_LABEL(CALLVIRT_OR_TAIL)
                 {
                     pFrame->ip = ip;
                     returnOffset = ip[1];
@@ -3888,15 +4007,15 @@ CALLVIRT_OR_TAIL:
                     }
 
                     ip += 5;
-                    goto CALL_OR_TAILCALL_INTERP_METHOD;
+                    INTOP_GOTO(CALL_OR_TAILCALL_INTERP_METHOD);
                 }
 
                 INTOP_CASE(INTOP_CALLI_TAIL)
                     frameNeedsTailcallUpdate = true;
-                    goto CALLI_OR_TAIL;
+                    INTOP_GOTO(CALLI_OR_TAIL);
                 INTOP_CASE(INTOP_CALLI)
                     frameNeedsTailcallUpdate = false;
-CALLI_OR_TAIL:
+INTOP_LABEL(CALLI_OR_TAIL)
                 {
                     returnOffset = ip[1];
                     int8_t* returnValueAddress = LOCAL_VAR_ADDR(returnOffset, int8_t);
@@ -3941,7 +4060,7 @@ CALLI_OR_TAIL:
                         Object *pThisObj = *(Object**)callArgsAddress;
                         NULL_CHECK(pThisObj);
                         targetMethod = ResolveOpenVirtualDelegateTarget(delegateObj, pThisObj);
-                        goto CALL_OR_TAILCALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_OR_TAILCALL_INTERP_METHOD);
                     }
 #endif // FEATURE_CACHED_INTERFACE_DISPATCH
 #ifndef FEATURE_PORTABLE_ENTRYPOINTS
@@ -3950,13 +4069,13 @@ CALLI_OR_TAIL:
 // remembers its results, but does not recognize every entry point.
                     else if (frameNeedsTailcallUpdate && (targetMethod = NonVirtualEntry2MethodDesc(calliFunctionPointer)) != NULL && !targetMethod->IsPInvoke())
                     {
-                        goto CALL_OR_TAILCALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_OR_TAILCALL_INTERP_METHOD);
                     }
                     // INTOP_CALL_PINVOKE makes the native function the target of the method's call stub, so the stub can't
                     // be used for calls that need a GC transition.
                     else if ((targetMethod = EntryPointToMethodDesc(calliFunctionPointer)) != NULL && !targetMethod->IsPInvoke())
                     {
-                        goto CALL_OR_TAILCALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_OR_TAILCALL_INTERP_METHOD);
                     }
 #endif // !FEATURE_PORTABLE_ENTRYPOINTS
                     else
@@ -3971,7 +4090,7 @@ CALLI_OR_TAIL:
                         // for correctness for Newobj allocator helpers where the MethodDesc does not
                         // represent the actual entrypoint.
                         if (PortableEntryPoint::PrefersInterpreterEntryPoint(calliFunctionPointer) || !PortableEntryPoint::HasNativeEntryPoint(calliFunctionPointer))
-                            goto CALL_OR_TAILCALL_INTERP_METHOD;
+                            INTOP_GOTO(CALL_OR_TAILCALL_INTERP_METHOD);
 
                         cookie = targetMethod->GetCalliCookie();
                         if (cookie == NULL)
@@ -4029,10 +4148,10 @@ CALLI_OR_TAIL:
 
                 INTOP_CASE(INTOP_CALLDELEGATE_TAIL)
                     frameNeedsTailcallUpdate = true;
-                    goto CALLDELEGATE_OR_TAIL;
+                    INTOP_GOTO(CALLDELEGATE_OR_TAIL);
                 INTOP_CASE(INTOP_CALLDELEGATE)
                     frameNeedsTailcallUpdate = false;
-CALLDELEGATE_OR_TAIL:
+INTOP_LABEL(CALLDELEGATE_OR_TAIL)
                 {
                     pFrame->ip = ip;
                     returnOffset = ip[1];
@@ -4097,71 +4216,23 @@ CALLDELEGATE_OR_TAIL:
                         }
                         if (targetIp != NULL)
                         {
-                            pFrame->ip = ip;
-                            InterpMethod* pTargetMethod = targetIp->Method;
-                            if (frameNeedsTailcallUpdate)
-                            {
-                                ShiftDelegateCallArgs(stack, callArgsOffset, sizeOfArgsUpto16ByteAlignment, pTargetMethod->argsSize);
-                                UpdateFrameForTailCall(pFrame, targetIp, LOCAL_VAR_ADDR(callArgsOffset, int8_t));
-                            }
-                            else
-                            {
-                                if (UNLIKELY((TADDR)pFrame <= frameListEnd) && !targetMethod->IsPInvoke())
-                                {
+                            // Nothing triggers a GC between ShiftDelegateCallArgs and the call, because the code is ready. The
+                            // arguments are not reported to the GC once they are shifted.
 #ifndef TARGET_WASMARCH
-                                    // The arguments are not reported to the GC once they are shifted
-                                    if (targetMethod->GetCalliCookie() == NULL)
-                                    {
-                                        InvokeManagedMethodHelper(targetMethod, (PCODE)NULL);
-                                    }
-#endif // !TARGET_WASMARCH
-                                    ShiftDelegateCallArgs(stack, callArgsOffset, sizeOfArgsUpto16ByteAlignment, pTargetMethod->argsSize);
-                                    InvokeManagedMethod(targetMethod, LOCAL_VAR_ADDR(callArgsOffset, int8_t), returnValueAddress, (PCODE)NULL, pInterpreterFrame->GetContinuationPtr());
-                                    INTOP_NEXT;
-                                }
-
-                                ShiftDelegateCallArgs(stack, callArgsOffset, sizeOfArgsUpto16ByteAlignment, pTargetMethod->argsSize);
-
-                                // Allocate child frame.
-                                InterpMethodContextFrame *pChildFrame = pFrame->pNext;
-                                if (!pChildFrame)
-                                {
-                                    pChildFrame = (InterpMethodContextFrame*)alloca(sizeof(InterpMethodContextFrame));
-                                    if (pThreadContext->IsNativeStackExhausted(pChildFrame))
-                                    {
-                                        HandleInterpreterStackOverflow(pInterpreterFrame);
-                                        UNREACHABLE();
-                                    }
-                                    // We make sure that a new frame can't be seen with invalid ip/next when a stack
-                                    // overflow is triggered at a location outside of our control.
-                                    pChildFrame->ip = NULL;
-                                    pChildFrame->pNext = NULL;
-                                    CompilerBarrier();
-                                    pFrame->pNext = pChildFrame;
-                                }
-                                pChildFrame->ReInit(pFrame, targetIp, returnValueAddress, LOCAL_VAR_ADDR(callArgsOffset, int8_t));
-                                pFrame = pChildFrame;
-                            }
-                            // Set execution state for the new frame
-                            pMethod = pFrame->startIp->Method;
-                            _ASSERTE(pMethod->CheckIntegrity());
-                            stack = pFrame->pStack;
-                            ip = pFrame->startIp->GetByteCodes();
-
-                            if (UNLIKELY(!pThreadContext->EnsureStack(stack + pMethod->allocaSize)))
+                            if (UNLIKELY((TADDR)pFrame <= frameListEnd) && (targetMethod->GetCalliCookie() == NULL))
                             {
                                 pFrame->ip = ip;
-                                HandleInterpreterStackOverflow(pInterpreterFrame);
-                                UNREACHABLE();
+                                InvokeManagedMethodHelper(targetMethod, (PCODE)NULL);
                             }
-                            pThreadContext->pStackPointer = stack + pMethod->allocaSize;
-                            INTOP_NEXT;
+#endif // !TARGET_WASMARCH
+                            ShiftDelegateCallArgs(stack, callArgsOffset, sizeOfArgsUpto16ByteAlignment, targetIp->Method->argsSize);
+                            INTOP_GOTO(CALL_OR_TAILCALL_INTERP_METHOD);
                         }
                         else if (isOpenVirtual)
                         {
                             ShiftDelegateCallArgs(stack, callArgsOffset, sizeOfArgsUpto16ByteAlignment, targetArgsSize);
 
-                            goto CALL_OR_TAILCALL_INTERP_METHOD;
+                            INTOP_GOTO(CALL_OR_TAILCALL_INTERP_METHOD);
                         }
                     }
                     else
@@ -4179,7 +4250,7 @@ CALLDELEGATE_OR_TAIL:
                         // In this case targetMethod holds a pointer to the MethodDesc that will be called by using targetMethodObj as
                         // the this pointer. This may be the final method (in the case of instance method delegates), or it may be a
                         // shuffle thunk, or multicast invoke method.
-                        goto CALL_OR_TAILCALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_OR_TAILCALL_INTERP_METHOD);
                     }
 
                     // targetMethod holds a pointer to the Invoke method of the delegate, not the final actual target.
@@ -4232,7 +4303,7 @@ CALLDELEGATE_OR_TAIL:
                     callArgsOffset = ip[2];
                     methodSlot = ip[3];
                     ip += 4;
-                    goto CALL_INTERP_SLOT;
+                    INTOP_GOTO(CALL_INTERP_SLOT);
                 }
                 INTOP_CASE(INTOP_CALL_TAIL)
                     returnOffset = ip[1];
@@ -4240,22 +4311,24 @@ CALLDELEGATE_OR_TAIL:
                     targetMethod = (MethodDesc*)pMethod->pDataItems[ip[3]];
                     ip += 4;
                     frameNeedsTailcallUpdate = true;
-                    goto CALL_OR_TAILCALL_INTERP_METHOD;
+                    INTOP_GOTO(CALL_OR_TAILCALL_INTERP_METHOD);
                 INTOP_CASE(INTOP_CALL_NULLCHECK)
                     // Check the target this pointer in the call for null
                     NULL_CHECK(LOCAL_VAR(ip[2], void*));
-                {
                     returnOffset = ip[1];
                     callArgsOffset = ip[2];
                     methodSlot = ip[3];
-
                     ip += 4;
+#if !USE_HANDLER_FUNCTIONS
 CALL_INTERP_SLOT:
+#endif
                     targetMethod = (MethodDesc*)pMethod->pDataItems[methodSlot];
+#if !USE_HANDLER_FUNCTIONS
 CALL_INTERP_METHOD:
+#endif
                     frameNeedsTailcallUpdate = false;
-CALL_OR_TAILCALL_INTERP_METHOD:
-
+INTOP_LABEL(CALL_OR_TAILCALL_INTERP_METHOD)
+                {
                     int8_t* callArgsAddress = LOCAL_VAR_ADDR(callArgsOffset, int8_t);
                     int8_t* returnValueAddress = LOCAL_VAR_ADDR(returnOffset, int8_t);
                     // Save current execution state for when we return from called method
@@ -4292,22 +4365,8 @@ CALL_OR_TAILCALL_INTERP_METHOD:
 
                         // Allocate child frame.
                         {
+                            INTOP_ENSURE_CHILD_FRAME(CallMethod);
                             InterpMethodContextFrame *pChildFrame = pFrame->pNext;
-                            if (UNLIKELY(!pChildFrame))
-                            {
-                                pChildFrame = (InterpMethodContextFrame*)alloca(sizeof(InterpMethodContextFrame));
-                                if (pThreadContext->IsNativeStackExhausted(pChildFrame))
-                                {
-                                    HandleInterpreterStackOverflow(pInterpreterFrame);
-                                    UNREACHABLE();
-                                }
-                                // We make sure that a new frame can't be seen with invalid ip/next when a stack
-                                // overflow is triggered at a location outside of our control.
-                                pChildFrame->ip = NULL;
-                                pChildFrame->pNext = NULL;
-                                CompilerBarrier();
-                                pFrame->pNext = pChildFrame;
-                            }
                             pChildFrame->ReInit(pFrame, targetIp, returnValueAddress, callArgsAddress);
                             pFrame = pChildFrame;
                         }
@@ -4346,7 +4405,7 @@ CALL_OR_TAILCALL_INTERP_METHOD:
                     SET_LOCAL_VAR_OBJREF(callArgsOffset, objRef);
                     ip += 6;
 
-                    goto CALL_INTERP_SLOT;
+                    INTOP_GOTO(CALL_INTERP_SLOT);
                 }
                 INTOP_CASE(INTOP_NEWOBJ)
                 {
@@ -4363,7 +4422,7 @@ CALL_OR_TAILCALL_INTERP_METHOD:
                     SET_LOCAL_VAR_OBJREF(callArgsOffset, objRef);
                     ip += 5;
 
-                    goto CALL_INTERP_SLOT;
+                    INTOP_GOTO(CALL_INTERP_SLOT);
                 }
                 INTOP_CASE(INTOP_NEWMDARR)
                 {
@@ -4397,7 +4456,7 @@ CALL_OR_TAILCALL_INTERP_METHOD:
                     LOCAL_VAR(callArgsOffset, void*) = vtThis;
 
                     ip += 5;
-                    goto CALL_INTERP_SLOT;
+                    INTOP_GOTO(CALL_INTERP_SLOT);
                 }
                 INTOP_CASE(INTOP_ZEROBLK_IMM)
                 {
@@ -4507,7 +4566,7 @@ CALL_OR_TAILCALL_INTERP_METHOD:
                         targetMethod = pILTargetMethod;
                         ip += 5;
 
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     // private static ref byte Unbox(MethodTable* toTypeHnd, object obj)
@@ -4551,7 +4610,7 @@ CALL_OR_TAILCALL_INTERP_METHOD:
                         targetMethod = pILTargetMethod;
                         ip += 6;
 
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     // private static ref byte Unbox(MethodTable* toTypeHnd, object obj)
@@ -5183,22 +5242,8 @@ do                                                                      \
 
                     // Allocate child frame.
                     {
+                        INTOP_ENSURE_CHILD_FRAME(Handler_INTOP_CALL_FINALLY);
                         InterpMethodContextFrame *pChildFrame = pFrame->pNext;
-                        if (!pChildFrame)
-                        {
-                            pChildFrame = (InterpMethodContextFrame*)alloca(sizeof(InterpMethodContextFrame));
-                            if (pThreadContext->IsNativeStackExhausted(pChildFrame))
-                            {
-                                HandleInterpreterStackOverflow(pInterpreterFrame);
-                                UNREACHABLE();
-                            }
-                            // We make sure that a new frame can't be seen with invalid ip/next when a stack
-                            // overflow is triggered at a location outside of our control.
-                            pChildFrame->ip = NULL;
-                            pChildFrame->pNext = NULL;
-                            CompilerBarrier();
-                            pFrame->pNext = pChildFrame;
-                        }
                         // Set the frame to the same values as the caller frame.
                         pChildFrame->ReInit(pFrame, pFrame->startIp, pFrame->pRetVal, pFrame->pStack);
                         pFrame = pChildFrame;
@@ -5221,10 +5266,10 @@ do                                                                      \
 
                 INTOP_CASE(INTOP_HANDLE_CONTINUATION_GENERIC)
                     isGenericContinuation = true;
-                    goto HANDLE_CONTINUATION;
+                    INTOP_GOTO(HANDLE_CONTINUATION);
                 INTOP_CASE(INTOP_HANDLE_CONTINUATION)
                     isGenericContinuation = false;
-HANDLE_CONTINUATION:
+INTOP_LABEL(HANDLE_CONTINUATION)
                 {
                     pFrame->ip = ip;
                     int32_t helperOffset = isGenericContinuation ? 4 : 3;
@@ -5279,7 +5324,7 @@ HANDLE_CONTINUATION:
                         pInterpreterFrame->SetContinuation(NULL);
                         targetMethod = pILTargetMethod;
                         ip += ipAdjust;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
 
                     OBJECTREF chainedContinuation = pInterpreterFrame->GetContinuation();
@@ -5357,7 +5402,7 @@ HANDLE_CONTINUATION:
                         LOCAL_VAR(callArgsOffset + INTERP_STACK_SLOT_SIZE, int32_t*) = flagsAddress;
                         targetMethod = captureSyncContextMethod;
                         ip += 4;
-                        goto CALL_INTERP_METHOD;
+                        INTOP_GOTO(CALL_INTERP_METHOD);
                     }
                     else
                     {
@@ -5395,7 +5440,7 @@ HANDLE_CONTINUATION:
                     SET_LOCAL_VAR_OBJREF(callArgsOffset + INTERP_STACK_SLOT_SIZE * 2, syncContext);
                     targetMethod = restoreContextsMethod;
                     ip += 6;
-                    goto CALL_INTERP_METHOD;
+                    INTOP_GOTO(CALL_INTERP_METHOD);
                 }
 
                 INTOP_CASE(INTOP_GET_CONTINUATION)
@@ -5561,42 +5606,122 @@ HANDLE_CONTINUATION:
                     ip += 3;
                     INTOP_NEXT;
                 }
-                // Exit the current frame, MAKE CERTAIN not to trigger any GC between here and the return, since the interpreter
-                // async resumption logic depends on not triggering a GC here for correctness.
-                // A return to a parent interpreter frame stays in the dispatch loop, like a call does, instead of leaving
-                // the try and re-installing the exception handlers via MAIN_LOOP.
-EXIT_FRAME_IN_LOOP:
-                if (LIKELY(pFrame->pParent && pFrame->pParent->ip))
-                {
-                    pFrame->ip = NULL;
-                    pFrame = pFrame->pParent;
-                    ip = pFrame->ip;
-                    stack = pFrame->pStack;
-                    pMethod = pFrame->startIp->Method;
-                    _ASSERTE(pMethod->CheckIntegrity());
-                    pFrame->ip = NULL;
-
-                    pThreadContext->pStackPointer = pFrame->pStack + pMethod->allocaSize;
-                    INTOP_NEXT;
-                }
-                goto EXIT_FRAME;
 
                 // Opcodes that only the optimizing compiler emits
 #include "interpexecjops.inl"
 
-#if USE_COMPUTED_GOTO
-                // Labels for IR-only opcodes that are never emitted.
-                // The dispatch table needs valid labels for all enum values.
-                INTOP_CASE(INTOP_INVALID)
-                INTOP_CASE(INTOP_DEF)
-                INTOP_CASE(INTOP_MOV_SRC_OFF)
-                INTOP_CASE(INTOP_LDIND_THIS_OFFSET)
-                    EEPOLICY_HANDLE_FATAL_ERROR_WITH_MESSAGE(COR_E_EXECUTIONENGINE, W("Unimplemented or invalid interpreter opcode\n"));
+#if USE_COMPUTED_GOTO || USE_HANDLER_FUNCTIONS
+                // IR-only opcodes that are never emitted. The dispatch table needs handlers for all enum values.
+#define INVALID_OPCODE(op) \
+                INTOP_CASE(op) \
+                    EEPOLICY_HANDLE_FATAL_ERROR_WITH_MESSAGE(COR_E_EXECUTIONENGINE, W("Unimplemented or invalid interpreter opcode\n")); \
                     INTOP_NEXT;
+                INVALID_OPCODE(INTOP_INVALID)
+                INVALID_OPCODE(INTOP_DEF)
+                INVALID_OPCODE(INTOP_MOV_SRC_OFF)
+                INVALID_OPCODE(INTOP_LDIND_THIS_OFFSET)
+#undef INVALID_OPCODE
 #else
                 default:
                     EEPOLICY_HANDLE_FATAL_ERROR_WITH_MESSAGE(COR_E_EXECUTIONENGINE, W("Unimplemented or invalid interpreter opcode\n"));
                     INTOP_NEXT;
+#endif // USE_COMPUTED_GOTO || USE_HANDLER_FUNCTIONS
+#if USE_HANDLER_FUNCTIONS
+}
+
+static void InitializeOpcodeSlots()
+{
+    static Handler* const handlers[] = {
+        #define OPDEF(a,b,c,d,e,f) &Handler_ ## a,
+        #include "intops.def"
+        #undef OPDEF
+    };
+    static_assert(ARRAY_SIZE(handlers) == INTOP_LAST, "Handler table size mismatch");
+
+    const char* first = (const char*)handlers[0];
+    for (int i = 1; i < INTOP_LAST; i++)
+    {
+        first = min(first, (const char*)handlers[i]);
+    }
+    for (int i = 0; i < INTOP_LAST; i++)
+    {
+        size_t position = (const char*)handlers[i] - first;
+        // The limit is 1 MB. All handlers together take about 100 KB, and a linker keeps the code of a file together.
+        if (position >= ((size_t)1 << (32 - INTERP_OPCODE_BITS)))
+        {
+            EEPOLICY_HANDLE_FATAL_ERROR_WITH_MESSAGE(COR_E_EXECUTIONENGINE, W("The handlers of the interpreter are too far apart\n"));
+        }
+        s_opcodeSlots[i] = (int32_t)((uint32_t)i | ((uint32_t)position << INTERP_OPCODE_BITS));
+    }
+    s_firstHandler = first;
+}
+
+void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFrame *pFirstFrame, InterpThreadContext *pThreadContext, ExceptionClauseArgs *pExceptionClauseArgs)
+{
+    CONTRACTL
+    {
+        GC_TRIGGERS;
+        MODE_COOPERATIVE;
+    }
+    CONTRACTL_END;
+
+    TADDR resumeSP = 0;
+    TADDR resumeIP = 0;
+
+    pInterpreterFrame->SetExceptionClauseArgs(pExceptionClauseArgs);
+    const int32_t* ip = StartFirstFrame(pInterpreterFrame, pFirstFrame, pThreadContext, pExceptionClauseArgs);
+    InterpMethodContextFrame* pFrame = pFirstFrame;
+
+MAIN_LOOP:
+    try
+    {
+        INSTALL_MANAGED_EXCEPTION_DISPATCHER;
+        INSTALL_UNWIND_AND_CONTINUE_HANDLER;
+
+        const char* firstHandler = s_firstHandler;
+        const int32_t* loopStart = NULL;
+        uint64_t words1 = ReadBytecodeWords(ip);
+        uint64_t words2 = ReadBytecodeWords(ip + 2);
+        Handler* pHandler = (Handler*)(firstHandler + ((uint32_t)words1 >> INTERP_OPCODE_BITS));
+        while (true)
+        {
+            int8_t* stack = pFrame->pStack;
+            InterpMethod* pMethod = pFrame->startIp->Method;
+            pHandler(HANDLER_ARGUMENTS);
+
+            if (LIKELY(pThreadContext->interruptedHandler.pHandler == NULL))
+            {
+                // The method of the first frame has returned. MAKE CERTAIN not to trigger any GC between here and the return.
+                return;
+            }
+
+            // The handler needs another frame. The frames have to be here, because they are still in use after a catch.
+            pHandler = (Handler*)pThreadContext->interruptedHandler.pHandler;
+            pThreadContext->interruptedHandler.pHandler = NULL;
+            ip = pThreadContext->interruptedHandler.ip;
+            pFrame = pThreadContext->interruptedHandler.pFrame;
+            words1 = pThreadContext->interruptedHandler.words1;
+            words2 = pThreadContext->interruptedHandler.words2;
+            AddFrame(pInterpreterFrame, pThreadContext, pFrame, (InterpMethodContextFrame*)alloca(sizeof(InterpMethodContextFrame)));
+        }
+        UNREACHABLE();
+        UNINSTALL_UNWIND_AND_CONTINUE_HANDLER;
+        UNINSTALL_MANAGED_EXCEPTION_DISPATCHER;
+    }
+    catch (const ResumeAfterCatchException& ex)
+    {
+        ex.GetResumeContext(&resumeSP, &resumeIP);
+    }
+
+    // The handlers know which frame was the topmost one, but this function doesn't. Start with the last one of the list.
+    pFrame = pFirstFrame;
+    while (pFrame->pNext != NULL)
+    {
+        pFrame = pFrame->pNext;
+    }
+
+#else // USE_HANDLER_FUNCTIONS
+#if !USE_COMPUTED_GOTO
             }
 #endif // !USE_COMPUTED_GOTO
         }
@@ -5608,56 +5733,26 @@ EXIT_FRAME_IN_LOOP:
     {
         ex.GetResumeContext(&resumeSP, &resumeIP);
     }
+#endif // USE_HANDLER_FUNCTIONS
 
 RESUME_AFTER_CATCH:
     {
         GCX_COOP_NO_DTOR();
-        _ASSERTE(resumeSP != 0 && resumeIP != 0);
-
-        InterpMethodContextFrame* pResumeFrame = (InterpMethodContextFrame*)resumeSP;
-        // Unwind the interpreter stack upto the resume frame
-        while (pFrame != pResumeFrame)
+        pFrame = UnwindToResumeFrame(pInterpreterFrame, pThreadContext, pFrame, resumeSP, resumeIP);
+        if (pFrame == NULL)
         {
-            if (pFrame == NULL)
-            {
-                // In scenarios when the interpreted code ends up calling other interpreted code through the precode, there are two separate
-                // sequences of interpreted frames without any AOTed/JITted frames in between. In such case, the topmost native frame
-                // the ResumeAfterCatchException is thrown from may not be the one that corresponds to the target interpreted frame.
-                // Thus, we need to rethrow it to let it propagate further.
-                // We don't rethrow the exception here to work around a Windows bug in shadow stack pointer updating,
-                // tracked by (internal) OS issue: https://microsoft.visualstudio.com/OS/_workitems/edit/62622295
-                goto RETHROW_RESUME_AFTER_CATCH;
-            }
-#if defined(TARGET_BROWSER) && defined(PERFTRACING_DISABLE_THREADS)
-            BrowserProfiler_OnMethodLeave(pFrame->startIp->Method->methodHnd);
-#endif
-            pThreadContext->frameDataAllocator.PopInfo(pFrame);
-            pFrame->ip = 0;
-            pFrame = pFrame->pParent;
+            goto RETHROW_RESUME_AFTER_CATCH;
         }
 
         // Set the current interpreter context to the resume one and continue execution from there
         ip = (int32_t*)resumeIP;
-
+#if !USE_HANDLER_FUNCTIONS
         stack = pFrame->pStack;
         pMethod = pFrame->startIp->Method;
-        _ASSERTE(pMethod->CheckIntegrity());
-
-        pThreadContext->pStackPointer = pFrame->pStack + pMethod->allocaSize;
-
-        pInterpreterFrame->SetIsFaulting(false);
-        pInterpreterFrame->SetIsPreparingCall(false);
+#endif // !USE_HANDLER_FUNCTIONS
 
         // If the thread is being aborted, the abort has to be raised again now that the catch handler is done, like
         // EECodeManager::ResumeAfterCatch does for compiled code.
-
-        // Record the resume IP in the pFrame so that the exception handling unwinds from there
-        pFrame->ip = ip;
-
-        // COMPlusCheckForAbort expects Thread::m_OSContext to describe the place where the execution resumes. It
-        // uses that context to find out whether the thread can be aborted there.
-        pInterpreterFrame->SetContextToInterpMethodContextFrame(GetThread()->m_OSContext);
-
         if (COMPlusCheckForAbort(resumeIP) == NULL)
         {
             goto MAIN_LOOP;
@@ -5686,11 +5781,13 @@ RESUME_AFTER_CATCH:
 
     UNREACHABLE();
 
+#if !USE_HANDLER_FUNCTIONS
 EXIT_FRAME:
     // Exit the outermost frame of this InterpExecMethod; returns to parent interpreter frames are handled
     // in the dispatch loop (EXIT_FRAME_IN_LOOP). MAKE CERTAIN not to trigger any GC between here and the return.
     pThreadContext->pStackPointer = pFrame->pStack;
     return;
+#endif // !USE_HANDLER_FUNCTIONS
 
 RETHROW_RESUME_AFTER_CATCH:
     // Rethrow the exception to let it propagate to the correct resume frame

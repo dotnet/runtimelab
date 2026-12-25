@@ -135,9 +135,9 @@ void *FrameDataAllocator::Alloc(InterpMethodContextFrame *pFrame, size_t size)
     return pMemory;
 }
 
-void FrameDataAllocator::PopInfo(InterpMethodContextFrame *pFrame)
+void FrameDataAllocator::PopLastInfo(InterpMethodContextFrame *pFrame)
 {
-    if (infosLen > 0 && pInfos[infosLen - 1].pFrame == pFrame)
+    if (pInfos[infosLen - 1].pFrame == pFrame)
     {
         FrameDataInfo *pInfo = &pInfos[--infosLen];
         pCurrent = pInfo->pFrag;

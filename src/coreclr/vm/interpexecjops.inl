@@ -4,17 +4,15 @@
 // Handlers of the opcodes that only the optimizing compiler emits (see the end of intops.def). Included in the dispatch
 // loop of InterpExecMethod. A handler reads all its operands before it writes the result, which may be in the same slot.
 
-#define J_POLL() do { if (UNLIKELY(g_TrapReturningThreads)) { pFrame->ip = ip; InterpHandleThreadTrap(); } } while (0)
-#define J_BRANCH(cond, length) ip += (cond) ? ip[(length) - 1] : (length)
+#define J_BRANCH(cond, length) if (cond) INTOP_JUMP(ip[(length) - 1]); ip += (length)
+#define J_LOOP(cond, length) if (cond) INTOP_LOOP(ip[(length) - 1]); ip += (length)
 #define J_IMM(n, type) ((type)(int64_t)ip[n]) // immediate operands are sign-extended
 #define J_ABS(n) (((uint64_t)(uint32_t)ip[n]) | ((uint64_t)(uint32_t)ip[(n) + 1] << 32))
 
                 INTOP_CASE(INTOP_J_ENTRY) // zeroes the slots that are reported to the GC
                 {
-                    int64_t* zero = LOCAL_VAR_ADDR(ip[1], int64_t);
-                    for (int32_t n = ip[2]; n > 0; n--)
-                        *zero++ = 0;
-                    J_POLL();
+                    ZeroSlots(LOCAL_VAR_ADDR(ip[1], int8_t), ip[2]);
+                    INTOP_POLL();
                     ip += 3;
                     INTOP_NEXT;
                 }
@@ -22,9 +20,8 @@
                 // Compare and branch: J_B*_IMM with an immediate, J_BL* for the back edge of a loop (with a poll),
                 // J_ADDBL* also increments the loop variable
                 INTOP_CASE(INTOP_J_BR_POLL)
-                    J_POLL();
-                    ip += ip[1];
-                    INTOP_NEXT;
+                    INTOP_POLL();
+                    INTOP_LOOP(ip[1]);
 
 #define J_BRANCH_IMM(name, type, op) \
                 INTOP_CASE(INTOP_J_B ## name ## _IMM) \
@@ -32,28 +29,28 @@
                     INTOP_NEXT;
 #define J_BRANCH_LOOP(name, type, op) \
                 INTOP_CASE(INTOP_J_BL ## name) \
-                    J_POLL(); \
-                    J_BRANCH(LOCAL_VAR(ip[1], type) op LOCAL_VAR(ip[2], type), 4); \
+                    INTOP_POLL(); \
+                    J_LOOP(LOCAL_VAR(ip[1], type) op LOCAL_VAR(ip[2], type), 4); \
                     INTOP_NEXT; \
                 INTOP_CASE(INTOP_J_BL ## name ## _IMM) \
-                    J_POLL(); \
-                    J_BRANCH(LOCAL_VAR(ip[1], type) op J_IMM(2, type), 4); \
+                    INTOP_POLL(); \
+                    J_LOOP(LOCAL_VAR(ip[1], type) op J_IMM(2, type), 4); \
                     INTOP_NEXT;
 #define J_ADD_BRANCH(name, op) \
                 INTOP_CASE(INTOP_J_ADDBL ## name) \
                 { \
-                    J_POLL(); \
+                    INTOP_POLL(); \
                     int32_t value = (int32_t)(LOCAL_VAR(ip[1], uint32_t) + (uint32_t)ip[2]); \
                     LOCAL_VAR(ip[1], int32_t) = value; \
-                    J_BRANCH(value op LOCAL_VAR(ip[3], int32_t), 5); \
+                    J_LOOP(value op LOCAL_VAR(ip[3], int32_t), 5); \
                     INTOP_NEXT; \
                 } \
                 INTOP_CASE(INTOP_J_ADDBL ## name ## _IMM) \
                 { \
-                    J_POLL(); \
+                    INTOP_POLL(); \
                     int32_t value = (int32_t)(LOCAL_VAR(ip[1], uint32_t) + (uint32_t)ip[2]); \
                     LOCAL_VAR(ip[1], int32_t) = value; \
-                    J_BRANCH(value op ip[3], 5); \
+                    J_LOOP(value op ip[3], 5); \
                     INTOP_NEXT; \
                 }
                 J_BRANCH_IMM(EQ_I4, int32_t, ==)
@@ -171,7 +168,7 @@
 #undef J_FLOATING_OPS
 
                 // Arithmetic with a constant
-#define J_IMM_R4(n) (*(const float*)&ip[n])
+#define J_IMM_R4(n) FloatFromBits(ip[n])
                 J_VALUE(ADD_R4_IMM, 4, float, LOCAL_VAR(ip[2], float) + J_IMM_R4(3))
                 J_VALUE(MUL_R4_IMM, 4, float, LOCAL_VAR(ip[2], float) * J_IMM_R4(3))
                 INTOP_CASE(INTOP_J_MULADD_R4_IMM)
@@ -441,7 +438,7 @@
 #undef J_HELPER
 #undef J_ARG
 
-#undef J_POLL
 #undef J_BRANCH
+#undef J_LOOP
 #undef J_IMM
 #undef J_ABS

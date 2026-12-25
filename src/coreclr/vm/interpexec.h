@@ -92,6 +92,17 @@ struct InterpThreadContext
     TADDR nativeStackLimit;
     size_t nativeStackReserve;
 
+    // Set by a handler that returned to InterpExecMethod for another InterpMethodContextFrame, see interpexechandlers.h
+    struct InterruptedHandler
+    {
+        void* pHandler;
+        const int32_t* ip;
+        InterpMethodContextFrame* pFrame;
+        uint64_t words1;
+        uint64_t words2;
+    };
+    InterruptedHandler interruptedHandler;
+
     // Commits more memory if a frame that ends at pFrameEnd doesn't fit. Returns false if the stack can't grow that far.
     bool EnsureStack(int8_t *pFrameEnd)
     {

@@ -11593,6 +11593,12 @@ void CInterpreterJitInfo::allocMem(AllocMemArgs *pArgs)
             codeSize, 0, totalSize.Value(), 0, GetClrInstanceId());
     }
 
+    // InterpExecMethod loads 16 bytes at a time, also for the last instruction
+    totalSize += S_SIZE_T(3 * sizeof(int32_t));
+    if (totalSize.IsOverflow())
+    {
+        COMPlusThrowHR(CORJIT_OUTOFMEM);
+    }
     m_jitManager->AllocCode<InterpreterCodeHeader>(m_pMethodBeingCompiled, totalSize.Value(), 0, codeAlign, false, &m_CodeHeader, &m_CodeHeaderRW,
         &m_codeWriteBufferSize, &m_pCodeHeap, &m_pRealCodeHeader, 0);
 

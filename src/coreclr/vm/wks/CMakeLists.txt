@@ -17,6 +17,11 @@ if (MSVC)
     set_source_files_properties(../corelib.cpp PROPERTIES COMPILE_FLAGS "/Y-")
 endif()
 
+if (CLR_CMAKE_HOST_ARCH_ARM64 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # The handlers of the interpreter are full of similar code, but a call to share it costs more than it saves
+    set_source_files_properties(../interpexec.cpp PROPERTIES COMPILE_OPTIONS "-mno-outline")
+endif()
+
 add_dependencies(cee_wks_core eventing_headers)
 add_dependencies(cee_wks eventing_headers)
 add_dependencies(cee_wks_mergeable eventing_headers)

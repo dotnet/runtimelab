@@ -2305,6 +2305,18 @@ public:
         Push(pThread);
     }
 
+    void SetExceptionClauseArgs(struct ExceptionClauseArgs* pExceptionClauseArgs)
+    {
+        LIMITED_METHOD_CONTRACT;
+        m_pExceptionClauseArgs = pExceptionClauseArgs;
+    }
+
+    struct ExceptionClauseArgs* GetExceptionClauseArgs()
+    {
+        LIMITED_METHOD_CONTRACT;
+        return m_pExceptionClauseArgs;
+    }
+
     void SetTopInterpMethodContextFrame(InterpMethodContextFrame* pTopInterpMethodContextFrame)
     {
         m_pTopInterpMethodContextFrame = pTopInterpMethodContextFrame;
@@ -2420,6 +2432,8 @@ private:
     TADDR m_SSP;
 #endif // HOST_AMD64 && HOST_WINDOWS
     PTR_Object m_continuation;
+    // Only set if an exception clause is executed
+    struct ExceptionClauseArgs* m_pExceptionClauseArgs;
 
     friend struct cdac_data<InterpreterFrame>;
 };
