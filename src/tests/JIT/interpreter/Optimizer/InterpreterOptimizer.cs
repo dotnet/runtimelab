@@ -600,7 +600,7 @@ public unsafe class InterpreterOptimizer
         }
     }
 
-    // Members that depend on the hardware have the same result in all methods
+    // The result of members that depend on the hardware does not change when a method is optimized
 
     [MethodImpl(NoInlining)]
     private static string GetHardwareSupport() =>
@@ -609,14 +609,32 @@ public unsafe class InterpreterOptimizer
     [MethodImpl(NoInlining)]
     private static double MaxNative(double x, double y) => double.MaxNative(x, y);
 
+    [MethodImpl(NoInlining | MethodImplOptions.NoOptimization)]
+    private static double MaxNativeNotOptimized(double x, double y) => double.MaxNative(x, y);
+
     [MethodImpl(NoInlining)]
     private static float MinNative(float x, float y) => float.MinNative(x, y);
+
+    [MethodImpl(NoInlining | MethodImplOptions.NoOptimization)]
+    private static float MinNativeNotOptimized(float x, float y) => float.MinNative(x, y);
 
     [MethodImpl(NoInlining)]
     private static int ConvertToInt32Native(double x) => double.ConvertToIntegerNative<int>(x);
 
+    [MethodImpl(NoInlining | MethodImplOptions.NoOptimization)]
+    private static int ConvertToInt32NativeNotOptimized(double x) => double.ConvertToIntegerNative<int>(x);
+
     [MethodImpl(NoInlining)]
-    private static float Sum(Vector128<float> x) => Vector128.Sum(x);
+    private static float Sum(Vector64<float> x) => Vector64.Sum(x);
+
+    [MethodImpl(NoInlining | MethodImplOptions.NoOptimization)]
+    private static float SumNotOptimized(Vector64<float> x) => Vector64.Sum(x);
+
+    [MethodImpl(NoInlining)]
+    private static float SumOfFour(float x) => Vector128.Sum(Vector128.Create(x));
+
+    [MethodImpl(NoInlining | MethodImplOptions.NoOptimization)]
+    private static float SumOfFourNotOptimized(float x) => Vector128.Sum(Vector128.Create(x));
 
     [Fact]
     public static void HardwareSupport()
@@ -624,22 +642,19 @@ public unsafe class InterpreterOptimizer
         Type[] types = { typeof(Vector), typeof(Vector128), typeof(X86Base), typeof(ArmBase) };
         string expected = string.Join(' ', Array.ConvertAll(types, type =>
             (type.GetProperty("IsHardwareAccelerated") ?? type.GetProperty("IsSupported")).GetValue(null)));
-        Func<double, double, double> maxNative = typeof(double).GetMethod("MaxNative").CreateDelegate<Func<double, double, double>>();
-        Func<float, float, float> minNative = typeof(float).GetMethod("MinNative").CreateDelegate<Func<float, float, float>>();
-        long max = BitConverter.DoubleToInt64Bits(maxNative(0.0, -0.0));
-        int min = BitConverter.SingleToInt32Bits(minNative(-0.0f, 0.0f));
-        int converted = typeof(double).GetMethod("ConvertToIntegerNative").MakeGenericMethod(typeof(int))
-            .CreateDelegate<Func<double, int>>()(double.NaN);
-        Vector128<float> negativeZeros = Vector128.Create(-0.0f);
-        int sum = BitConverter.SingleToInt32Bits(typeof(Vector128).GetMethod("Sum").MakeGenericMethod(typeof(float))
-            .CreateDelegate<Func<Vector128<float>, float>>()(negativeZeros));
+        long max = BitConverter.DoubleToInt64Bits(MaxNativeNotOptimized(0.0, -0.0));
+        int min = BitConverter.SingleToInt32Bits(MinNativeNotOptimized(-0.0f, 0.0f));
+        int converted = ConvertToInt32NativeNotOptimized(double.NaN);
+        int sum = BitConverter.SingleToInt32Bits(SumNotOptimized(Vector64.Create(-0.0f)));
+        int sumOfFour = BitConverter.SingleToInt32Bits(SumOfFourNotOptimized(-0.0f));
         for (int i = 0; i < WarmUp; i++)
         {
             Assert.Equal(expected, GetHardwareSupport());
             Assert.Equal(max, BitConverter.DoubleToInt64Bits(MaxNative(0.0, -0.0)));
             Assert.Equal(min, BitConverter.SingleToInt32Bits(MinNative(-0.0f, 0.0f)));
             Assert.Equal(converted, ConvertToInt32Native(double.NaN));
-            Assert.Equal(sum, BitConverter.SingleToInt32Bits(Sum(negativeZeros)));
+            Assert.Equal(sum, BitConverter.SingleToInt32Bits(Sum(Vector64.Create(-0.0f))));
+            Assert.Equal(sumOfFour, BitConverter.SingleToInt32Bits(SumOfFour(-0.0f)));
         }
     }
 
