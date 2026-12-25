@@ -1741,6 +1741,9 @@ SWITCH_OPCODE:
                     memset(LOCAL_VAR_ADDR(ip[1], void), 0, ip[2]);
                     ip += 3;
                     INTOP_NEXT;
+                INTOP_CASE(INTOP_NOP) // only the optimizing compiler leaves these in the bytecode
+                    ip++;
+                    INTOP_NEXT;
                 INTOP_CASE(INTOP_MEMBAR)
                     minipal_memory_barrier();
                     ip++;
@@ -3682,7 +3685,8 @@ SWITCH_OPCODE:
                     int32_t sizeOfArgsUpto16ByteAlignment = ip[4];
                     int32_t targetArgsSize = ip[5];
 
-                    DELEGATEREF delegateObj = (DELEGATEREF)LOCAL_VAR_OBJREF(callArgsOffset);
+                    // The optimizing compiler may allocate the delegate in the frame, so it is not always an object on the heap.
+                    DelegateObject* delegateObj = LOCAL_VAR(callArgsOffset, DelegateObject*);
                     NULL_CHECK(delegateObj);
                     PCODE targetAddress = delegateObj->GetMethodPtr();
                     DelegateEEClass *pDelClass = (DelegateEEClass*)delegateObj->GetMethodTable()->GetClass();
@@ -3711,7 +3715,7 @@ SWITCH_OPCODE:
                         {
                             Object *pThisObj = LOCAL_VAR(callArgsOffset + INTERP_STACK_SLOT_SIZE, Object*);
                             NULL_CHECK(pThisObj);
-                            targetMethod = ResolveOpenVirtualDelegateTarget(delegateObj, pThisObj);
+                            targetMethod = ResolveOpenVirtualDelegateTarget((DELEGATEREF)LOCAL_VAR_OBJREF(callArgsOffset), pThisObj);
                         }
                         else
                         {
@@ -3780,7 +3784,7 @@ SWITCH_OPCODE:
                     }
 
                     // Re-read the delegate from its slot: PrepareInterpreterCode above can trigger a GC.
-                    OBJECTREF targetMethodObj = ((DELEGATEREF)LOCAL_VAR_OBJREF(callArgsOffset))->GetTarget();
+                    OBJECTREF targetMethodObj = LOCAL_VAR(callArgsOffset, DelegateObject*)->GetTarget();
                     SET_LOCAL_VAR_OBJREF(callArgsOffset, targetMethodObj);
 
                     if (((targetMethod = EntryPointToMethodDesc(targetAddress)) != NULL) ||
@@ -5162,11 +5166,14 @@ EXIT_FRAME_IN_LOOP:
                     INTOP_NEXT;
                 }
                 goto EXIT_FRAME;
+
+                // Opcodes that only the optimizing compiler emits
+#include "interpexecjops.inl"
+
 #if USE_COMPUTED_GOTO
                 // Labels for IR-only opcodes that are never emitted.
                 // The dispatch table needs valid labels for all enum values.
                 INTOP_CASE(INTOP_INVALID)
-                INTOP_CASE(INTOP_NOP)
                 INTOP_CASE(INTOP_DEF)
                 INTOP_CASE(INTOP_MOV_SRC_OFF)
                 INTOP_CASE(INTOP_LDIND_THIS_OFFSET)
