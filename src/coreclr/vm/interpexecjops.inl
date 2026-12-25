@@ -87,61 +87,6 @@
 #undef J_BRANCH_LOOP
 #undef J_ADD_BRANCH
 
-                // The same with a field as the operand: left, base, offset, target
-#define J_BRANCH_MEM(name, type, op) \
-                INTOP_CASE(INTOP_J_B ## name ## _MEM) \
-                { \
-                    char* base = LOCAL_VAR(ip[2], char*); \
-                    NULL_CHECK_SMALL(base); \
-                    J_BRANCH(LOCAL_VAR(ip[1], type) op *(type*)(base + ip[3]), 5); \
-                    INTOP_NEXT; \
-                }
-                J_BRANCH_MEM(EQ_I4, int32_t, ==)
-                J_BRANCH_MEM(NE_I4, int32_t, !=)
-                J_BRANCH_MEM(LT_I4, int32_t, <)
-                J_BRANCH_MEM(LE_I4, int32_t, <=)
-                J_BRANCH_MEM(GT_I4, int32_t, >)
-                J_BRANCH_MEM(GE_I4, int32_t, >=)
-                J_BRANCH_MEM(LT_UN_I4, uint32_t, <)
-                J_BRANCH_MEM(GE_UN_I4, uint32_t, >=)
-#undef J_BRANCH_MEM
-
-                // Comparisons
-#define J_COMPARE(name, type, op) \
-                INTOP_CASE(INTOP_J_C ## name) \
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], type) op LOCAL_VAR(ip[3], type); \
-                    ip += 4; \
-                    INTOP_NEXT;
-#define J_COMPARE_IMM(name, type, op) \
-                INTOP_CASE(INTOP_J_C ## name ## _IMM) \
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], type) op J_IMM(3, type); \
-                    ip += 4; \
-                    INTOP_NEXT;
-                J_COMPARE(NE_I4, int32_t, !=)
-                J_COMPARE(LE_I4, int32_t, <=)
-                J_COMPARE(GE_I4, int32_t, >=)
-                J_COMPARE(LE_UN_I4, uint32_t, <=)
-                J_COMPARE(GE_UN_I4, uint32_t, >=)
-                J_COMPARE(NE_I8, int64_t, !=)
-                J_COMPARE(LE_I8, int64_t, <=)
-                J_COMPARE(GE_I8, int64_t, >=)
-                J_COMPARE(LE_UN_I8, uint64_t, <=)
-                J_COMPARE(GE_UN_I8, uint64_t, >=)
-                J_COMPARE_IMM(EQ_I4, int32_t, ==)
-                J_COMPARE_IMM(NE_I4, int32_t, !=)
-                J_COMPARE_IMM(LT_I4, int32_t, <)
-                J_COMPARE_IMM(LE_I4, int32_t, <=)
-                J_COMPARE_IMM(GT_I4, int32_t, >)
-                J_COMPARE_IMM(GE_I4, int32_t, >=)
-                J_COMPARE_IMM(LT_UN_I4, uint32_t, <)
-                J_COMPARE_IMM(LE_UN_I4, uint32_t, <=)
-                J_COMPARE_IMM(GT_UN_I4, uint32_t, >)
-                J_COMPARE_IMM(GE_UN_I4, uint32_t, >=)
-                J_COMPARE_IMM(EQ_I8, int64_t, ==)
-                J_COMPARE_IMM(NE_I8, int64_t, !=)
-#undef J_COMPARE
-#undef J_COMPARE_IMM
-
                 // Arithmetic. The unsigned types avoid undefined behavior in case of an overflow.
 #define J_VALUE(name, length, type, value) \
                 INTOP_CASE(INTOP_J_ ## name) \
@@ -157,11 +102,6 @@
                 J_VALUE(SHR_ ## suffix ## _IMM, 4, type, LOCAL_VAR(ip[2], type) >> (ip[3] & ((bits) - 1))) \
                 J_VALUE(SHR_UN_ ## suffix ## _IMM, 4, type, LOCAL_VAR(ip[2], utype) >> (ip[3] & ((bits) - 1))) \
                 J_VALUE(RSUB_ ## suffix ## _IMM, 4, type, J_IMM(3, utype) - LOCAL_VAR(ip[2], utype)) \
-                /* The divisor is not 0 or -1 */ \
-                J_VALUE(DIV_ ## suffix ## _IMM, 4, type, LOCAL_VAR(ip[2], type) / J_IMM(3, type)) \
-                J_VALUE(REM_ ## suffix ## _IMM, 4, type, LOCAL_VAR(ip[2], type) % J_IMM(3, type)) \
-                J_VALUE(DIV_UN_ ## suffix ## _IMM, 4, type, LOCAL_VAR(ip[2], utype) / J_IMM(3, utype)) \
-                J_VALUE(REM_UN_ ## suffix ## _IMM, 4, type, LOCAL_VAR(ip[2], utype) % J_IMM(3, utype)) \
                 J_VALUE(MULADD_ ## suffix, 5, type, LOCAL_VAR(ip[2], utype) * LOCAL_VAR(ip[3], utype) + LOCAL_VAR(ip[4], utype)) \
                 INTOP_CASE(INTOP_J_ROL_ ## suffix) \
                 { \
@@ -394,15 +334,6 @@
                     type second = *(type*)&from[1]; \
                     to[0] = first; \
                     *(type*)&to[1] = second
-                INTOP_CASE(INTOP_J_MOV2) // two independent slots, for arguments
-                {
-                    int64_t first = LOCAL_VAR(ip[2], int64_t);
-                    int64_t second = LOCAL_VAR(ip[4], int64_t);
-                    LOCAL_VAR(ip[1], int64_t) = first;
-                    LOCAL_VAR(ip[3], int64_t) = second;
-                    ip += 5;
-                    INTOP_NEXT;
-                }
                 INTOP_CASE(INTOP_J_MOV_12)
                 {
                     J_COPY(LOCAL_VAR_ADDR(ip[1], char), LOCAL_VAR_ADDR(ip[2], char), int32_t);

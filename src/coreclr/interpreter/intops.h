@@ -83,7 +83,7 @@ static inline bool InterpOpIsUncondBranch(int32_t opcode)
 static inline bool InterpOpIsCondBranch(int32_t opcode)
 {
     return (opcode >= INTOP_BRFALSE_I4 && opcode <= INTOP_BLT_UN_R8) ||
-           (opcode >= INTOP_J_BEQ_I4_IMM && opcode <= INTOP_J_BGE_UN_I4_MEM);
+           (opcode >= INTOP_J_BEQ_I4_IMM && opcode <= INTOP_J_ADDBLGE_I4_IMM);
 }
 
 // Check if opcode is a return instruction

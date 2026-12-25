@@ -191,17 +191,17 @@ generated. The `INTOP_J_*` opcodes cover
 - arithmetic with an immediate operand, or with a field as the second operand, and common pairs of operations,
 - loads and stores with an offset or a scaled index, and of array elements with a range check,
 - the addition of a value to a field,
-- the load of a field through another field, and two moves in a row,
+- the load of a field through another field,
 - the increment, compare and branch at the end of counted loops,
 - block and struct copies, and calls whose result goes directly to a local.
 
 A node is contained only if nothing between it and its user can change its value or observe that its side effects have moved.
-Some pairs, such as two moves, are only visible while the code is generated. An instruction is then combined with the previous one,
-unless a branch can go in between.
+Some pairs, such as the load of an operand from a field, are only visible while the code is generated. An instruction is then
+combined with the previous one, unless a branch can go in between.
 
-An opcode has to earn its place. Each group of opcodes was left out in turn, and the groups without a measurable effect were
-removed again, for example branches that compare a field with a constant, conditional selection and the address of an array
-element.
+An opcode has to earn its place. Each group of opcodes was left out in turn, and the groups with little effect were removed again,
+for example branches on a field, divisions by a constant, comparisons whose result is a value, conditional selection and the
+address of an array element.
 
 ### Calls
 

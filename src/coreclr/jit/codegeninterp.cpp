@@ -1635,18 +1635,6 @@ void InterpCodeGen::EmitBinary(GenTree* node, int32_t dst)
             case GT_RSZ:
                 op = is8 ? INTOP_J_SHR_UN_I8_IMM : INTOP_J_SHR_UN_I4_IMM;
                 break;
-            case GT_DIV:
-                op = ((imm == 0) || (imm == -1)) ? INTOP_INVALID : is8 ? INTOP_J_DIV_I8_IMM : INTOP_J_DIV_I4_IMM;
-                break;
-            case GT_MOD:
-                op = ((imm == 0) || (imm == -1)) ? INTOP_INVALID : is8 ? INTOP_J_REM_I8_IMM : INTOP_J_REM_I4_IMM;
-                break;
-            case GT_UDIV:
-                op = (imm == 0) ? INTOP_INVALID : is8 ? INTOP_J_DIV_UN_I8_IMM : INTOP_J_DIV_UN_I4_IMM;
-                break;
-            case GT_UMOD:
-                op = (imm == 0) ? INTOP_INVALID : is8 ? INTOP_J_REM_UN_I8_IMM : INTOP_J_REM_UN_I4_IMM;
-                break;
             default:
                 break;
         }
@@ -1821,55 +1809,33 @@ static RelopCond ReverseCond(RelopCond c, bool floating)
 
 void InterpCodeGen::EmitCompareValue(GenTree* node, int32_t dst)
 {
-    static const InterpOpcode immOps[2][RC_Count] = {COND_ROW(INTOP_J_C, _I4_IMM),
-                                                     {INTOP_J_CEQ_I8_IMM, INTOP_J_CNE_I8_IMM}};
-    static const InterpOpcode regOps[2][RC_Count] = {{INTOP_CEQ_I4, INTOP_J_CNE_I4, INTOP_CLT_I4, INTOP_J_CLE_I4,
-                                                      INTOP_CGT_I4, INTOP_J_CGE_I4, INTOP_CLT_UN_I4, INTOP_J_CLE_UN_I4,
-                                                      INTOP_CGT_UN_I4, INTOP_J_CGE_UN_I4},
-                                                     {INTOP_CEQ_I8, INTOP_J_CNE_I8, INTOP_CLT_I8, INTOP_J_CLE_I8,
-                                                      INTOP_CGT_I8, INTOP_J_CGE_I8, INTOP_CLT_UN_I8, INTOP_J_CLE_UN_I8,
-                                                      INTOP_CGT_UN_I8, INTOP_J_CGE_UN_I8}};
-    static const InterpOpcode fpOps[2][RC_Count]  = {{INTOP_CEQ_R4, INTOP_INVALID, INTOP_CLT_R4, INTOP_INVALID,
-                                                      INTOP_CGT_R4, INTOP_INVALID, INTOP_CLT_UN_R4, INTOP_INVALID,
-                                                      INTOP_CGT_UN_R4, INTOP_INVALID},
-                                                     {INTOP_CEQ_R8, INTOP_INVALID, INTOP_CLT_R8, INTOP_INVALID,
-                                                      INTOP_CGT_R8, INTOP_INVALID, INTOP_CLT_UN_R8, INTOP_INVALID,
-                                                      INTOP_CGT_UN_R8, INTOP_INVALID}};
+    static const InterpOpcode ops[4][RC_Count] =
+        {{INTOP_CEQ_I4, INTOP_INVALID, INTOP_CLT_I4, INTOP_INVALID, INTOP_CGT_I4, INTOP_INVALID, INTOP_CLT_UN_I4,
+          INTOP_INVALID, INTOP_CGT_UN_I4, INTOP_INVALID},
+         {INTOP_CEQ_I8, INTOP_INVALID, INTOP_CLT_I8, INTOP_INVALID, INTOP_CGT_I8, INTOP_INVALID, INTOP_CLT_UN_I8,
+          INTOP_INVALID, INTOP_CGT_UN_I8, INTOP_INVALID},
+         {INTOP_CEQ_R4, INTOP_INVALID, INTOP_CLT_R4, INTOP_INVALID, INTOP_CGT_R4, INTOP_INVALID, INTOP_CLT_UN_R4,
+          INTOP_INVALID, INTOP_CGT_UN_R4, INTOP_INVALID},
+         {INTOP_CEQ_R8, INTOP_INVALID, INTOP_CLT_R8, INTOP_INVALID, INTOP_CGT_R8, INTOP_INVALID, INTOP_CLT_UN_R8,
+          INTOP_INVALID, INTOP_CGT_UN_R8, INTOP_INVALID}};
 
     GenTree*  op1 = node->gtGetOp1();
     GenTree*  op2 = node->gtGetOp2();
     int       t   = TypeIndex(op1->TypeGet());
     bool      ok;
     RelopCond cond = CondOf(node, t >= 2, &ok);
-    int32_t   imm;
     if (!ok)
     {
         Bailout("floating-point comparison");
     }
-    bool hasImm = (t == 0) || ((t == 1) && (cond <= RC_NE));
-    if (hasImm && IsImm(op2, &imm))
-    {
-        Emit(immOps[t][cond], dst, Use(op1), imm);
-        return;
-    }
-    if (hasImm && IsImm(op1, &imm))
-    {
-        Emit(immOps[t][SwapCond(cond)], dst, Use(op2), imm);
-        return;
-    }
     int32_t a = Use(op1);
     int32_t b = Use(op2);
-    if (t < 2)
+    if (ops[t][cond] != INTOP_INVALID)
     {
-        Emit(regOps[t][cond], dst, a, b);
+        Emit(ops[t][cond], dst, a, b);
         return;
     }
-    if (fpOps[t - 2][cond] != INTOP_INVALID)
-    {
-        Emit(fpOps[t - 2][cond], dst, a, b);
-        return;
-    }
-    Emit(fpOps[t - 2][ReverseCond(cond, true)], dst, a, b);
+    Emit(ops[t][ReverseCond(cond, t >= 2)], dst, a, b);
     Emit(INTOP_J_XOR_I4_IMM, dst, dst, 1);
 }
 
@@ -1967,7 +1933,7 @@ void InterpCodeGen::EmitJTrue(GenTree* node)
     {
         Emit(hasImm ? loopImmOps[cond] : loopOps[cond], a, b);
     }
-    else if (loop || hasImm || (t >= 2) || !TryEmitBranchFolded(cond, op1->TypeGet(), a, b))
+    else
     {
         if (loop)
         {
@@ -1977,32 +1943,6 @@ void InterpCodeGen::EmitJTrue(GenTree* node)
     }
     EmitTarget(m_lastInstr, target);
     EmitJump(other);
-}
-
-// TryEmitBranchFolded: Emit a comparison together with the load of a field that the last instruction does.
-bool InterpCodeGen::TryEmitBranchFolded(RelopCond cond, var_types type, int32_t a, int32_t b)
-{
-    static const InterpOpcode memOps[RC_Count] = {INTOP_J_BEQ_I4_MEM,    INTOP_J_BNE_I4_MEM, INTOP_J_BLT_I4_MEM,
-                                                  INTOP_J_BLE_I4_MEM,    INTOP_J_BGT_I4_MEM, INTOP_J_BGE_I4_MEM,
-                                                  INTOP_J_BLT_UN_I4_MEM, INTOP_INVALID,      INTOP_INVALID,
-                                                  INTOP_J_BGE_UN_I4_MEM};
-    int32_t                   base;
-    int32_t                   offset;
-    if (genTypeSize(type) == 8)
-    {
-        return false;
-    }
-    if ((memOps[cond] != INTOP_INVALID) && TryFoldLoad(INTOP_LDIND_I4, b, &base, &offset))
-    {
-        Emit(memOps[cond], a, base, offset);
-        return true;
-    }
-    if ((memOps[SwapCond(cond)] != INTOP_INVALID) && TryFoldLoad(INTOP_LDIND_I4, a, &base, &offset))
-    {
-        Emit(memOps[SwapCond(cond)], b, base, offset);
-        return true;
-    }
-    return false;
 }
 
 void InterpCodeGen::EmitSwitch(GenTree* node)
@@ -2253,25 +2193,13 @@ void InterpCodeGen::EmitArg(int32_t dst, CallArg& arg)
     else
     {
         int32_t src = UseAs(type, node);
-        int32_t mov = m_lastInstr;
         if (src == dst)
         {
             // See ArgumentSlot
         }
-        else if ((IsLastInstr(INTOP_MOV_8, 3) || (IsLastInstr(INTOP_MOV_4, 3) && (mov == m_lastArgMove))) &&
-                 (m_code[mov + 1] >= m_callArgs) && (src < m_callArgs))
-        {
-            // Primitive arguments have a full slot each, so it does not matter that this copies 8 bytes. A field of a
-            // struct argument does not: the other half of its slot, or the next slot, can already have its value.
-            int32_t firstDst = m_code[mov + 1];
-            int32_t firstSrc = m_code[mov + 2];
-            RemoveLastInstr();
-            Emit(INTOP_J_MOV2, firstDst, firstSrc, dst, src);
-        }
         else
         {
             Emit((genTypeSize(type) == 8) ? INTOP_MOV_8 : INTOP_MOV_4, dst, src);
-            m_lastArgMove = m_lastInstr;
         }
     }
     ReleaseConsumed(mark);
@@ -3233,7 +3161,6 @@ void InterpCodeGen::EmitBlock(BasicBlock* block)
     m_block                     = block;
     m_lastInstr                 = -1;
     m_prevInstr                 = -1;
-    m_lastArgMove               = -1;
     m_blockOffset[block->bbNum] = (int32_t)m_code.size();
     m_inFilter                  = m_compiler->bbInFilterBBRange(block);
     m_inLoop = !m_inFilter && (block->getBBWeight(m_compiler) >= 2 * m_compiler->fgFirstBB->getBBWeight(m_compiler));

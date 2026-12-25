@@ -134,14 +134,13 @@ class InterpCodeGen
     jitstd::vector<ILMapping>   m_ilMappings;
     jitstd::vector<int32_t>     m_toRelease; // temps consumed by the node that is being emitted
 
-    int32_t*    m_blockOffset = nullptr;
-    BasicBlock* m_block       = nullptr;
-    int32_t     m_lastInstr   = -1; // start of the last instruction in the same block
-    int32_t     m_lastArgMove = -1; // start of the last instruction that moves a primitive argument to its slot
-    int32_t     m_prevInstr   = -1; // start of the one before it
-    bool        m_hasCall     = false;
-    bool        m_inLoop      = false;
-    bool        m_inFilter    = false; // the current block is part of an exception filter
+    int32_t*    m_blockOffset          = nullptr;
+    BasicBlock* m_block                = nullptr;
+    int32_t     m_lastInstr            = -1; // start of the last instruction in the same block
+    int32_t     m_prevInstr            = -1; // start of the one before it
+    bool        m_hasCall              = false;
+    bool        m_inLoop               = false;
+    bool        m_inFilter             = false; // the current block is part of an exception filter
     bool        m_blockHasLabelMapping = false;
 
     [[noreturn]] void Bailout(const char* reason);
@@ -171,7 +170,6 @@ class InterpCodeGen
     bool TryFoldBoundsCheck(int32_t array, int32_t index);
     bool TryEmitAddToField(int32_t base, int32_t offset, int32_t src);
     bool TryEmitBinaryFolded(genTreeOps oper, var_types type, int32_t dst, int32_t a, int32_t b);
-    bool TryEmitBranchFolded(RelopCond cond, var_types type, int32_t a, int32_t b);
 
     // Temps
     int32_t  AllocTemp(TempKind kind);
