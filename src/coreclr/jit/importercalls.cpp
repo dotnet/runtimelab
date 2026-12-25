@@ -5888,6 +5888,19 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
                 }
 #endif // FEATURE_HW_INTRINSICS
 
+#ifdef TARGET_INTERP
+                if (!isMagnitude && !isNumber)
+                {
+                    // j.max and j.min return a NaN argument and order the two zeros, like Math.Max and Math.Min.
+                    GenTree* op2 = impImplicitR4orR8Cast(impPopStack().val, callType);
+                    GenTree* op1 = impImplicitR4orR8Cast(impPopStack().val, callType);
+
+                    ni      = isMax ? NI_System_Math_MaxNative : NI_System_Math_MinNative;
+                    retNode = new (this, GT_INTRINSIC)
+                        GenTreeIntrinsic(callType, op1, op2, ni, nullptr R2RARG(CORINFO_CONST_LOOKUP{IAT_VALUE}));
+                }
+#endif // TARGET_INTERP
+
 #ifdef TARGET_RISCV64
                 if (!isMagnitude)
                 {

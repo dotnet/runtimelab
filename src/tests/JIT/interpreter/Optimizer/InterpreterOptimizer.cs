@@ -1145,6 +1145,36 @@ public unsafe class InterpreterOptimizer
         }
     }
 
+    [MethodImpl(NoInlining)] private static double Max(double x, double y) => Math.Max(x, y);
+    [MethodImpl(NoInlining)] private static double Min(double x, double y) => Math.Min(x, y);
+    [MethodImpl(NoInlining)] private static float Max(float x, float y) => Math.Max(x, y);
+    [MethodImpl(NoInlining)] private static float Min(float x, float y) => Math.Min(x, y);
+
+    private static void CheckMinAndMax(double x, double y, double min, double max)
+    {
+        if (double.IsNaN(x) || double.IsNaN(y))
+        {
+            Assert.True(double.IsNaN(min) && double.IsNaN(max));
+            return;
+        }
+        // Negative zero is less than zero
+        bool less = (x < y) || (x == y && double.IsNegative(x));
+        Assert.Equal(BitConverter.DoubleToInt64Bits(less ? x : y), BitConverter.DoubleToInt64Bits(min));
+        Assert.Equal(BitConverter.DoubleToInt64Bits(less ? y : x), BitConverter.DoubleToInt64Bits(max));
+    }
+
+    [Fact]
+    public static void MinAndMax()
+    {
+        double[] values = { 0.0, -0.0, 1.5, -1.5, double.NaN, double.PositiveInfinity, double.NegativeInfinity, double.Epsilon, 1e300 };
+        for (int i = 0; i < 4 * WarmUp; i++)
+        {
+            double x = values[i % values.Length], y = values[i / values.Length % values.Length];
+            CheckMinAndMax(x, y, Min(x, y), Max(x, y));
+            CheckMinAndMax((float)x, (float)y, Min((float)x, (float)y), Max((float)x, (float)y));
+        }
+    }
+
     [MethodImpl(NoInlining)] private static int PopCount(ulong x) => BitOperations.PopCount(x) * 1000 + BitOperations.PopCount((uint)x);
     [MethodImpl(NoInlining)] private static int LeadingZeros(ulong x) => BitOperations.LeadingZeroCount(x) * 1000 + BitOperations.LeadingZeroCount((uint)x);
     [MethodImpl(NoInlining)] private static int TrailingZeros(ulong x) => BitOperations.TrailingZeroCount(x) * 1000 + BitOperations.TrailingZeroCount((uint)x);
