@@ -1275,6 +1275,16 @@ void Compiler::fgMorphCallInlineHelper(GenTreeCall* call, InlineResult* result, 
         return;
     }
 
+#ifdef TARGET_INTERP
+    // The limits for full optimization are checked before inlining. Thousands of calls to small methods can make a
+    // method much larger than that.
+    if (fgBBcount > DEFAULT_MIN_OPTS_BB_COUNT)
+    {
+        result->NoteFatal(InlineObservation::CALLSITE_TOO_MANY_BASIC_BLOCKS);
+        return;
+    }
+#endif // TARGET_INTERP
+
     if (call->IsVirtual())
     {
         result->NoteFatal(InlineObservation::CALLSITE_IS_VIRTUAL);
