@@ -195,6 +195,48 @@ void InterpDispatchCache_ClearForLoaderAllocator(LoaderAllocator* pLoaderAllocat
     g_InterpDispatchCache.ClearEntriesForLoaderAllocator(pLoaderAllocator);
 }
 
+#ifndef FEATURE_PORTABLE_ENTRYPOINTS
+// Finds the method of an entry point and remembers it. Only precodes are remembered: they belong to the
+// loader allocator of their method, so ClearEntriesForLoaderAllocator drops them in time. Jitted code can be
+// freed on its own.
+static NOINLINE MethodDesc* EntryPointToMethodDescSlow(PCODE entryPoint, uint16_t hash)
+{
+    WRAPPER_NO_CONTRACT;
+
+    RangeSection* pRS = ExecutionManager::FindCodeRange(entryPoint, ExecutionManager::GetScanFlags());
+    if ((pRS == NULL) || ((pRS->_flags & RangeSection::RANGE_SECTION_RANGELIST) == 0))
+        return NULL;
+
+    MethodDesc* pMD = NonVirtualEntry2MethodDesc(entryPoint);
+    if (pMD == NULL)
+        return NULL;
+
+    // INTOP_CALL_PINVOKE makes the native function the target of the method's call stub, so the stub can't be used
+    // for calls that need a GC transition.
+    if (pMD->IsPInvoke())
+        return NULL;
+
+    g_InterpDispatchCache.Insert((size_t)entryPoint, g_pObjectClass, pMD, hash);
+    return pMD;
+}
+#endif // !FEATURE_PORTABLE_ENTRYPOINTS
+
+// Returns the method that an entry point belongs to if it can be found cheaply, or NULL.
+static FORCEINLINE MethodDesc* EntryPointToMethodDesc(PCODE entryPoint)
+{
+    WRAPPER_NO_CONTRACT;
+
+#ifdef FEATURE_PORTABLE_ENTRYPOINTS
+    return NonVirtualEntry2MethodDesc(entryPoint);
+#else
+    // Entry points share the table with virtual calls. System.Object has only small slot numbers as tokens,
+    // so an address never matches one of them.
+    uint16_t hash = (uint16_t)((entryPoint >> 3) ^ (entryPoint >> 15));
+    MethodDesc* pMD = g_InterpDispatchCache.Lookup((size_t)entryPoint, g_pObjectClass, hash);
+    return (pMD != NULL) ? pMD : EntryPointToMethodDescSlow(entryPoint, hash);
+#endif // FEATURE_PORTABLE_ENTRYPOINTS
+}
+
 static size_t CreateDispatchTokenForMethod(MethodDesc* pMD)
 {
     WRAPPER_NO_CONTRACT;
@@ -3535,10 +3577,13 @@ SWITCH_OPCODE:
 #endif // FEATURE_CACHED_INTERFACE_DISPATCH
 #ifndef FEATURE_PORTABLE_ENTRYPOINTS
 // If we're not using portable entrypoints, we can use NonVirtualEntry2MethodDesc to figure out where tailcalls go. Since this is
-// somewhat expensive, we only do it for tailcalls which are relatively rare.
-// TODO-Interpreter: It is plausible that we might want to do the NonVirtualEntry2MethodDesc check for non-tailcall calli as well
-//                   or possibly a slight variant where we build a path for NonVitualEntry2MethodDesc which is lock-free but might fail
+// somewhat expensive, we only do it for tailcalls which are relatively rare. Other calls use EntryPointToMethodDesc, which
+// remembers its results, but does not recognize every entry point.
                     else if (frameNeedsTailcallUpdate && (targetMethod = NonVirtualEntry2MethodDesc(calliFunctionPointer)) != NULL && !targetMethod->IsPInvoke())
+                    {
+                        goto CALL_INTERP_METHOD;
+                    }
+                    else if ((targetMethod = EntryPointToMethodDesc(calliFunctionPointer)) != NULL)
                     {
                         goto CALL_INTERP_METHOD;
                     }
@@ -3662,7 +3707,11 @@ SWITCH_OPCODE:
                         }
                         else
                         {
-                            targetMethod = NonVirtualEntry2MethodDesc(actualTarget);
+                            targetMethod = EntryPointToMethodDesc(actualTarget);
+                            if (targetMethod == NULL)
+                            {
+                                targetMethod = NonVirtualEntry2MethodDesc(actualTarget);
+                            }
                         }
 
                         // Not before the null checks above: they throw at ip.
@@ -3726,7 +3775,8 @@ SWITCH_OPCODE:
                     OBJECTREF targetMethodObj = ((DELEGATEREF)LOCAL_VAR_OBJREF(callArgsOffset))->GetTarget();
                     SET_LOCAL_VAR_OBJREF(callArgsOffset, targetMethodObj);
 
-                    if ((targetMethod = NonVirtualEntry2MethodDesc(targetAddress)) != NULL)
+                    if (((targetMethod = EntryPointToMethodDesc(targetAddress)) != NULL) ||
+                        ((targetMethod = NonVirtualEntry2MethodDesc(targetAddress)) != NULL))
                     {
                         // In this case targetMethod holds a pointer to the MethodDesc that will be called by using targetMethodObj as
                         // the this pointer. This may be the final method (in the case of instance method delegates), or it may be a
