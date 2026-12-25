@@ -2077,7 +2077,12 @@ static InterpThreadContext* GetInterpThreadContext()
 void DebuggerTraceCall(void* returnAddr, void* thunkDataMaybe);
 #endif
 
-FORCEINLINE static void* ExecuteInterpretedMethodBody(
+#ifdef _MSC_VER
+NOINLINE // MSVC does not inline functions with exception handlers, and warns about FORCEINLINE
+#else
+FORCEINLINE
+#endif
+static void* ExecuteInterpretedMethodBody(
     TransitionBlock* pTransitionBlock,
     TADDR byteCodeAddr,
     void* retBuff,
