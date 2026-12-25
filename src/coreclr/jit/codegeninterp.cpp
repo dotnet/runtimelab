@@ -8,6 +8,7 @@
 
 #include "codegen.h"
 #include "codegeninterp.h"
+#include "jitstd/algorithm.h"
 #include "interpdump.h"
 
 #define INTERPRETER_COMPILER_INTERNAL
@@ -44,6 +45,7 @@ InterpCodeGen::InterpCodeGen(Compiler* compiler)
                   jitstd::vector<int32_t>(compiler->getAllocator(CMK_Codegen))}
     , m_structTemps(compiler->getAllocator(CMK_Codegen))
     , m_consts(compiler->getAllocator(CMK_Codegen))
+    , m_zeroedSlots(compiler->getAllocator(CMK_Codegen))
     , m_code(compiler->getAllocator(CMK_Codegen))
     , m_dataItems(compiler->getAllocator(CMK_Codegen))
     , m_nodes(compiler->getAllocator(CMK_Codegen))
@@ -182,6 +184,10 @@ int32_t InterpCodeGen::AllocTemp(TempKind kind)
         m_freeTemps[kind].pop_back();
         return offset;
     }
+    if (m_final && (m_tempCur[kind] == m_tempMax[kind]))
+    {
+        Bailout("more temps than in the first pass");
+    }
     int32_t offset = m_tempBase[kind] + m_tempCur[kind] * (int32_t)INTERP_STACK_SLOT_SIZE;
     m_tempCur[kind]++;
     m_tempMax[kind] = max(m_tempMax[kind], m_tempCur[kind]);
@@ -199,7 +205,10 @@ int32_t InterpCodeGen::AllocStructTemp(ClassLayout* layout)
             return (int32_t)i;
         }
     }
-    assert(!m_final);
+    if (m_final)
+    {
+        Bailout("more struct temps than in the first pass");
+    }
     StructTemp temp;
     temp.layout = layout;
     temp.offset = 0;
@@ -925,12 +934,25 @@ void InterpCodeGen::AnalyzeBlock(BasicBlock* block)
         });
     }
 
+    const bool recordAccesses = !m_final && (m_lclRanges != nullptr);
+    if (recordAccesses)
+    {
+        m_blockPos[block->bbNum] = m_position;
+        m_position += (int32_t)m_nodes.size() + 2;
+    }
+
     for (int32_t i = (int32_t)m_nodes.size() - 1; i >= 0; i--)
     {
         NodeInfo& info = m_nodes[i];
         GenTree*  node = info.node;
         GenTree*  user = (info.user >= 0) ? m_nodes[info.user].node : nullptr;
         int32_t   root = (user == nullptr) ? i : m_nodes[info.user].contained ? m_nodes[info.user].root : info.user;
+
+        info.treeEnd = (user == nullptr) ? i : m_nodes[info.user].treeEnd;
+        if (recordAccesses && (node->OperIsAnyLocal() || node->OperIs(GT_STORE_LCL_VARS)))
+        {
+            RecordAccess(info, i);
+        }
 
         if (!info.contained && (user != nullptr))
         {
@@ -3264,15 +3286,13 @@ void InterpCodeGen::EmitBlock(BasicBlock* block)
 }
 
 //------------------------------------------------------------------------
-// Layout: Assign frame offsets to locals.
+// FindUsedLocals: Find the locals that are accessed anywhere. The others do not need a home.
 //
-void InterpCodeGen::Layout()
+void InterpCodeGen::FindUsedLocals()
 {
     Compiler* comp = m_compiler;
-    int32_t   next = 0;
-
-    bool* used = new (comp, CMK_Codegen) bool[comp->lvaCount + 1];
-    memset(used, 0, comp->lvaCount * sizeof(bool));
+    m_lclUsed      = new (comp, CMK_Codegen) bool[comp->lvaCount + 1];
+    memset(m_lclUsed, 0, comp->lvaCount * sizeof(bool));
     for (BasicBlock* const block : comp->Blocks())
     {
         for (GenTree* const node : LIR::AsRange(block))
@@ -3281,24 +3301,216 @@ void InterpCodeGen::Layout()
             {
                 unsigned   lclNum = node->AsLclVarCommon()->GetLclNum();
                 LclVarDsc* varDsc = comp->lvaGetDesc(lclNum);
-                used[lclNum]      = true;
+                m_lclUsed[lclNum] = true;
                 if (varDsc->lvIsStructField)
                 {
-                    used[varDsc->lvParentLcl] = true;
+                    m_lclUsed[varDsc->lvParentLcl] = true;
                 }
             }
         }
     }
+}
 
-    m_lclOffset = new (comp, CMK_Codegen) int32_t[comp->lvaCount + 1];
+//------------------------------------------------------------------------
+// RecordAccess: Extend the live ranges of the locals that a node accesses.
+//
+// Arguments:
+//    info  - the node
+//    index - its index in the block
+//
+// Notes:
+//    An access counts up to the end of its tree. An operand can be read later than its node, because the instruction
+//    that reads it was combined with the one of the user, and the code of a node can consist of several instructions.
+//    So a local that is stored to never shares slots with the operands of the store.
+//
+void InterpCodeGen::RecordAccess(const NodeInfo& info, int32_t index)
+{
+    // The position of the block itself comes before the ones of its nodes. A store can start one node earlier, because
+    // its operand is written straight to the local.
+    const int32_t base = m_blockPos[m_block->bbNum] + 2;
+
+    auto access = [=, &info](unsigned lclNum, int32_t first) {
+        LiveRange& range = m_lclRanges[lclNum];
+        range.Extend(base + first, base + info.treeEnd);
+        // The filter runs in the middle of other code of the method.
+        range.exclusive |= m_inFilter;
+    };
+    if (info.node->OperIs(GT_STORE_LCL_VARS))
+    {
+        GenTreeStoreLclVars* store = info.node->AsStoreLclVars();
+        for (unsigned i = 0; i < store->gtCount; i++)
+        {
+            access(store->GetDestination(i).LclNum, index - 1);
+        }
+    }
+    else
+    {
+        access(info.node->AsLclVarCommon()->GetLclNum(), info.node->OperIsLocalStore() ? index - 1 : index);
+    }
+}
+
+//------------------------------------------------------------------------
+// ComputeLiveRanges: Extend the live ranges of the locals by the blocks where they are live on entry or on exit.
+//
+// Notes:
+//    A local is not live outside of its range, whatever the order of the blocks is, because the range covers all blocks
+//    that the local is live in. So two locals with ranges that do not overlap never hold a value at the same time. That
+//    includes exceptions: what is live into a handler is live in all blocks of the try region.
+//
+void InterpCodeGen::ComputeLiveRanges()
+{
+    Compiler* comp = m_compiler;
+
+    // Only the first and the last block of each local matter.
+    VARSET_TP seen(VarSetOps::MakeEmpty(comp));
+    VARSET_TP live(VarSetOps::MakeEmpty(comp));
+    for (BasicBlock* const block : comp->Blocks())
+    {
+        VarSetOps::Assign(comp, live, block->bbLiveIn);
+        VarSetOps::UnionD(comp, live, block->bbLiveOut);
+        if (comp->bbInFilterBBRange(block))
+        {
+            VarSetOps::Iter iter(comp, live);
+            unsigned        varIndex = 0;
+            while (iter.NextElem(&varIndex))
+            {
+                m_lclRanges[comp->lvaTrackedIndexToLclNum(varIndex)].exclusive = true;
+            }
+        }
+        VarSetOps::DiffD(comp, live, seen);
+        VarSetOps::Iter iter(comp, live);
+        unsigned        varIndex = 0;
+        while (iter.NextElem(&varIndex))
+        {
+            LiveRange& range = m_lclRanges[comp->lvaTrackedIndexToLclNum(varIndex)];
+            if (VarSetOps::IsMember(comp, block->bbLiveIn, varIndex) || (range.last < 0))
+            {
+                range.Extend(m_blockPos[block->bbNum], m_blockPos[block->bbNum]);
+            }
+        }
+        VarSetOps::UnionD(comp, seen, live);
+    }
+
+    VarSetOps::ClearD(comp, seen);
+    int32_t end = m_position;
+    for (BasicBlock* block = comp->fgLastBB; block != nullptr; block = block->Prev())
+    {
+        VarSetOps::Assign(comp, live, block->bbLiveIn);
+        VarSetOps::UnionD(comp, live, block->bbLiveOut);
+        VarSetOps::DiffD(comp, live, seen);
+        VarSetOps::Iter iter(comp, live);
+        unsigned        varIndex = 0;
+        while (iter.NextElem(&varIndex))
+        {
+            LiveRange& range = m_lclRanges[comp->lvaTrackedIndexToLclNum(varIndex)];
+            int32_t    pos   = VarSetOps::IsMember(comp, block->bbLiveOut, varIndex) ? end : m_blockPos[block->bbNum];
+            range.Extend(pos, pos);
+        }
+        VarSetOps::UnionD(comp, seen, live);
+        end = m_blockPos[block->bbNum];
+    }
+
+    // The liveness sets contain the tracked locals only. A struct that contains the homes of its fields is in use while
+    // one of them is.
+    for (unsigned lclNum = 0; lclNum < comp->lvaCount; lclNum++)
+    {
+        LclVarDsc* varDsc = comp->lvaGetDesc(lclNum);
+        LiveRange& range  = m_lclRanges[lclNum];
+        if (!varDsc->lvPromoted)
+        {
+            range.exclusive |= !varDsc->lvTracked;
+            continue;
+        }
+        range.exclusive |= varDsc->IsAddressExposed() || varDsc->lvPinned;
+        for (unsigned i = 0; i < varDsc->lvFieldCnt; i++)
+        {
+            unsigned   fieldNum = varDsc->lvFieldLclStart + i;
+            LiveRange& field    = m_lclRanges[fieldNum];
+            range.exclusive |= field.exclusive || !comp->lvaGetDesc(fieldNum)->lvTracked;
+            if (field.last >= 0)
+            {
+                range.Extend(field.first, field.last);
+            }
+        }
+        range.exclusive |= (range.last < 0);
+    }
+}
+
+InterpCodeGen::SlotKind InterpCodeGen::SlotKindOf(LclVarDsc* varDsc, unsigned slot)
+{
+    if (varTypeIsStruct(varDsc))
+    {
+        ClassLayout* layout = varDsc->GetLayout();
+        return !layout->HasGCPtr() || !layout->IsGCPtr(slot) ? SK_Other : layout->IsGCByRef(slot) ? SK_Byref : SK_Ref;
+    }
+    if (!varTypeIsGC(varDsc))
+    {
+        return SK_Other;
+    }
+    return varDsc->TypeIs(TYP_BYREF) ? (varDsc->lvPinned ? SK_PinnedByref : SK_Byref)
+                                     : (varDsc->lvPinned ? SK_PinnedRef : SK_Ref);
+}
+
+//------------------------------------------------------------------------
+// PlaceLocal: Find slots for a local.
+//
+// Arguments:
+//    local   - the local
+//    slots   - the slots of a part of the frame. So far, they hold locals that start before this one.
+//    canGrow - add slots if there is no room
+//
+// Return Value:
+//    The index of the first slot, or BAD_VAR_NUM if there is no room.
+//
+unsigned InterpCodeGen::PlaceLocal(const PlacedLocal& local, jitstd::vector<FrameSlot>& slots, bool canGrow)
+{
+    LclVarDsc* varDsc = m_compiler->lvaGetDesc(local.lclNum);
+    // No slot is free for a local that is in use from the start
+    size_t start = (local.first == 0) ? slots.size() : 0;
+    for (; start < slots.size(); start++)
+    {
+        unsigned count = 0;
+        while ((count < local.slotCount) && (start + count < slots.size()) &&
+               (slots[start + count].last < local.first) && (slots[start + count].kind == SlotKindOf(varDsc, count)))
+        {
+            count++;
+        }
+        if ((count == local.slotCount) || (canGrow && (start + count == slots.size())))
+        {
+            break;
+        }
+    }
+    if ((start + local.slotCount > slots.size()) && !canGrow)
+    {
+        return BAD_VAR_NUM;
+    }
+    for (unsigned i = 0; i < local.slotCount; i++)
+    {
+        if (start + i == slots.size())
+        {
+            slots.push_back({SlotKindOf(varDsc, i), local.last});
+        }
+        slots[start + i].last = local.last;
+    }
+    return (unsigned)start;
+}
+
+//------------------------------------------------------------------------
+// Layout: Assign frame offsets to locals. In the second pass, locals with separate live ranges can share slots.
+//
+void InterpCodeGen::Layout()
+{
+    Compiler* comp = m_compiler;
+    int32_t   next = 0;
+
+    if (m_lclOffset == nullptr)
+    {
+        m_lclOffset = new (comp, CMK_Codegen) int32_t[comp->lvaCount + 1];
+    }
     for (unsigned i = 0; i < comp->lvaCount; i++)
     {
         m_lclOffset[i] = -1;
     }
-
-    auto sizeOf = [](LclVarDsc* varDsc) -> int32_t {
-        return varTypeIsStruct(varDsc) ? (int32_t)roundUp(varDsc->GetLayout()->GetSize(), 8u) : 8;
-    };
 
     for (unsigned lclNum = 0; lclNum < comp->info.compArgsCount; lclNum++)
     {
@@ -3320,70 +3532,102 @@ void InterpCodeGen::Layout()
     m_constBase = next;
     next += (int32_t)m_consts.size() * 8;
 
-    enum
+    jitstd::vector<PlacedLocal> locals(comp->getAllocator(CMK_Codegen));
+    for (unsigned lclNum = 0; lclNum < comp->lvaCount; lclNum++)
     {
-        Plain,
-        Zeroed,
-        Gc
-    };
-    for (int category = Plain; category <= Gc; category++)
+        LclVarDsc* varDsc   = comp->lvaGetDesc(lclNum);
+        bool       isRetBuf = (lclNum == comp->info.compRetBuffArg);
+        if (!m_lclUsed[lclNum] || (varDsc->lvIsParam && !isRetBuf))
+        {
+            continue;
+        }
+        if (varDsc->lvIsStructField)
+        {
+            if (IsInParent(varDsc))
+            {
+                continue;
+            }
+        }
+        else if (varDsc->lvPromoted && (comp->lvaGetPromotionType(lclNum) == Compiler::PROMOTION_TYPE_INDEPENDENT))
+        {
+            continue;
+        }
+
+        PlacedLocal local;
+        local.lclNum    = lclNum;
+        local.slotCount = varTypeIsStruct(varDsc) ? roundUp(varDsc->GetLayout()->GetSize(), 8u) / 8 : 1;
+        local.first     = 0;
+        local.last      = INT32_MAX;
+        local.zeroed    = !isRetBuf && varDsc->HasGCPtr();
+        if (!local.zeroed && !isRetBuf)
+        {
+            local.zeroed = varDsc->lvTracked ? VarSetOps::IsMember(comp, comp->fgFirstBB->bbLiveIn, varDsc->lvVarIndex)
+                                             : !varDsc->lvIsTemp && comp->info.compInitMem;
+        }
+        if (m_final && (m_lclRanges != nullptr) && !isRetBuf && !m_lclRanges[lclNum].exclusive)
+        {
+            local.first = m_lclRanges[lclNum].first;
+            local.last  = m_lclRanges[lclNum].last;
+        }
+        locals.push_back(local);
+    }
+    if (m_final)
     {
-        if (category == Zeroed)
+        jitstd::sort(locals.begin(), locals.end(), [](const PlacedLocal& a, const PlacedLocal& b) {
+            return (a.first != b.first) ? (a.first < b.first) : (a.lclNum < b.lclNum);
+        });
+    }
+
+    // Slots that are zeroed can be used again for values that need no zero, but not the other way around.
+    jitstd::vector<FrameSlot> plainSlots(comp->getAllocator(CMK_Codegen));
+    m_zeroedSlots.clear();
+    for (PlacedLocal& local : locals)
+    {
+        LclVarDsc* varDsc = comp->lvaGetDesc(local.lclNum);
+        unsigned   slot   = BAD_VAR_NUM;
+        if (!local.zeroed)
         {
-            m_zeroStart = next;
+            slot = PlaceLocal(local, m_zeroedSlots, /* canGrow */ false);
+            if (slot == BAD_VAR_NUM)
+            {
+                m_lclOffset[local.lclNum] = (int32_t)PlaceLocal(local, plainSlots, /* canGrow */ true) * 8;
+                continue;
+            }
+            local.zeroed = true;
         }
-        for (unsigned lclNum = 0; lclNum < comp->lvaCount; lclNum++)
+        else
         {
-            LclVarDsc* varDsc = comp->lvaGetDesc(lclNum);
-            if (!used[lclNum] || (varDsc->lvIsParam && (lclNum != comp->info.compRetBuffArg)))
-            {
-                continue;
-            }
-            if (varDsc->lvIsStructField)
-            {
-                if (IsInParent(varDsc))
-                {
-                    continue;
-                }
-            }
-            else if (varDsc->lvPromoted && (comp->lvaGetPromotionType(lclNum) == Compiler::PROMOTION_TYPE_INDEPENDENT))
-            {
-                continue;
-            }
-            bool isRetBuf = (lclNum == comp->info.compRetBuffArg);
-            bool gc       = !isRetBuf && varDsc->HasGCPtr();
-            bool zero     = false;
-            if (!gc && !isRetBuf && !varDsc->lvIsTemp && comp->info.compInitMem)
-            {
-                zero = !varDsc->lvTracked || VarSetOps::IsMember(comp, comp->fgFirstBB->bbLiveIn, varDsc->lvVarIndex);
-            }
-            else if (!gc && !isRetBuf && varDsc->lvTracked)
-            {
-                zero = VarSetOps::IsMember(comp, comp->fgFirstBB->bbLiveIn, varDsc->lvVarIndex);
-            }
-            if ((gc ? Gc : zero ? Zeroed : Plain) != category)
-            {
-                continue;
-            }
-            m_lclOffset[lclNum] = next;
-            next += sizeOf(varDsc);
+            slot = PlaceLocal(local, m_zeroedSlots, /* canGrow */ true);
         }
-        if (m_retLayout != nullptr)
+        m_lclOffset[local.lclNum] = (int32_t)slot * 8;
+    }
+
+    // The structs that are not locals have slots of their own.
+    auto placeOthers = [&](bool gc) {
+        if ((m_retLayout != nullptr) && (m_retLayout->HasGCPtr() == gc))
         {
-            if (category == (m_retLayout->HasGCPtr() ? Gc : Plain))
-            {
-                m_retHome = next;
-                next += (int32_t)roundUp(m_retLayout->GetSize(), 8u);
-            }
+            m_retHome = next;
+            next += (int32_t)roundUp(m_retLayout->GetSize(), 8u);
         }
         for (size_t i = 0; i < m_structTemps.size(); i++)
         {
-            if (category == (m_structTemps[i].layout->HasGCPtr() ? Gc : Plain))
+            if (m_structTemps[i].layout->HasGCPtr() == gc)
             {
                 m_structTemps[i].offset = next;
                 next += (int32_t)roundUp(m_structTemps[i].layout->GetSize(), 8u);
             }
         }
+    };
+    const int32_t plainStart = next;
+    next += (int32_t)plainSlots.size() * 8;
+    placeOthers(/* gc */ false);
+    m_zeroStart = next;
+    next += (int32_t)m_zeroedSlots.size() * 8;
+    placeOthers(/* gc */ true);
+
+    for (PlacedLocal& local : locals)
+    {
+        m_lclOffset[local.lclNum] += local.zeroed ? m_zeroStart : plainStart;
     }
 
     for (unsigned lclNum = 0; lclNum < comp->lvaCount; lclNum++)
@@ -3394,6 +3638,27 @@ void InterpCodeGen::Layout()
             m_lclOffset[lclNum] = m_lclOffset[varDsc->lvParentLcl] + (int32_t)varDsc->lvFldOffset;
         }
     }
+
+#ifdef DEBUG
+    if (comp->verbose && m_final)
+    {
+        printf("\nFrame offsets of the locals (position of the first and last use):\n");
+        for (const PlacedLocal& local : locals)
+        {
+            printf("  V%02u [%05d..%05d) %-7s", local.lclNum, m_lclOffset[local.lclNum],
+                   m_lclOffset[local.lclNum] + (int)local.slotCount * 8,
+                   varTypeName(comp->lvaGetDesc(local.lclNum)->TypeGet()));
+            if (local.last == INT32_MAX)
+            {
+                printf(" slots of its own\n");
+            }
+            else
+            {
+                printf(" %d..%d\n", local.first, local.last);
+            }
+        }
+    }
+#endif
 
     for (int kind = 0; kind < TK_Count; kind++)
     {
@@ -3667,16 +3932,12 @@ void InterpCodeGen::BuildGCInfo(uint32_t codeSizeBytes)
         }
     };
 
-    for (unsigned lclNum = 0; lclNum < comp->lvaCount; lclNum++)
+    for (unsigned lclNum = 0; lclNum < comp->info.compArgsCount; lclNum++)
     {
         LclVarDsc* varDsc = comp->lvaGetDesc(lclNum);
-        if ((m_lclOffset[lclNum] < 0) || (lclNum == comp->info.compRetBuffArg))
+        if (lclNum == comp->info.compRetBuffArg)
         {
             continue;
-        }
-        if (varDsc->lvIsStructField && (m_lclOffset[varDsc->lvParentLcl] >= 0))
-        {
-            continue; // reported with the struct
         }
         if (varTypeIsStruct(varDsc))
         {
@@ -3685,6 +3946,15 @@ void InterpCodeGen::BuildGCInfo(uint32_t codeSizeBytes)
         else if (varTypeIsGC(varDsc))
         {
             untracked(m_lclOffset[lclNum], varDsc->TypeIs(TYP_BYREF), varDsc->lvPinned);
+        }
+    }
+    for (size_t i = 0; i < m_zeroedSlots.size(); i++)
+    {
+        SlotKind kind = m_zeroedSlots[i].kind;
+        if (kind != SK_Other)
+        {
+            untracked(m_zeroStart + (int32_t)i * 8, (kind == SK_Byref) || (kind == SK_PinnedByref),
+                      (kind == SK_PinnedRef) || (kind == SK_PinnedByref));
         }
     }
     if (m_retLayout != nullptr)
@@ -3766,12 +4036,19 @@ void InterpCodeGen::CompileMethod(void** methodCodePtr, uint32_t* methodCodeSize
     if (comp->opts.OptimizationEnabled())
     {
         comp->fgLateLiveness();
+        m_lclRanges = new (comp, CMK_Codegen) LiveRange[comp->lvaCount + 1];
+        m_blockPos  = new (comp, CMK_Codegen) int32_t[comp->fgBBNumMax + 1];
     }
 
+    FindUsedLocals();
     Layout();
     EmitAll();
 
     m_final = true;
+    if (m_lclRanges != nullptr)
+    {
+        ComputeLiveRanges();
+    }
     Layout();
     EmitAll();
 

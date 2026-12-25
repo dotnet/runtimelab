@@ -2888,6 +2888,169 @@ public unsafe class InterpreterOptimizer
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // Locals that are not in use at the same time share slots of the frame
+
+    private struct RefAndLong
+    {
+        public object O;
+        public long L;
+        public string S;
+    }
+
+    private static RefAndLong MakeRefAndLong(object o, long l) => new RefAndLong { O = o, L = l, S = l.ToString() };
+
+    private static long SumAndCollect(RefAndLong value, int i)
+    {
+        RefAndLong copy = value;
+        copy.L += i;
+        if (i % 50 == 0)
+        {
+            GC.Collect();
+        }
+        return copy.L + copy.S.Length + ((int[])copy.O)[0];
+    }
+
+    private static int MiddleOf(ReadOnlySpan<int> values)
+    {
+        ref readonly int middle = ref values[values.Length / 2];
+        return middle;
+    }
+
+    // Many locals of different kinds, most of them of inlined methods, one after the other
+    [MethodImpl(NoInlining)]
+    private static long LocalsOneAfterTheOther(int i, int[] array)
+    {
+        long result = 0;
+        result += SumAndCollect(MakeRefAndLong(new[] { i }, i), i);
+        string text = "a" + i;
+        result += text.Length;
+        double half = i / 2.0;
+        result += (long)half;
+        result += MiddleOf(array.AsSpan(1));
+        result += SumAndCollect(MakeRefAndLong(new[] { i + 1 }, i + 1), i);
+        for (int j = 0; j < 3; j++)
+        {
+            // Live from one iteration to the next: only `result`
+            object boxed = j + i;
+            RefAndLong inLoop = MakeRefAndLong(new[] { j }, j);
+            result += (int)boxed + SumAndCollect(inLoop, i);
+        }
+        long last = MiddleOf(array.AsSpan(2));
+        object lastBoxed = last;
+        return result + (long)lastBoxed;
+    }
+
+    // `kept` and `sum` are live into the handlers, so nothing may be stored to their slots in the try regions
+    [MethodImpl(NoInlining)]
+    private static string LocalsAndHandlers(int i, int[] array)
+    {
+        string kept = "k" + i;
+        long sum = i;
+        try
+        {
+            RefAndLong first = MakeRefAndLong(array, i);
+            sum += SumAndCollect(first, i);
+            try
+            {
+                string other = "o" + sum;
+                sum += other.Length;
+                sum += array[i % (array.Length + 1)]; // throws for some
+                object boxed = sum;
+                sum = (long)boxed + 1;
+            }
+            finally
+            {
+                string inFinally = kept + sum;
+                sum += inFinally.Length;
+            }
+            RefAndLong second = MakeRefAndLong(array, i + 1);
+            sum += SumAndCollect(second, i);
+        }
+        catch (IndexOutOfRangeException e) when (IsShorter(kept, 1000 + (int)sum % 7))
+        {
+            string message = e.GetType().Name + kept;
+            sum += message.Length;
+        }
+        return kept + sum;
+    }
+
+    private static bool IsShorter(string s, int length)
+    {
+        string copy = s + "x";
+        return copy.Length < length;
+    }
+
+    private sealed class NestedNode
+    {
+        public NestedNode Inner;
+        public int Value;
+        public string Name = "n";
+        public List<int> Items = new List<int>();
+    }
+
+    // Tier 0 needs little stack for this because the methods that are called have returned at the time of the recursion.
+    // Once they are inlined, their locals must not take part in the frame for good.
+    private static void WriteNodes(NestedNode node, StringBuilder text)
+    {
+        if (node == null)
+        {
+            return;
+        }
+        text.Append(node.Value).Append(',');
+        foreach (int item in node.Items)
+        {
+            text.Append(item);
+            text.Append(';');
+        }
+        KeyValuePair<string, NestedNode> pair = new KeyValuePair<string, NestedNode>(node.Name, node);
+        if (pair.Value != null)
+        {
+            text.Append(pair.Key);
+        }
+        WriteNodes(node.Inner, text);
+        text.Append('}');
+    }
+
+    [Fact]
+    public static void LocalsShareSlots()
+    {
+        int[] array = { 1, 2, 3, 4, 5, 6 };
+        for (int i = 0; i < WarmUp; i++)
+        {
+            int digits = i.ToString().Length;
+            int digitsNext = (i + 1).ToString().Length;
+            // Two values with their array and their text, the text and half of the number, two elements, and the loop
+            long expected = (3 * i + digits) + (1 + digits) + (i / 2) + 4 + (3 * i + 2 + digitsNext) + (6 * i + 12) + 5;
+            Assert.Equal(expected, LocalsOneAfterTheOther(i, array));
+
+            long sum = 3 * i + digits + 1;
+            sum += 1 + sum.ToString().Length;
+            bool throws = i % 7 == 6;
+            sum += throws ? 0 : array[i % 7] + 1;
+            sum += 1 + digits + sum.ToString().Length;
+            sum += throws ? nameof(IndexOutOfRangeException).Length + 1 + digits : 2 * i + 1 + digitsNext + 1;
+            Assert.Equal("k" + i + sum, LocalsAndHandlers(i, array));
+        }
+
+        NestedNode node = null;
+        for (int i = 0; i < 2000; i++)
+        {
+            node = new NestedNode { Value = i, Inner = node };
+            node.Items.Add(i);
+        }
+        string nested = null;
+        for (int i = 0; i < 5; i++)
+        {
+            StringBuilder text = new StringBuilder();
+            WriteNodes(node, text);
+            nested ??= text.ToString();
+            Assert.Equal(nested, text.ToString());
+        }
+        Assert.StartsWith("1999,1999;n1998,1998;n", nested);
+        Assert.EndsWith("0,0;n" + new string('}', 2000), nested);
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
     // Calls with the prefix tail., which the C# compiler doesn't emit
 
     [Fact]

@@ -28,11 +28,12 @@ enum RelopCond
 //
 // Every value lives in a slot of the interpreter frame. The frame is
 //
-//   parameters | locals | locals to zero | GC locals | GC temps | other temps | outgoing arguments
+//   parameters | constants | locals | locals to zero and GC locals | GC temps | other temps | outgoing arguments
 //
 // GC slots are zeroed on entry and reported as untracked for the whole method. The bytecode is
-// generated twice: the first pass finds out how many temporaries are needed, the second one
-// uses the final frame layout.
+// generated twice: the first pass finds out how many temporaries are needed and where the locals
+// are accessed, the second one uses the final frame layout. There, locals share slots if they are
+// not in use at the same time and hold the same kind of GC reference.
 //
 // Methods that use something unsupported make the JIT return CORJIT_SKIPPED, and the caller
 // falls back to the regular interpreter compiler.
@@ -52,6 +53,7 @@ class InterpCodeGen
         GenTree* node;
         int32_t  user;      // index of the user in the block, -1 if there is none
         int32_t  root;      // index of the node that this one is emitted with
+        int32_t  treeEnd;   // index of the last node of the tree
         int32_t  loc;       // frame offset of the value
         int8_t   tempKind;  // temp to release once the value is consumed, -1 if there is none
         bool     contained; // emitted as part of its user
@@ -105,11 +107,54 @@ class InterpCodeGen
         bool    is8;
     };
 
+    // What the GC has to know about a slot
+    enum SlotKind : uint8_t
+    {
+        SK_Other,
+        SK_Ref,
+        SK_Byref,
+        SK_PinnedRef,
+        SK_PinnedByref
+    };
+
+    // The part of the method in which a local is in use. Positions number the nodes in the order of the blocks.
+    struct LiveRange
+    {
+        int32_t first     = INT32_MAX;
+        int32_t last      = -1;
+        bool    exclusive = false; // needs slots of its own
+
+        void Extend(int32_t from, int32_t to)
+        {
+            first = min(first, from);
+            last  = max(last, to);
+        }
+    };
+
+    struct FrameSlot
+    {
+        SlotKind kind;
+        int32_t  last; // the slot is free behind this position
+    };
+
+    struct PlacedLocal
+    {
+        unsigned lclNum;
+        unsigned slotCount;
+        int32_t  first;
+        int32_t  last;
+        bool     zeroed; // has to be in the part of the frame that is zeroed on entry
+    };
+
     Compiler* m_compiler;
     bool      m_final = false; // second pass
 
     // Frame layout
     int32_t*     m_lclOffset = nullptr;
+    bool*        m_lclUsed   = nullptr;
+    LiveRange*   m_lclRanges = nullptr; // null if locals do not share slots
+    int32_t*     m_blockPos  = nullptr; // position of the start of each block
+    int32_t      m_position  = 0;       // position of the end of the last block
     int32_t      m_argsSize  = 0;
     int32_t      m_zeroStart = 0;
     int32_t      m_zeroEnd   = 0;
@@ -126,6 +171,7 @@ class InterpCodeGen
     jitstd::vector<int32_t>     m_freeTemps[TK_Count];
     jitstd::vector<StructTemp>  m_structTemps;
     jitstd::vector<ConstSlot>   m_consts;
+    jitstd::vector<FrameSlot>   m_zeroedSlots; // of the locals, from m_zeroStart on
     jitstd::vector<int32_t>     m_code;
     jitstd::vector<void*>       m_dataItems;
     jitstd::vector<NodeInfo>    m_nodes;
@@ -236,14 +282,19 @@ class InterpCodeGen
     int32_t PlaceArg(int32_t* next, ClassLayout* structLayout);
     int32_t ArgumentSlot(int32_t index);
 
-    void Layout();
-    void EmitAll();
-    void PatchBranches();
-    void BuildOutput(void** methodCodePtr, uint32_t* methodCodeSize);
-    void BuildEHInfo();
-    void AddILMapping(IPmappingDscKind kind, const DebugInfo& di);
-    void BuildILMappings();
-    void BuildGCInfo(uint32_t codeSizeBytes);
+    void     FindUsedLocals();
+    void     RecordAccess(const NodeInfo& info, int32_t index);
+    void     ComputeLiveRanges();
+    SlotKind SlotKindOf(LclVarDsc* varDsc, unsigned slot);
+    unsigned PlaceLocal(const PlacedLocal& local, jitstd::vector<FrameSlot>& slots, bool canGrow);
+    void     Layout();
+    void     EmitAll();
+    void     PatchBranches();
+    void     BuildOutput(void** methodCodePtr, uint32_t* methodCodeSize);
+    void     BuildEHInfo();
+    void     AddILMapping(IPmappingDscKind kind, const DebugInfo& di);
+    void     BuildILMappings();
+    void     BuildGCInfo(uint32_t codeSizeBytes);
 
 public:
     InterpCodeGen(Compiler* compiler);
