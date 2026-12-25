@@ -154,14 +154,15 @@ namespace
         const char* methodName,
         const char* className,
         uint32_t token,
-        void* ctx)
+        void* ctx,
+        const char* bytecode = nullptr)
     {
         frameCallback(
             ip, /*stackPointer*/ ip + 0x1000,
             methodName, className,
             /*moduleName*/ "synthetic.managed.dll", /*moduleHandle*/ kManagedModule,
             /*moduleTimestamp*/ 0x600dcafe, /*moduleSize*/ 0x00010000, /*moduleGuid*/ &kSyntheticGuid,
-            /*nativeOffset*/ 0x20, token, /*ilOffset*/ 0x10, ctx);
+            /*nativeOffset*/ 0x20, token, /*ilOffset*/ 0x10, bytecode, ctx);
     }
 
     // Appends a native frame (no managed identity; native_module set).
@@ -177,13 +178,32 @@ namespace
             /*methodName*/ nullptr, /*className*/ nullptr,
             moduleName, moduleHandle,
             /*moduleTimestamp*/ 0x12345678, /*moduleSize*/ 0x00020000, /*moduleGuid*/ &kSyntheticGuid,
-            /*nativeOffset*/ 0x40, /*token*/ 0, /*ilOffset*/ 0, ctx);
+            /*nativeOffset*/ 0x40, /*token*/ 0, /*ilOffset*/ 0, /*bytecode*/ nullptr, ctx);
+    }
+
+    // The registers of a crash contain the synthetic frame pointer, see FillSyntheticContext.
+    bool CheckCrashRegisters(const size_t* registers, size_t count)
+    {
+#if defined(TARGET_APPLE) || (defined(__linux__) && (defined(TARGET_AMD64) || defined(TARGET_ARM64)))
+        for (size_t i = 0; i < count; i++)
+        {
+            if (registers[i] == 0x00007fff0000aab0)
+            {
+                return true;
+            }
+        }
+        return Check(false, "the frame pointer is not among the crash registers");
+#else
+        return Check(count == 0 && registers == nullptr, "unexpected crash registers");
+#endif
     }
 
     // Three thread records: a mixed crash stack with generic names, a managed-only
     // stack, and a native-only stack. No real background threads are created.
     void EnumerateThreadsRichSigsegv(
         uint64_t crashingTid,
+        const size_t* crashRegisters,
+        size_t crashRegisterCount,
         InProcCrashReportThreadCallback threadCallback,
         InProcCrashReportFrameCallback frameCallback,
         void* ctx)
@@ -192,10 +212,12 @@ namespace
         {
             t_signalReportContext->callbackSucceeded = t_signalReportContext->beforeEnumerateCallback() != 0;
         }
+        // Without the field, the managed validation fails, also for reports on demand.
+        const char* bytecode = CheckCrashRegisters(crashRegisters, crashRegisterCount) ? "optimized" : nullptr;
 
         threadCallback(crashingTid, /*isCrashThread*/ true, "System.NullReferenceException", 0x80004003, ctx);
         EmitManagedFrame(frameCallback, 0x000000000040aaaa,
-            "DoWork", "Synthetic.App.Worker`1[System.Int32]", 0x06000001, ctx);
+            "DoWork", "Synthetic.App.Worker`1[System.Int32]", 0x06000001, ctx, bytecode);
         EmitNativeFrame(frameCallback, 0x000000000040bbbb, "libsynthetic.so", kNativeModule, ctx);
         EmitManagedFrame(frameCallback, 0x000000000040cccc,
             "Insert", "Synthetic.App.Dictionary`2[System.String,System.Int32]", 0x06000002, ctx);
@@ -213,6 +235,8 @@ namespace
     // with a managed frame, exercises SIGABRT and the null-exception path.
     void EnumerateThreadsAbort(
         uint64_t crashingTid,
+        const size_t* crashRegisters,
+        size_t crashRegisterCount,
         InProcCrashReportThreadCallback threadCallback,
         InProcCrashReportFrameCallback frameCallback,
         void* ctx)

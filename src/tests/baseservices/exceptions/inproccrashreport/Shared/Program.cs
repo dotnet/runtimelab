@@ -427,7 +427,7 @@ public static class Program
         CheckRegisters(crashed);
         JsonElement frames = GetArray(crashed, "stack_frames", 5);
         CheckContextFrame(frames[0]);
-        CheckManagedFrame(frames[1], 0x40aaaa, "Synthetic.App.Worker`1[System.Int32].DoWork", 0x06000001);
+        CheckManagedFrame(frames[1], 0x40aaaa, "Synthetic.App.Worker`1[System.Int32].DoWork", 0x06000001, "optimized");
         CheckNativeFrame(frames[2], 0x40bbbb, "libsynthetic.so");
         CheckManagedFrame(frames[3], 0x40cccc, "Synthetic.App.Dictionary`2[System.String,System.Int32].Insert", 0x06000002);
         CheckNativeFrame(frames[4], 0x40dddd, "libnative2.so");
@@ -554,7 +554,7 @@ public static class Program
         CheckHex(frame, "stack_pointer", IntPtr.Size == 8 ? 0x7fff0000aaaaUL : 0x7fffaaaaUL);
     }
 
-    private static void CheckManagedFrame(JsonElement frame, ulong ip, string method, uint token)
+    private static void CheckManagedFrame(JsonElement frame, ulong ip, string method, uint token, string? bytecode = null)
     {
         CheckString(frame, "is_managed", "true");
         CheckString(frame, "method_name", method);
@@ -565,6 +565,14 @@ public static class Program
         CheckHex(frame, "native_offset", 0x20);
         CheckHex(frame, "token", token);
         CheckHex(frame, "il_offset", 0x10);
+        if (bytecode is null)
+        {
+            CheckAbsent(frame, "bytecode");
+        }
+        else
+        {
+            CheckString(frame, "bytecode", bytecode);
+        }
         CheckHex(frame, "timestamp", 0x600dcafe);
         CheckHex(frame, "sizeofimage", 0x10000);
     }
