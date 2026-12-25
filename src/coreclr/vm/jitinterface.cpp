@@ -13708,6 +13708,12 @@ PCODE UnsafeJitFunction(PrepareCodeConfig* config,
         {
             interpreterJitInfo.getJitFlagsInternal()->Set(CORJIT_FLAGS::CORJIT_FLAG_TIER0);
         }
+        if ((InterpreterTieringManager::GetMode() != InterpreterTieringManager::Mode::Disabled) &&
+            ftn->IsILStub() && ftn->AsDynamicMethodDesc()->IsMulticastStub())
+        {
+            // This stub has a loop, and stubs are compiled only once
+            interpreterJitInfo.getJitFlagsInternal()->Set(CORJIT_FLAGS::CORJIT_FLAG_TIER1);
+        }
         ret = UnsafeJitFunctionWorker(interpreterMgr, &interpreterJitInfo, nativeCodeVersion, pSizeOfCode);
 
         // If successful, record data.

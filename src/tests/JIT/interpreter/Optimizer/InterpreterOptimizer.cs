@@ -1634,6 +1634,56 @@ public unsafe class InterpreterOptimizer
         }
     }
 
+    private delegate EightLongs StructTarget(ref int calls, EightLongs value, object text);
+
+    [MethodImpl(NoInlining)]
+    private static int CallTargets(Func<int, string, int> targets, int number, string text) => targets(number, text);
+
+    [MethodImpl(NoInlining)]
+    private static long CallTargets(StructTarget targets, ref int calls, EightLongs value, object text) => targets(ref calls, value, text).A;
+
+    // The loop over the targets is an IL stub
+    [Fact]
+    public static void MulticastDelegates()
+    {
+        var called = new List<int>();
+        Func<int, string, int> targets = null;
+        StructTarget structTargets = null;
+        for (int j = 0; j < 5; j++)
+        {
+            int target = j;
+            targets += (number, text) =>
+            {
+                called.Add(target + text.Length);
+                if (number == target)
+                {
+                    GC.Collect(0);
+                }
+                return number >= 0 || target != 2 ? number * 10 + target : throw new InvalidOperationException();
+            };
+            structTargets += (ref int calls, EightLongs value, object text) =>
+            {
+                calls += ((string)text).Length;
+                value.A += target;
+                return value;
+            };
+        }
+        for (int i = 0; i < WarmUp; i++)
+        {
+            called.Clear();
+            Assert.Equal(i * 10 + 4, CallTargets(targets, i, new string('a', i % 3)));
+            Assert.Equal(new[] { i % 3, i % 3 + 1, i % 3 + 2, i % 3 + 3, i % 3 + 4 }, called.ToArray());
+
+            called.Clear();
+            Assert.Throws<InvalidOperationException>(() => CallTargets(targets, -1, ""));
+            Assert.Equal(new[] { 0, 1, 2 }, called.ToArray());
+
+            int calls = i;
+            Assert.Equal(i + 4, CallTargets(structTargets, ref calls, new EightLongs { A = i }, "ab"));
+            Assert.Equal(i + 10, calls);
+        }
+    }
+
     // ------------------------------------------------------------------------------------------------------------
     // Native methods without marshalling. A GC does not have to wait for them, whether the bytecode of the caller is
     // optimized or not, and also if they are called through a pointer. Their stubs are compiled, not interpreted.
