@@ -198,9 +198,9 @@ const int32_t* InterpreterWalker::GetSwitchTarget(int32_t caseIndex) const
     if (caseIndex < 0 || caseIndex >= caseCount)
         return NULL;
 
-    // Each case target is stored as a relative offset from the switch instruction
-    int32_t offset = m_ip[3 + caseIndex];
-    return m_ip + offset;
+    // Each case target is stored as an offset relative to its own slot in the table
+    const int32_t* pSlot = m_ip + 3 + caseIndex;
+    return pSlot + *pSlot;
 }
 
 #endif // FEATURE_INTERPRETER
