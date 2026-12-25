@@ -1536,7 +1536,13 @@ DebuggerJitInfo *DebuggerMethodInfo::FindOrCreateInitAndAddJitInfo(MethodDesc* f
         nativeCodeVersion = pCodeVersionManager->GetNativeCodeVersion(fd, startAddr);
         if (nativeCodeVersion.IsNull())
         {
+#ifdef FEATURE_INTERPRETER
+            // The versions of an interpreted method have the address of its entry point, not of its bytecode
+            CreateDJIsForMethodDesc(fd);
+            return FindJitInfo(fd, startAddr);
+#else
             return NULL;
+#endif // FEATURE_INTERPRETER
         }
     }
     else
@@ -2018,6 +2024,17 @@ void DebuggerMethodInfo::CreateDJIsForMethodDesc(MethodDesc * pMethodDesc)
                 // The DJI may already be populated in the cache, if so CreateInitAndAdd is
                 // a no-op and that is fine.
                 BOOL unusedDjiWasCreated;
+#ifdef FEATURE_INTERPRETER
+                if (codeAddr != itr->GetNativeCode())
+                {
+                    // Frames from before the optimization of an interpreted method still run its first bytecode
+                    InterpByteCodeStart* pReplacedCode = reinterpret_cast<InterpByteCodeStart*>(codeAddr)->Method->pReplacedCode;
+                    if (pReplacedCode != NULL)
+                    {
+                        CreateInitAndAddJitInfo(*itr, (TADDR)pReplacedCode, &unusedDjiWasCreated);
+                    }
+                }
+#endif // FEATURE_INTERPRETER
                 CreateInitAndAddJitInfo(*itr, codeAddr, &unusedDjiWasCreated);
                 LOG((LF_CORDB, LL_INFO10000, "DMI::CDJIFMD Was DJI created? %s\n", (unusedDjiWasCreated ? "true" : "false")));
             }

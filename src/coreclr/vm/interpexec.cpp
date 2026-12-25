@@ -9,6 +9,7 @@
 #include "threads.h"
 #include "gcenv.h"
 #include "interpexec.h"
+#include "interptiering.h"
 #include "frames.h"
 #include "virtualcallstub.h"
 #include "comdelegate.h"
@@ -1744,6 +1745,36 @@ SWITCH_OPCODE:
                 INTOP_CASE(INTOP_NOP) // only the optimizing compiler leaves these in the bytecode
                     ip++;
                     INTOP_NEXT;
+                INTOP_CASE(INTOP_TIER_COUNT)
+                {
+                    int32_t weight = ip[1];
+                    int32_t left = pMethod->tierCounter - weight;
+                    pMethod->tierCounter = left;
+                    ip += 2;
+                    if (UNLIKELY(left <= 0))
+                    {
+                        pFrame->ip = ip;
+                        if (InterpreterTieringManager::OnMethodHot(pMethod) && (weight == INTERP_TIER_COUNT_CALL))
+                        {
+                            // Nothing but the arguments of the frame is in use yet, so run the new bytecode instead
+                            InterpByteCodeStart* pNewCode = pMethod->methodHnd->GetInterpreterCode();
+                            if (pNewCode != NULL)
+                            {
+                                pFrame->startIp = pNewCode;
+                                ip = pNewCode->GetByteCodes();
+                                pFrame->ip = ip;
+                                pMethod = pNewCode->Method;
+                                if (UNLIKELY(stack + pMethod->allocaSize > pThreadContext->pStackEnd))
+                                {
+                                    HandleInterpreterStackOverflow(pInterpreterFrame);
+                                    UNREACHABLE();
+                                }
+                                pThreadContext->pStackPointer = stack + pMethod->allocaSize;
+                            }
+                        }
+                    }
+                    INTOP_NEXT;
+                }
                 INTOP_CASE(INTOP_MEMBAR)
                     minipal_memory_barrier();
                     ip++;

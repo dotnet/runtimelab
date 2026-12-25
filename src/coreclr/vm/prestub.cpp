@@ -1006,6 +1006,35 @@ PCODE MethodDesc::JitCompileCodeLockedEventWrapper(PrepareCodeConfig* pConfig, J
     return pCode;
 }
 
+#ifdef FEATURE_INTERPRETER
+// Direct calls use the same bytecode as calls through the entry point
+static void SetInterpreterCodeFromEntryPoint(MethodDesc* pMD, PCODE entryPoint)
+{
+    STANDARD_VM_CONTRACT;
+
+    auto getInterpreterCode = [entryPoint]() -> InterpByteCodeStart*
+    {
+#ifdef FEATURE_PORTABLE_ENTRYPOINTS
+        return (InterpByteCodeStart*)PortableEntryPoint::GetInterpreterData(entryPoint);
+#else // !FEATURE_PORTABLE_ENTRYPOINTS
+        InterpreterPrecode* pPrecode = InterpreterPrecode::FromEntryPoint(entryPoint);
+        return dac_cast<InterpByteCodeStart*>(VolatileLoad(&pPrecode->GetData()->ByteCodeAddr));
+#endif // FEATURE_PORTABLE_ENTRYPOINTS
+    };
+
+    InterpByteCodeStart* interpreterCode = getInterpreterCode();
+    pMD->SetInterpreterCode(interpreterCode);
+
+    // InterpreterTieringManager can have replaced the bytecode of the entry point in the meantime
+    minipal_memory_barrier();
+    InterpByteCodeStart* latestCode = getInterpreterCode();
+    if (latestCode != interpreterCode)
+    {
+        pMD->ReplaceInterpreterCode(interpreterCode, latestCode);
+    }
+}
+#endif // FEATURE_INTERPRETER
+
 PCODE MethodDesc::JitCompileCodeLocked(PrepareCodeConfig* pConfig, COR_ILMETHOD_DECODER* pilHeader, JitListLockEntry* pEntry, ULONG* pSizeOfCode, bool *pIsInterpreterCode)
 {
     STANDARD_VM_CONTRACT;
@@ -1105,17 +1134,9 @@ PCODE MethodDesc::JitCompileCodeLocked(PrepareCodeConfig* pConfig, COR_ILMETHOD_
     // matching SetNativeCodeInterlocked done after
     // JITCachedFunctionSearchStarted)
 #ifdef FEATURE_INTERPRETER
-    if (*pIsInterpreterCode)
+    if (*pIsInterpreterCode && !pConfig->IsForInterpreterTier1()) // UnsafeJitFunction has replaced the bytecode otherwise
     {
-        InterpByteCodeStart* interpreterCode;
-#ifdef FEATURE_PORTABLE_ENTRYPOINTS
-        interpreterCode = (InterpByteCodeStart*)PortableEntryPoint::GetInterpreterData(pCode);
-#else // !FEATURE_PORTABLE_ENTRYPOINTS
-        InterpreterPrecode* pPrecode = InterpreterPrecode::FromEntryPoint(pCode);
-        interpreterCode = dac_cast<InterpByteCodeStart*>(pPrecode->GetData()->ByteCodeAddr);
-#endif // FEATURE_PORTABLE_ENTRYPOINTS
-
-        pConfig->GetMethodDesc()->SetInterpreterCode(interpreterCode);
+        SetInterpreterCodeFromEntryPoint(pConfig->GetMethodDesc(), pCode);
     }
 #endif // FEATURE_INTERPRETER
 
@@ -1128,6 +1149,12 @@ PCODE MethodDesc::JitCompileCodeLocked(PrepareCodeConfig* pConfig, COR_ILMETHOD_
 #endif
 
         // Another thread beat us to publishing its copy of the JITted code.
+#ifdef FEATURE_INTERPRETER
+        if (*pIsInterpreterCode)
+        {
+            SetInterpreterCodeFromEntryPoint(pConfig->GetMethodDesc(), pOtherCode);
+        }
+#endif // FEATURE_INTERPRETER
         return pOtherCode;
     }
 

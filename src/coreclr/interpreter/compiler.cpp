@@ -2080,7 +2080,7 @@ InterpMethod* InterpCompiler::FinalizeMethodData(void* baseAddressRW, void* base
     InterpMethod* pMethodRX = (InterpMethod*)(rxBase + interpMethodOffset);
     new (pMethodRW) InterpMethod(m_methodHnd, m_ILLocalsOffset, m_totalVarsStackSize, pDataItems,
                                   m_initLocals, m_unmanagedCallersOnly, m_publishSecretStubParam,
-                                  m_methodCodeSize);
+                                  m_methodCodeSize, InterpConfig.InterpTieringThreshold());
 #ifdef FEATURE_READYTORUN_AUXILIARY_MODULES
     assert(m_pEntrySafepointIns != nullptr);
     pMethodRW->auxiliaryEntryOpcodeIndex = m_pEntrySafepointIns->nativeOffset;
@@ -3028,10 +3028,21 @@ void InterpCompiler::EmitBranchToBB(InterpOpcode opcode, InterpBasicBlock *pTarg
     m_pLastNewIns->info.pTargetBB = pTargetBB;
 }
 
+// Count calls and loop iterations, so that the runtime can find the methods that are worth optimizing
+void InterpCompiler::EmitTierCount(int32_t weight)
+{
+    if (m_corJitFlags.IsSet(CORJIT_FLAGS::CORJIT_FLAG_TIER0))
+    {
+        AddIns(INTOP_TIER_COUNT);
+        m_pLastNewIns->data[0] = weight;
+    }
+}
+
 // Emit a loop safepoint and, when enabled, a profiler sampling point
 void InterpCompiler::EmitLoopSafepoint()
 {
     AddIns(INTOP_SAFEPOINT);
+    EmitTierCount(INTERP_TIER_COUNT_LOOP);
 #ifdef PERFTRACING_DISABLE_THREADS
     if (m_emitSamplingProfiler)
         AddIns(INTOP_PROF_SAMPLEPOINT);
@@ -9084,6 +9095,7 @@ void InterpCompiler::GenerateCode(CORINFO_METHOD_INFO* methodInfo)
 #else
     AddIns(INTOP_SAFEPOINT);
 #endif // FEATURE_READYTORUN_AUXILIARY_MODULES
+    EmitTierCount(INTERP_TIER_COUNT_CALL);
 #ifdef PERFTRACING_DISABLE_THREADS
     if (m_emitSamplingProfiler)
         AddIns(INTOP_PROF_SAMPLEPOINT);

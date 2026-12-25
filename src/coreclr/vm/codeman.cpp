@@ -41,6 +41,7 @@
 #endif // HOST_64BIT
 
 #include "perfmap.h"
+#include "interptiering.h"
 
 // Default number of jump stubs in a jump stub block
 #define DEFAULT_JUMPSTUBS_PER_BLOCK  32
@@ -1948,7 +1949,8 @@ enum JIT_LOAD_JIT_ID
     JIT_LOAD_MAIN = 500,    // The "main" JIT. Normally, this is named "clrjit.dll". Start at a number that is somewhat uncommon (i.e., not zero or 1) to help distinguish from garbage, in process dumps.
     // 501 is JIT_LOAD_LEGACY on some platforms; please do not reuse this value.
     JIT_LOAD_ALTJIT = 502,   // An "altjit". By default, named something like "clrjit_<targetos>_<target_arch>_<host_arch>.dll". Used both internally, as well as externally for JIT CTP builds.
-    JIT_LOAD_INTERPRETER = 503 // The interpreter compilation phase. Named "clrinterpreter.dll".
+    JIT_LOAD_INTERPRETER = 503, // The interpreter compilation phase. Named "clrinterpreter.dll".
+    JIT_LOAD_INTERPRETER_OPTIMIZER = 504 // The JIT that optimizes interpreted methods. Named something like "clrjit_universal_interp_<host_arch>.dll".
 };
 
 enum JIT_LOAD_STATUS
@@ -1988,6 +1990,7 @@ JIT_LOAD_DATA g_JitLoadData;
 
 #ifdef FEATURE_INTERPRETER
 JIT_LOAD_DATA g_interpreterLoadData;
+JIT_LOAD_DATA g_interpreterOptimizerLoadData;
 #endif // FEATURE_INTERPRETER
 
 CORINFO_OS getClrVmOs();
@@ -3846,6 +3849,8 @@ void EECodeGenManager::RemoveCodeHeapFromDomainList(CodeHeap *pHeap, LoaderAlloc
 InterpreterJitManager::InterpreterJitManager()
     : m_interpreter(NULL)
     , m_interpreterHandle(NULL)
+    , m_optimizer(NULL)
+    , m_optimizerHandle(NULL)
     , m_interpreterLoadLock(CrstSingleUseLock)
 {
     LIMITED_METHOD_CONTRACT;
@@ -3884,6 +3889,17 @@ BOOL InterpreterJitManager::LoadInterpreter()
     IfFailThrow(CLRConfig::GetConfigValue(CLRConfig::INTERNAL_InterpreterPath, &interpreterPath));
 #endif
     LoadAndInitializeJIT(ExecutionManager::GetInterpreterName() DEBUGARG(interpreterPath), &m_interpreterHandle, &newInterpreter, &g_interpreterLoadData, getClrVmOs());
+
+    if (InterpreterTieringManager::GetMode() != InterpreterTieringManager::Mode::Disabled)
+    {
+        g_interpreterOptimizerLoadData.jld_id = JIT_LOAD_INTERPRETER_OPTIMIZER;
+        LoadAndInitializeJIT(ExecutionManager::GetInterpreterOptimizerName() DEBUGARG(NULL), &m_optimizerHandle, &m_optimizer, &g_interpreterOptimizerLoadData, getClrVmOs());
+        if (m_optimizer == NULL)
+        {
+            // Not every build contains it. No method has been compiled yet, so none has counters.
+            InterpreterTieringManager::Disable();
+        }
+    }
 #endif // FEATURE_STATICALLY_LINKED && !FEATURE_DYNAMIC_CODE_COMPILED
 
     // Publish the interpreter.
@@ -5675,6 +5691,26 @@ LPCWSTR ExecutionManager::GetInterpreterName()
     }
 
     return pwzInterpreterName;
+}
+
+LPCWSTR ExecutionManager::GetInterpreterOptimizerName()
+{
+    STANDARD_VM_CONTRACT;
+
+    LPWSTR pwzOptimizerNameMaybe = NULL;
+    IfFailThrow(CLRConfig::GetConfigValue(CLRConfig::EXTERNAL_InterpOptimizerName, &pwzOptimizerNameMaybe));
+    if (pwzOptimizerNameMaybe != NULL)
+    {
+        return pwzOptimizerNameMaybe;
+    }
+
+#if defined(HOST_AMD64)
+    return MAKEDLLNAME_W(W("clrjit_universal_interp_x64"));
+#elif defined(HOST_ARM64)
+    return MAKEDLLNAME_W(W("clrjit_universal_interp_arm64"));
+#else
+    return NULL; // there is no optimizer for this platform
+#endif
 }
 #endif // FEATURE_INTERPRETER
 

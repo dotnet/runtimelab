@@ -363,6 +363,7 @@ set(VM_SOURCES_WKS
     interoputil.cpp
     interpexec.cpp
     interpframeallocator.cpp
+    interptiering.cpp
     invokeutil.cpp
     jithelpers.cpp
     jitinterfacegen.cpp
@@ -480,6 +481,7 @@ set(VM_HEADERS_WKS
     interoputil.inl
     interpexec.h
     interpframeallocator.h
+    interptiering.h
     callstubgenerator.h
     invokeutil.h
     managedmdimport.hpp

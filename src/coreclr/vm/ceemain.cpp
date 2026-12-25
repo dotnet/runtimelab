@@ -222,6 +222,7 @@
 #endif // FEATURE_INPROC_CRASHREPORT
 
 #include "genanalysis.h"
+#include "interptiering.h"
 
 #ifdef HAVE_GCCOVER
 #include "cdacstress.h"
@@ -707,6 +708,10 @@ void EEStartupHelper()
 
 #if defined(FEATURE_INTERPRETER) && !defined(TARGET_WASMARCH)
         InitCallStubGenerator();
+#endif // FEATURE_INTERPRETER
+
+#ifdef FEATURE_INTERPRETER
+        InterpreterTieringManager::StaticInitialize();
 #endif // FEATURE_INTERPRETER
 
 #ifdef FEATURE_INLINE_TRACKING

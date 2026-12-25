@@ -299,6 +299,8 @@ RETAIL_CONFIG_STRING_INFO(EXTERNAL_InterpreterName, W("InterpreterName"), "Prima
 CONFIG_STRING_INFO(INTERNAL_InterpreterPath, W("InterpreterPath"), "Full path to the interpreter to use")
 RETAIL_CONFIG_STRING_INFO(EXTERNAL_Interpreter, W("Interpreter"), "Enables Interpreter and selectively limits it to the specified methods.")
 RETAIL_CONFIG_DWORD_INFO(EXTERNAL_InterpMode, W("InterpMode"), 0, "Enables Interpreter for a subset of all methods depending on the specified mode.")
+RETAIL_CONFIG_DWORD_INFO(EXTERNAL_InterpTieredCompilation, W("InterpTieredCompilation"), 0, "1: compile interpreted methods that run often again with an optimizing compiler, on a background thread; 2: on the thread that runs them, for testing.")
+RETAIL_CONFIG_STRING_INFO(EXTERNAL_InterpOptimizerName, W("InterpOptimizerName"), "Optimizing compiler to use for InterpTieredCompilation")
 #endif // FEATURE_INTERPRETER
 
 RETAIL_CONFIG_DWORD_INFO(EXTERNAL_JitHostMaxSlabCache, W("JitHostMaxSlabCache"), 0x1000000, "Sets jit host max slab cache size, 16MB default")

@@ -2020,6 +2020,13 @@ public:
         VolatileStore(&m_interpreterCode, interpreterCode);
     }
 
+    // Replaces the bytecode by a better version. Does nothing if other code became active in the meantime.
+    void ReplaceInterpreterCode(PTR_InterpByteCodeStart oldCode, PTR_InterpByteCodeStart newCode)
+    {
+        LIMITED_METHOD_CONTRACT;
+        InterlockedCompareExchangeT(&m_interpreterCode, newCode, oldCode);
+    }
+
     // Call this if the m_interpreterCode will never be set to a valid value
     void PoisonInterpreterCode()
     {
@@ -2399,6 +2406,7 @@ private:
     PCODE GetPrecompiledCode(PrepareCodeConfig* pConfig, bool shouldTier);
     PCODE GetPrecompiledR2RCode(PrepareCodeConfig* pConfig);
     PCODE GetMulticoreJitCode(PrepareCodeConfig* pConfig, bool* pWasTier0);
+    friend class InterpreterTieringManager;
     PCODE JitCompileCode(PrepareCodeConfig* pConfig);
     PCODE JitCompileCodeLockedEventWrapper(PrepareCodeConfig* pConfig, JitListLockEntry* pEntry);
     PCODE JitCompileCodeLocked(PrepareCodeConfig* pConfig, COR_ILMETHOD_DECODER* pilHeader, JitListLockEntry* pLockEntry, ULONG* pSizeOfCode, bool *pIsInterpreterCode);
@@ -2476,6 +2484,10 @@ public:
     virtual CORJIT_FLAGS GetJitCompilationFlags();
 #ifdef FEATURE_ON_STACK_REPLACEMENT
     virtual unsigned GetILOffset() const { return 0; }
+#endif
+#ifdef FEATURE_INTERPRETER
+    // Whether this is the second compilation of an interpreted method, see InterpreterTieringManager
+    virtual bool IsForInterpreterTier1() const { return false; }
 #endif
     BOOL ProfilerRejectedPrecompiledCode();
     BOOL ReadyToRunRejectedPrecompiledCode();

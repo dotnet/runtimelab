@@ -1998,6 +1998,15 @@ public:
     virtual ICorJitCompiler* GetCompiler() = 0;
     virtual ICorJitCompiler* GetAltCompiler() = 0;
 
+#ifdef FEATURE_INTERPRETER
+    // The compiler to try first for methods with CORJIT_FLAG_TIER1, if there is another one than GetCompiler()
+    virtual ICorJitCompiler* GetOptimizingCompiler()
+    {
+        LIMITED_METHOD_CONTRACT;
+        return NULL;
+    }
+#endif // FEATURE_INTERPRETER
+
     virtual PTR_EXCEPTION_CLAUSE_TOKEN GetNextEHClause(EH_CLAUSE_ENUMERATOR* pEnumState,
                                                        EE_ILEXCEPTION_CLAUSE* pEHclause);
 
@@ -2550,6 +2559,7 @@ public:
 
 #ifdef FEATURE_INTERPRETER
     static LPCWSTR         GetInterpreterName();
+    static LPCWSTR         GetInterpreterOptimizerName();
 
     static ICodeManager*   GetInterpreterCodeManager()
     {
@@ -3006,6 +3016,8 @@ class InterpreterJitManager final : public EECodeGenManager
 public:
     ICorJitCompiler *   m_interpreter;
     HINSTANCE           m_interpreterHandle;
+    ICorJitCompiler *   m_optimizer; // see InterpreterTieringManager
+    HINSTANCE           m_optimizerHandle;
 
     InterpreterJitManager();
 
@@ -3017,6 +3029,12 @@ public:
     virtual ICorJitCompiler* GetAltCompiler()
     {
         return NULL;
+    }
+
+    virtual ICorJitCompiler* GetOptimizingCompiler()
+    {
+        LIMITED_METHOD_CONTRACT;
+        return m_optimizer;
     }
 
     BOOL LoadInterpreter();
