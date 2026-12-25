@@ -234,9 +234,20 @@ The information uses the existing encoder and decoder, with offsets relative to 
 - Outgoing arguments are reported as pinned interior pointers during the call instruction, also while the runtime looks up the
   target, because the callee can report them as well.
 
-An object can stay alive until the method that used it returns, also if the method that used it was inlined. That is allowed, and
-the JIT does the same without optimizations. Two tests expect exact lifetimes and fail: `JIT/Methodical/Arrays/misc/arrres_il_r`
-and `JIT/Directed/lifetime/lifetime1`.
+An object can stay alive until the method that used it returns. That is allowed, and the JIT does the same without optimizations.
+Inlining makes it more visible, because the references of the inlined method then belong to its caller. Some tests expect that an
+object is collected earlier. They can fail if their methods are optimized on the first call, and pass with the default settings.
+Known so far:
+
+- `JIT/Methodical/Arrays/misc/arrres_il_r`
+- `JIT/Directed/lifetime/lifetime1` (on arm64)
+- `GC/API/GC/Finalize`, `GC/API/GC/GetGenerationWR` and `GC/API/GC/KeepAliveNull`
+- `GC/API/GCHandle/HandleCopy` and `GC/API/GCHandle/Weak`
+- `GC/API/WeakReference/Finalize`
+- `GC/Features/KeepAlive/keepaliveother/keepalivescope`
+- `GC/Scenarios/DoublinkList/doublinknoleak`, `GC/Scenarios/Dynamo/dynamo` and `GC/Scenarios/Samples/gc`
+
+All except `arrres_il_r` pass without inlining (`DOTNET_JitNoInline=1` in checked builds).
 
 The JIT already computes the lifetimes, and reporting them would also save zeroing the slots. The difficulty is that an interpreter
 frame that waits for a callee has the same code offset as the instruction after the call. The destination of the call has no valid
@@ -318,8 +329,9 @@ This was tested on macOS arm64 with `FEATURE_DYNAMIC_CODE_COMPILED=0`, which is 
   builds `clr.interpjit`.
 - With `DOTNET_InterpMode=1`, `DOTNET_InterpTieredCompilation=2` and `DOTNET_InterpTieringThreshold=1`, every eligible method is
   compiled by the optimizer when it is first called, including those of the libraries. The test scenario `interpmode1_optimized`
-  runs the existing tests with these settings. The IL tests under `src/tests/JIT` are especially useful, because the optimizer
-  has to handle IL that no C# compiler generates.
+  runs the existing tests with these settings. Methods that are built without optimization are not eligible, so tests that are built
+  this way only test optimized library methods. The IL tests under `src/tests/JIT` are especially useful, because the optimizer has
+  to handle IL that no C# compiler generates.
 - `DOTNET_InterpTieredCompilation=1` tests the replacement of bytecode while methods run, and methods that are called by both kinds
   of bytecode. The test scenario is `interpmode1_tiering`.
 - Checked builds validate the IR after each phase, as for other targets. `DOTNET_JitDump` works and ends with the bytecode.
