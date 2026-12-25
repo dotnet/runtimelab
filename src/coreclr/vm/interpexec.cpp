@@ -1014,6 +1014,14 @@ NOINLINE static void InterpTryActivateDelayedR2RCode(InterpreterFrame* pInterpre
 
 #define NULL_CHECK(o) do { if ((o) == NULL) { INTERP_THROW(kNullReferenceException); } } while (0)
 #define INTERP_THROW(exType) InterpThrow(pFrame, ip, exType)
+// Nothing is ever mapped this close to null. As for compiled code, an access there is an access to a null object: the
+// optimizing compiler adds small offsets to addresses without a null check.
+#ifdef TARGET_WASMARCH
+#define INTERP_NULL_AREA_SIZE 1024 // static data can start here, see maxUncheckedOffsetForNullObject
+#else
+#define INTERP_NULL_AREA_SIZE (64 * 1024)
+#endif
+#define NULL_CHECK_SMALL(o) do { if (UNLIKELY((size_t)(o) < INTERP_NULL_AREA_SIZE)) { INTERP_THROW(kNullReferenceException); } } while (0)
 
 // When enabled, each opcode dispatches directly to the next one via an indirect goto,
 // avoiding the overhead of the central switch dispatch.
@@ -2965,7 +2973,7 @@ SWITCH_OPCODE:
 #define LDIND(dtype, ftype)                                 \
     do {                                                    \
         char *src = LOCAL_VAR(ip[2], char*);                \
-        NULL_CHECK(src);                                    \
+        NULL_CHECK_SMALL(src);                              \
         LOCAL_VAR(ip[1], dtype) = *(ftype*)(src + ip[3]);   \
         ip += 4;                                            \
     } while (0)
@@ -2998,7 +3006,7 @@ SWITCH_OPCODE:
                 INTOP_CASE(INTOP_LDIND_VT)
                 {
                     char *src = LOCAL_VAR(ip[2], char*);
-                    NULL_CHECK(src);
+                    NULL_CHECK_SMALL(src);
                     memcpy(LOCAL_VAR_ADDR(ip[1], void), (char*)src + ip[3], ip[4]);
                     ip += 5;
                     INTOP_NEXT;
@@ -3008,7 +3016,7 @@ SWITCH_OPCODE:
     do                                                              \
     {                                                               \
         char *dst = LOCAL_VAR(ip[1], char*);                        \
-        NULL_CHECK(dst);                                            \
+        NULL_CHECK_SMALL(dst);                                      \
         *(ftype*)(dst + ip[3]) = (ftype)(LOCAL_VAR(ip[2], dtype));  \
         ip += 4;                                                    \
     } while (0)
@@ -3042,7 +3050,7 @@ SWITCH_OPCODE:
                 {
                     char *dst = LOCAL_VAR(ip[1], char*);
                     OBJECTREF storeObj = LOCAL_VAR_OBJREF(ip[2]);
-                    NULL_CHECK(dst);
+                    NULL_CHECK_SMALL(dst);
                     SetObjectReferenceUnchecked((OBJECTREF*)(dst + ip[3]), storeObj);
                     ip += 4;
                     INTOP_NEXT;
@@ -3050,7 +3058,7 @@ SWITCH_OPCODE:
                 INTOP_CASE(INTOP_STIND_VT_NOREF)
                 {
                     char *dest = LOCAL_VAR(ip[1], char*);
-                    NULL_CHECK(dest);
+                    NULL_CHECK_SMALL(dest);
                     memcpyNoGCRefs(dest + ip[3], LOCAL_VAR_ADDR(ip[2], void), ip[4]);
                     ip += 5;
                     INTOP_NEXT;
@@ -3059,7 +3067,7 @@ SWITCH_OPCODE:
                 {
                     MethodTable *pMT = (MethodTable*)pMethod->pDataItems[ip[4]];
                     char *dest = LOCAL_VAR(ip[1], char*);
-                    NULL_CHECK(dest);
+                    NULL_CHECK_SMALL(dest);
                     CopyValueClassUnchecked(dest + ip[3], LOCAL_VAR_ADDR(ip[2], void), pMT);
                     ip += 5;
                     INTOP_NEXT;
@@ -3991,7 +3999,7 @@ CALL_INTERP_METHOD:
                 INTOP_CASE(INTOP_ZEROBLK_IMM)
                 {
                     void* dst = LOCAL_VAR(ip[1], void*);
-                    NULL_CHECK(dst);
+                    NULL_CHECK_SMALL(dst);
                     memset(dst, 0, ip[2]);
                     ip += 3;
                     INTOP_NEXT;
@@ -4522,7 +4530,7 @@ do {                                                                           \
                 INTOP_CASE(INTOP_COMPARE_EXCHANGE_U1)
                 {
                     uint8_t* dst = LOCAL_VAR(ip[2], uint8_t*);
-                    NULL_CHECK(dst);
+                    NULL_CHECK_SMALL(dst);
                     uint8_t newValue = LOCAL_VAR(ip[3], uint8_t);
                     uint8_t comparand = LOCAL_VAR(ip[4], uint8_t);
                     // Since our Interlocked API doesn't support 8-bit exchange, we implement this via a loop and CompareExchange
@@ -4553,7 +4561,7 @@ do {                                                                           \
                 INTOP_CASE(INTOP_COMPARE_EXCHANGE_U2)
                 {
                     uint16_t* dst = LOCAL_VAR(ip[2], uint16_t*);
-                    NULL_CHECK(dst);
+                    NULL_CHECK_SMALL(dst);
                     uint16_t newValue = LOCAL_VAR(ip[3], uint16_t);
                     uint16_t comparand = LOCAL_VAR(ip[4], uint16_t);
                     // Since our Interlocked API doesn't support 16-bit exchange, we implement this via a loop and CompareExchange
@@ -4591,7 +4599,7 @@ do {                                                                           \
 do                                                                      \
 {                                                                       \
     type* dst = (type*)LOCAL_VAR(ip[2], void*);                         \
-    NULL_CHECK(dst);                                                    \
+    NULL_CHECK_SMALL(dst);                                              \
     type newValue = LOCAL_VAR(ip[3], type);                             \
     type comparand = LOCAL_VAR(ip[4], type);                            \
     type old = InterlockedCompareExchangeT(dst, newValue, comparand);   \
@@ -4615,7 +4623,7 @@ do                                                                      \
 do                                                                      \
 {                                                                       \
     type* dst = LOCAL_VAR(ip[2], type*);                                \
-    NULL_CHECK(dst);                                                    \
+    NULL_CHECK_SMALL(dst);                                              \
     type newValue = LOCAL_VAR(ip[3], type);                             \
     type old = InterlockedExchangeT(dst, newValue);                     \
     LOCAL_VAR(ip[1], type) = old;                                       \
@@ -4625,7 +4633,7 @@ do                                                                      \
                 INTOP_CASE(INTOP_EXCHANGE_U1)
                 {
                     uint8_t* dst = LOCAL_VAR(ip[2], uint8_t*);
-                    NULL_CHECK(dst);
+                    NULL_CHECK_SMALL(dst);
                     uint8_t newValue = LOCAL_VAR(ip[3], uint8_t);
                     // Since our Interlocked API doesn't support 8-bit exchange, we implement this via a loop and CompareExchange
                     // This is not optimal, but 8-bit exchange is not a common operation.
@@ -4649,7 +4657,7 @@ do                                                                      \
                 INTOP_CASE(INTOP_EXCHANGE_U2)
                 {
                     uint16_t* dst = LOCAL_VAR(ip[2], uint16_t*);
-                    NULL_CHECK(dst);
+                    NULL_CHECK_SMALL(dst);
                     uint16_t newValue = LOCAL_VAR(ip[3], uint16_t);
                     // Since our Interlocked API doesn't support 16-bit exchange, we implement this via a loop and CompareExchange
                     // This is not optimal, but 16-bit exchange is not a common operation.
@@ -4691,7 +4699,7 @@ do                                                                      \
                 INTOP_CASE(INTOP_EXCHANGEADD_I4)
                 {
                     LONG* dst = LOCAL_VAR(ip[2], LONG*);
-                    NULL_CHECK(dst);
+                    NULL_CHECK_SMALL(dst);
                     LONG newValue = LOCAL_VAR(ip[3], LONG);
                     LONG old = InterlockedExchangeAdd(dst, newValue);
                     LOCAL_VAR(ip[1], LONG) = old;
@@ -4702,7 +4710,7 @@ do                                                                      \
                 INTOP_CASE(INTOP_EXCHANGEADD_I8)
                 {
                     LONG64* dst = LOCAL_VAR(ip[2], LONG64*);
-                    NULL_CHECK(dst);
+                    NULL_CHECK_SMALL(dst);
                     LONG64 newValue = LOCAL_VAR(ip[3], LONG64);
                     LONG64 old = InterlockedExchangeAdd64(dst, newValue);
                     LOCAL_VAR(ip[1], LONG64) = old;
