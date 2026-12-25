@@ -9679,9 +9679,11 @@ void Compiler::impMarkInlineCandidateHelper(GenTreeCall*           call,
 
     if (inlineCandidateInfo->methInfo.EHcount > 0)
     {
-        // We cannot inline methods with EH into filter clauses, even if marked as aggressive inline
+        // We cannot inline methods with EH into filter clauses, even if marked as aggressive inline. The call can also
+        // be in a method that is itself inlined into a filter clause.
         //
-        if (bbInFilterBBRange(compCurBB))
+        if (bbInFilterBBRange(compCurBB) ||
+            (compIsForInlining() && impInlineInfo->InlinerCompiler->bbInFilterBBRange(impInlineInfo->iciBlock)))
         {
             inlineResult->NoteFatal(InlineObservation::CALLSITE_IS_WITHIN_FILTER);
             return;

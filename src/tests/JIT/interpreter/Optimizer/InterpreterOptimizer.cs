@@ -72,6 +72,7 @@ internal struct Bytes24
 public unsafe class InterpreterOptimizer
 {
     private const MethodImplOptions NoInlining = MethodImplOptions.NoInlining;
+    private const MethodImplOptions AggressiveInlining = MethodImplOptions.AggressiveInlining;
 
     // Enough calls to reach the threshold of the project that compiles in the background
     private const int WarmUp = 200;
@@ -2410,6 +2411,73 @@ public unsafe class InterpreterOptimizer
         }
     }
 
+    // Methods with a try region can't be inlined into a filter, even if the call is in a method that is.
+    [MethodImpl(AggressiveInlining)]
+    private static int StoreInFinally(int value)
+    {
+        try
+        {
+            s_calls += value;
+        }
+        finally
+        {
+            s_calls += value * 10;
+        }
+        return value;
+    }
+
+    [MethodImpl(AggressiveInlining)]
+    private static int CallStoreInFinally(int value) => StoreInFinally(value) + 1;
+
+    [MethodImpl(AggressiveInlining)]
+    private static int CallTwice(int value) => CallStoreInFinally(value) + CallStoreInFinally(value * 100);
+
+    private static readonly object s_filterLock = new object();
+
+    [MethodImpl(AggressiveInlining)]
+    private static int LengthWithLock(string value)
+    {
+        lock (s_filterLock)
+        {
+            return value.Length;
+        }
+    }
+
+    [MethodImpl(AggressiveInlining)]
+    private static int CallLengthWithLock(string value) => LengthWithLock(value) + 1;
+
+    [MethodImpl(AggressiveInlining)]
+    private static int InlinedFilter(int number)
+    {
+        try
+        {
+            ThrowNumber(number);
+        }
+        catch when (CallTwice(number) == number * 101 + 2)
+        {
+            return number;
+        }
+        return -1;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int FilterInlinesCalls(int number, string value)
+    {
+        try
+        {
+            ThrowNumber(number);
+        }
+        catch when (CallTwice(number) == 0 || CallLengthWithLock(value) != 4)
+        {
+            return -1;
+        }
+        catch when (CallLengthWithLock(value) == 4)
+        {
+            return InlinedFilter(number + 1);
+        }
+        return -2;
+    }
+
     private static class FilterGeneric<T>
     {
         [MethodImpl(NoInlining)]
@@ -2452,6 +2520,10 @@ public unsafe class InterpreterOptimizer
             s_calls = 0;
             Assert.Equal("d3", FilterAfterCalls(6));
             Assert.Equal(7, s_calls);
+            s_calls = 0;
+            Assert.Equal(3, FilterInlinesCalls(2, "abc"));
+            Assert.Equal((2 + 3) * 101 * 11, s_calls);
+            Assert.False(Monitor.IsEntered(s_filterLock));
             Assert.Equal("ObjectString", FilterGeneric<object>.Test<string>());
             Assert.Equal("is ArgumentException", FilterGeneric<ArgumentException>.Test<object>());
         }
