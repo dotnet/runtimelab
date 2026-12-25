@@ -2556,12 +2556,18 @@ void InterpCompiler::CreateILVars()
         if (hasThisPointerShadowCopyAsParamIndex)
         {
             assert(interpType == InterpTypeO);
-            assert(!hasParamArg); // We don't support both a param arg and a this pointer shadow copy
-            m_paramArgIndex = m_numILVars; // The param arg is stored after the IL locals in the m_pVars array
-            INTERP_DUMP("Set m_paramArgIndex to %d for hasThisPointerShadowCopyAsParamIndex\n", m_paramArgIndex);
+            // The incoming this pointer is stored after the IL locals and the param arg in the m_pVars array. A method has
+            // both of them when it is a synchronized instance method with a generic method argument.
+            m_shadowThisVar = m_numILVars + hasParamArg;
+            if (!hasParamArg)
+            {
+                // The this pointer is the generic context, if the method has one
+                m_paramArgIndex = m_shadowThisVar;
+                INTERP_DUMP("Set m_paramArgIndex to %d for hasThisPointerShadowCopyAsParamIndex\n", m_paramArgIndex);
+            }
         }
 
-        int thisVar = hasThisPointerShadowCopyAsParamIndex ? m_paramArgIndex : 0;
+        int thisVar = hasThisPointerShadowCopyAsParamIndex ? m_shadowThisVar : 0;
         CreateNextLocalVar(thisVar, argClass, interpType, &offset);
         INTERP_DUMP("alloc this var(var %d) to offset %d\n", thisVar, m_pVars[thisVar].offset);
         argIndexOffset++;
@@ -2576,7 +2582,7 @@ void InterpCompiler::CreateILVars()
 
     if (hasContinuationArg)
     {
-        m_continuationArgIndex = (hasParamArg || hasThisPointerShadowCopyAsParamIndex) ? m_numILVars + 1 : m_numILVars;
+        m_continuationArgIndex = m_numILVars + hasParamArg + hasThisPointerShadowCopyAsParamIndex;
         CreateNextLocalVar(m_continuationArgIndex, NULL, InterpTypeO, &offset);
         INTERP_DUMP("alloc continuation var(var %d) to offset %d\n", m_continuationArgIndex, m_pVars[m_continuationArgIndex].offset);
     }
@@ -2635,7 +2641,7 @@ void InterpCompiler::CreateILVars()
         // This is the allocation of memory space for the shadow copy of the this pointer, operations like starg 0, and ldarga 0 will operate on this copy
         CORINFO_CLASS_HANDLE argClass = m_compHnd->getMethodClass(m_methodInfo->ftn);
         CreateNextLocalVar(0, argClass, InterpTypeO, &offset);
-        m_shadowThisVar = index;
+        assert(index == m_shadowThisVar);
         INTERP_DUMP("alloc shadow this var (var %d) to offset %d\n", m_shadowThisVar, m_pVars[0].offset);
         index++; // We need to account for the shadow copy in the variable index
     }
@@ -12124,9 +12130,9 @@ retry_emit:
         // value of the this pointer during the execution of the method. We do that by operating on a
         // local copy of the this pointer instead of the original this pointer for most operations.
 
-        // When this mitigation is enabled, the param arg is the actual input this pointer,
+        // When this mitigation is enabled, m_shadowThisVar is the actual input this pointer,
         // and the arg 0 is the local copy of the this pointer.
-        pMovInst->SetSVar(getParamArgIndex());
+        pMovInst->SetSVar(m_shadowThisVar);
         pMovInst->SetDVar(0);
         pMovInst->ilOffset = pFirstIns->ilOffset; // Match the IL offset of the first real instruction
     }
