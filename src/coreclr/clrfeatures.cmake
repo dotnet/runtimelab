@@ -124,12 +124,22 @@ if(NOT DEFINED FEATURE_INTERPRETER)
   endif()
 endif()
 
+# FEATURE_STATIC_INTERPRETER_OPTIMIZER: Link the optimizing compiler for interpreted code into runtimes that contain the
+# interpreter. All other runtimes load it from a separate library.
+if(NOT DEFINED FEATURE_STATIC_INTERPRETER_OPTIMIZER)
+  set(FEATURE_STATIC_INTERPRETER_OPTIMIZER 0)
+endif()
+if(FEATURE_STATIC_INTERPRETER_OPTIMIZER AND NOT (CLR_CMAKE_TARGET_ARCH_AMD64 OR CLR_CMAKE_TARGET_ARCH_ARM64))
+  message(FATAL_ERROR "The optimizing compiler for interpreted code supports only x64 and arm64.")
+endif()
+
 # FEATURE_INTERPRETER_DIRECT_CALLS: In interpreter-only runtimes, the interpreter and GC info encoder
 # call the VM's JIT-EE implementation directly instead of through the virtual ICorJitInfo interface.
 # JITs and other tools that use ICorJitInfo opt out via the IGNORE_FEATURE_INTERPRETER_DIRECT_CALLS target property.
+# This removes the virtual functions of ICorJitInfo, which the optimizing compiler for interpreted code calls.
 if(NOT DEFINED FEATURE_INTERPRETER_DIRECT_CALLS)
   set(FEATURE_INTERPRETER_DIRECT_CALLS 0)
-  if(NOT FEATURE_DYNAMIC_CODE_COMPILED AND NOT CLR_CROSS_COMPONENTS_BUILD)
+  if(NOT FEATURE_DYNAMIC_CODE_COMPILED AND NOT CLR_CROSS_COMPONENTS_BUILD AND NOT FEATURE_STATIC_INTERPRETER_OPTIMIZER)
     set(FEATURE_INTERPRETER_DIRECT_CALLS ${FEATURE_INTERPRETER})
   endif()
 endif()

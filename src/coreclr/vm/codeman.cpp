@@ -1980,7 +1980,14 @@ struct JIT_LOAD_DATA
 EXTERN_C void jitStartup(ICorJitHost* host);
 EXTERN_C ICorJitCompiler* getJit();
 
+#ifdef FEATURE_STATIC_INTERPRETER_OPTIMIZER
+EXTERN_C void interpOptimizerStartup(ICorJitHost* host);
+EXTERN_C ICorJitCompiler* getInterpOptimizer();
+#endif // FEATURE_STATIC_INTERPRETER_OPTIMIZER
+
 #endif // FEATURE_STATICALLY_LINKED
+
+CORINFO_OS getClrVmOs();
 
 #if !defined(FEATURE_STATICALLY_LINKED) || defined(FEATURE_DYNAMIC_CODE_COMPILED)
 
@@ -1992,8 +1999,6 @@ JIT_LOAD_DATA g_JitLoadData;
 JIT_LOAD_DATA g_interpreterLoadData;
 JIT_LOAD_DATA g_interpreterOptimizerLoadData;
 #endif // FEATURE_INTERPRETER
-
-CORINFO_OS getClrVmOs();
 
 #define LogJITInitializationError(...) \
     LOG((LF_JIT, LL_FATALERROR, __VA_ARGS__)); \
@@ -2165,14 +2170,14 @@ static void LoadAndInitializeJIT(LPCWSTR pwzJitName DEBUGARG(LPCWSTR pwzJitPath)
 #endif // !FEATURE_STATICALLY_LINKED || FEATURE_DYNAMIC_CODE_COMPILED
 
 #ifdef FEATURE_STATICALLY_LINKED
-static ICorJitCompiler* InitializeStaticJIT()
+static ICorJitCompiler* InitializeStaticJIT(void (*pStartup)(ICorJitHost*), ICorJitCompiler* (*pGetJit)())
 {
     ICorJitCompiler* newJitCompiler = NULL;
     EX_TRY
     {
-        jitStartup(JitHost::getJitHost());
+        pStartup(JitHost::getJitHost());
 
-        newJitCompiler = getJit();
+        newJitCompiler = pGetJit();
 
         // We don't need to call getVersionIdentifier(), since the JIT is linked together with the VM.
     }
@@ -2206,7 +2211,7 @@ BOOL EEJitManager::LoadJIT()
     ICorJitCompiler* newJitCompiler = NULL;
 
 #ifdef FEATURE_STATICALLY_LINKED
-    newJitCompiler = InitializeStaticJIT();
+    newJitCompiler = InitializeStaticJIT(jitStartup, getJit);
 #else // !FEATURE_STATICALLY_LINKED
 
     m_JITCompiler = NULL;
@@ -3880,7 +3885,18 @@ BOOL InterpreterJitManager::LoadInterpreter()
 // If both JIT and interpret are available, statically link the JIT. Interpreter can be loaded dynamically
 // via config switch for testing purposes.
 #if defined(FEATURE_STATICALLY_LINKED) && !defined(FEATURE_DYNAMIC_CODE_COMPILED)
-    newInterpreter = InitializeStaticJIT();
+    newInterpreter = InitializeStaticJIT(jitStartup, getJit);
+
+#ifdef FEATURE_STATIC_INTERPRETER_OPTIMIZER
+    if (InterpreterTieringManager::GetMode() != InterpreterTieringManager::Mode::Disabled)
+    {
+        m_optimizer = InitializeStaticJIT(interpOptimizerStartup, getInterpOptimizer);
+        if (m_optimizer != NULL)
+        {
+            m_optimizer->setTargetOS(getClrVmOs());
+        }
+    }
+#endif // FEATURE_STATIC_INTERPRETER_OPTIMIZER
 #else // FEATURE_STATICALLY_LINKED && !FEATURE_DYNAMIC_CODE_COMPILED
     g_interpreterLoadData.jld_id = JIT_LOAD_INTERPRETER;
 
@@ -3894,13 +3910,14 @@ BOOL InterpreterJitManager::LoadInterpreter()
     {
         g_interpreterOptimizerLoadData.jld_id = JIT_LOAD_INTERPRETER_OPTIMIZER;
         LoadAndInitializeJIT(ExecutionManager::GetInterpreterOptimizerName() DEBUGARG(NULL), &m_optimizerHandle, &m_optimizer, &g_interpreterOptimizerLoadData, getClrVmOs());
-        if (m_optimizer == NULL)
-        {
-            // Not every build contains it. No method has been compiled yet, so none has counters.
-            InterpreterTieringManager::Disable();
-        }
     }
 #endif // FEATURE_STATICALLY_LINKED && !FEATURE_DYNAMIC_CODE_COMPILED
+
+    if (m_optimizer == NULL)
+    {
+        // Not every build contains it. No method has been compiled yet, so none has counters.
+        InterpreterTieringManager::Disable();
+    }
 
     // Publish the interpreter.
     m_interpreter = newInterpreter;

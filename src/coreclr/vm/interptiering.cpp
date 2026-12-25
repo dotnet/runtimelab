@@ -63,10 +63,6 @@ void InterpreterTieringManager::StaticInitialize()
 {
     STANDARD_VM_CONTRACT;
 
-#if defined(FEATURE_STATICALLY_LINKED) && !defined(FEATURE_DYNAMIC_CODE_COMPILED)
-    return; // the optimizing compiler is not linked into these runtimes yet
-#endif
-
     if (!g_pConfig->EnableInterpreter())
     {
         return;
