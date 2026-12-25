@@ -321,6 +321,37 @@ bool InlDecisionIsDecided(InlineDecision d)
     }
 }
 
+#ifdef TARGET_INTERP
+//------------------------------------------------------------------------
+// HasLargeAddressTakenStruct: Does the callee take the address of a large struct argument or local?
+//
+// Arguments:
+//    compiler - The Compiler instance of the callee
+//
+// Return Value:
+//    True if it does. Valid after the scan of the callee's IL.
+//
+bool InlineInfo::HasLargeAddressTakenStruct(Compiler* compiler) const
+{
+    const unsigned largeStructSize = 64;
+    const unsigned localCnt        = compiler->info.compMethodInfo->locals.numArgs;
+
+    for (unsigned i = 0; i < argCnt + localCnt; i++)
+    {
+        const InlLclVarInfo& lcl            = lclVarInfo[i];
+        const bool           isAddressTaken = (i < argCnt) ? inlArgInfo[i].argHasLdargaOp : lcl.lclHasLdlocaOp;
+
+        if (isAddressTaken && (lcl.lclTypeInfo == TYP_STRUCT) &&
+            (compiler->typGetObjLayout(lcl.lclTypeHandle)->GetSize() >= largeStructSize))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+#endif // TARGET_INTERP
+
 //------------------------------------------------------------------------
 // InlineContext: default constructor
 

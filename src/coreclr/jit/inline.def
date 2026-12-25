@@ -153,6 +153,7 @@ INLINE_OBSERVATION(IS_VIRTUAL,                bool,   "virtual",                
 INLINE_OBSERVATION(IS_VM_NOINLINE,            bool,   "noinline per VM",                      FATAL,       CALLSITE)
 INLINE_OBSERVATION(IS_WITHIN_CATCH,           bool,   "within catch region",                  FATAL,       CALLSITE)
 INLINE_OBSERVATION(IS_WITHIN_FILTER,          bool,   "within filter region",                 FATAL,       CALLSITE)
+INLINE_OBSERVATION(LARGE_STRUCT_AND_CALLS,    bool,   "large struct local and calls",         FATAL,       CALLSITE)
 INLINE_OBSERVATION(LDARGA_NOT_LOCAL_VAR,      bool,   "ldarga not on local var",              FATAL,       CALLSITE)
 INLINE_OBSERVATION(LDFLD_NEEDS_HELPER,        bool,   "ldfld needs helper",                   FATAL,       CALLSITE)
 INLINE_OBSERVATION(LDVIRTFN_ON_NON_VIRTUAL,   bool,   "ldvirtfn on non-virtual",              FATAL,       CALLSITE)

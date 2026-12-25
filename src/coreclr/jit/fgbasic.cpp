@@ -1090,6 +1090,7 @@ void Compiler::fgFindJumpTargets(const BYTE* codeAddr, IL_OFFSET codeSize, Fixed
                 if (isInlining)
                 {
                     noway_assert(codeAddr < codeEndp - sz);
+                    impInlineInfo->hasCalls = true;
                 }
 
                 if (!makeInlineObservations)
@@ -2519,6 +2520,17 @@ void Compiler::fgFindJumpTargets(const BYTE* codeAddr, IL_OFFSET codeSize, Fixed
                     // The inline is still viable.
                     assert(compInlineResult->IsCandidate());
                 }
+
+#ifdef TARGET_INTERP
+                // A large struct whose address is taken gets its own place in the frame of the caller, and everything
+                // that the callee calls then runs on top of the larger frame. Next to the calls that the callee makes,
+                // the call that inlining saves matters little.
+                if (impInlineInfo->hasCalls && impInlineInfo->HasLargeAddressTakenStruct(this))
+                {
+                    compInlineResult->NoteFatal(InlineObservation::CALLSITE_LARGE_STRUCT_AND_CALLS);
+                    return;
+                }
+#endif // TARGET_INTERP
             }
             else
             {

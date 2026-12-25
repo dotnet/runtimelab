@@ -721,6 +721,11 @@ struct InlineInfo
     }
 
     bool thisDereferencedFirst;
+    bool hasCalls; // Set by the scan of the callee's IL
+
+#ifdef TARGET_INTERP
+    bool HasLargeAddressTakenStruct(Compiler* compiler) const;
+#endif // TARGET_INTERP
 
 #ifdef FEATURE_SIMD
     bool hasSIMDTypeArgLocalOrReturn;
