@@ -19,7 +19,8 @@ executable.
 ### Goals
 
 - Higher throughput of interpreted code that runs often, without a change in behavior.
-- No measurable cost when it is not enabled, see [When the feature is off](#when-the-feature-is-off).
+- Little cost when it is not enabled, up to 1.5 % in the measurements so far, see
+  [When the feature is off](#when-the-feature-is-off).
 - One interpreter: one bytecode format, one execution loop, one frame layout, one model for GC and exception handling.
 - Nothing to maintain twice. The optimizer has no IL importer and no optimizations of its own.
 
@@ -154,8 +155,9 @@ when interpreted code calls them (`MethodDesc::PoisonInterpreterCode`), and repo
 `CORINFO_FLG_COMPILED`.
 
 Inlining also stops when the method has about 200 locals, instead of about 900. The memory that the largest compilation needs
-often stays with the process, and a few methods needed five times as much as all others. The limit does not make the code
-measurably slower.
+often stays with the process, and a few methods needed five times as much as all others. The limit did not make a simulated
+application slower. A very large method with hundreds of small calls can take two to three times as long as without it. That is
+still only a quarter of the time with the interpreter's compiler.
 
 Methods that would need a GS cookie, for example because of a small `localloc`, are not inlined, because the caller could not be
 optimized then. Every `async` method calls such methods.
@@ -268,9 +270,8 @@ The optimizer finds out whether it supports a method before it allocates memory 
 - runtime async methods,
 - explicit tail calls that would need a helper, because the helpers identify the caller by its native return address, and `jmp`,
 - `varargs` methods and methods with `UnmanagedCallersOnlyAttribute`,
-- `localloc`, unless it is small and has a constant size,
+- `localloc`, and structs with fixed buffers, because these methods need a GS cookie,
 - parameters and arguments that need an alignment of more than eight bytes,
-- methods that need a GS cookie,
 - LIR nodes without an implementation.
 
 The caller then uses the interpreter's compiler. This keeps the optimizer simple: a gap costs performance, not correctness.
@@ -305,7 +306,7 @@ size. Without it, `DOTNET_InterpTieredCompilation` has no effect there.
 - `FEATURE_INTERPRETER_DIRECT_CALLS` is off in these builds. It removes the virtual functions of `ICorJitInfo`, and the optimizer
   calls the runtime through them.
 - The optimizer needs no executable memory, and no code is loaded or generated at run time.
-- The library `coreclr` grows by 1.9 MB on arm64, or 0.6 MB compressed.
+- The library `coreclr` grows by 1.9 MB on arm64 (0.8 MB with gzip, 0.6 MB with xz).
 
 This was tested on macOS arm64 with `FEATURE_DYNAMIC_CODE_COMPILED=0`, which is the configuration of iOS, also with
 `DOTNET_ReadyToRun=0` in a process that could not get any executable memory.
