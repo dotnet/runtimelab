@@ -1668,6 +1668,27 @@ bool StrengthReductionContext::TryStrengthReduce()
                 JITDUMP("    Skipping: Candidate has same widened step as primary IV\n");
                 continue;
             }
+
+#ifdef TARGET_INTERP
+            // The new primary IV takes an instruction to update it, so it must replace one. Computing the address of an
+            // array element is a part of the instruction that loads or stores the element, see gtMarkAddrMode.
+            bool replacesInstruction = false;
+            for (int i = 0; i < cursors->Height(); i++)
+            {
+                GenTree* tree = cursors->BottomRef(i).Tree->gtEffectiveVal();
+                if (tree->OperIs(GT_ARR_ADDR))
+                {
+                    tree = tree->AsArrAddr()->Addr();
+                }
+                replacesInstruction |= !tree->IsPartOfAddressMode();
+            }
+
+            if (!replacesInstruction)
+            {
+                JITDUMP("    Skipping: Candidate only computes parts of address modes\n");
+                continue;
+            }
+#endif // TARGET_INTERP
         }
 
         if (TryReplaceUsesWithNewPrimaryIV(cursors, currentIV))

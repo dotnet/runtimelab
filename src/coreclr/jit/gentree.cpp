@@ -5672,6 +5672,95 @@ void Compiler::gtPrepareOperandsForReordering(GenTree** firstOp, GenTree** secon
 //
 bool Compiler::gtMarkAddrMode(GenTree* addr, int* pCostEx, int* pCostSz, var_types type)
 {
+#ifdef TARGET_INTERP
+    // The interpreter has loads and stores of "base + constant" and "base + index * size of the value + constant",
+    // where the index is an unsigned 32-bit value: an array element. Every other address with an index is computed by
+    // an instruction of its own, "base + index * scale + constant". That one is left to CSE, so that accesses to
+    // several fields of an array element share it.
+    auto isConstantAdd = [](GenTree* node) {
+        return node->OperIs(GT_ADD) && !node->gtOverflow() && node->gtGetOp2()->IsIntCnsFitsInI32() &&
+               !node->gtGetOp2()->IsIconHandle();
+    };
+
+    GenTree* const effectiveAddr  = addr->gtEffectiveVal();
+    int const      originalCostEx = effectiveAddr->GetCostEx();
+    int const      originalCostSz = effectiveAddr->GetCostSz();
+    GenTree*       node           = effectiveAddr;
+    while (isConstantAdd(node))
+    {
+        node->gtFlags |= GTF_ADDRMODE_NO_CSE;
+        node = node->gtGetOp1();
+    }
+
+    int costEx = node->GetCostEx();
+    int costSz = node->GetCostSz();
+    if (node->OperIs(GT_ADD) && !node->gtOverflow())
+    {
+        GenTree* base  = node->gtGetOp1();
+        GenTree* index = node->gtGetOp2();
+        if (varTypeIsGC(index) && !varTypeIsGC(base))
+        {
+            std::swap(base, index);
+        }
+
+        if (isConstantAdd(base))
+        {
+            base->gtFlags |= GTF_ADDRMODE_NO_CSE;
+            base = base->gtGetOp1();
+        }
+        if (isConstantAdd(index))
+        {
+            index->gtFlags |= GTF_ADDRMODE_NO_CSE;
+            index = index->gtGetOp1();
+        }
+
+        ssize_t scale = 1;
+        if (index->OperIs(GT_MUL, GT_LSH) && !index->gtOverflowEx() && index->gtGetOp2()->IsIntCnsFitsInI32())
+        {
+            ssize_t const value = index->gtGetOp2()->AsIntCon()->IconValue();
+            scale               = index->OperIs(GT_MUL) ? value : ((ssize_t)1 << (value & 63));
+            index->gtFlags |= GTF_ADDRMODE_NO_CSE;
+            index = index->gtGetOp1();
+        }
+
+        bool isElement = false;
+        if (index->OperIs(GT_CAST) && !index->gtOverflow() && index->IsUnsigned() &&
+            genActualTypeIsInt(index->AsCast()->CastOp()))
+        {
+            index->gtFlags |= GTF_ADDRMODE_NO_CSE;
+            index     = index->AsCast()->CastOp();
+            isElement = (scale == (ssize_t)genTypeSize(type));
+        }
+
+        costEx = base->GetCostEx() + index->GetCostEx();
+        costSz = base->GetCostSz() + index->GetCostSz();
+        if (isElement)
+        {
+            node->gtFlags |= GTF_ADDRMODE_NO_CSE;
+        }
+        else
+        {
+            costEx += 2;
+            costSz += 6;
+        }
+        node->SetCosts(costEx, costSz);
+    }
+
+    // Adjust the costs on the parenting COMMAs.
+    int const costExDelta = originalCostEx - costEx;
+    int const costSzDelta = originalCostSz - costSz;
+    for (GenTree* comma = addr; comma != effectiveAddr; comma = comma->gtGetOp2())
+    {
+        comma->SetCosts(comma->GetCostEx() - costExDelta, comma->GetCostSz() - costSzDelta);
+
+        costEx += comma->gtGetOp1()->GetCostEx();
+        costSz += comma->gtGetOp1()->GetCostSz();
+    }
+
+    *pCostEx += costEx;
+    *pCostSz += costSz;
+    return true;
+#else // !TARGET_INTERP
     GenTree* addrComma = addr;
     addr               = addr->gtEffectiveVal();
 
@@ -5916,17 +6005,6 @@ bool Compiler::gtMarkAddrMode(GenTree* addr, int* pCostEx, int* pCostSz, var_typ
         {
             addrModeCostSz += 1;
         }
-#elif defined(TARGET_INTERP)
-        if (base != nullptr)
-        {
-            addrModeCostEx += base->GetCostEx();
-            addrModeCostSz += base->GetCostSz();
-        }
-        if (idx != nullptr)
-        {
-            addrModeCostEx += idx->GetCostEx();
-            addrModeCostSz += idx->GetCostSz();
-        }
 #else
 #error "Unknown TARGET"
 #endif
@@ -6044,6 +6122,7 @@ bool Compiler::gtMarkAddrMode(GenTree* addr, int* pCostEx, int* pCostSz, var_typ
     } // if (genCreateAddrMode(...))
 
     return false;
+#endif // !TARGET_INTERP
 }
 
 static void SetIndirectStoreEvalOrder(Compiler* comp, GenTreeIndir* store, bool* allowReversal)

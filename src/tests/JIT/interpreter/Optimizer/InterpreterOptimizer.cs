@@ -1106,6 +1106,70 @@ public unsafe class InterpreterOptimizer
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // Fields of array elements: they share the address of the element
+
+    private struct Item
+    {
+        public int A;
+        public float B;
+        public string C;
+        public long D;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string UseItems(Item[] items, Span<Item> span, int[] numbers, int[] others, int start, int count)
+    {
+        long sum = 0;
+        for (int i = start; i < items.Length; i++)
+        {
+            items[i].A += numbers[i] * others[i];
+            sum += items[i].A * items[i].D;
+            if ((i & 1) == 0)
+            {
+                items[i].C = new string('x', i + 1);
+                GC.Collect(0);
+            }
+            items[i].B = items[i].C.Length + 0.5f;
+            sum += span[i + 1].A - span[i + 1].D;
+            others[i] = numbers[i] + 1;
+        }
+        // The index doesn't change and is only valid if the loop runs
+        for (int i = 0; i < count; i++)
+        {
+            items[start + count].D++;
+            sum += items[start + count].D + items[start + count].C.Length;
+        }
+        return $"{sum} {items[^1].A} {items[^1].B} {items[^1].C}";
+    }
+
+    [Fact]
+    public static void FieldsOfElements()
+    {
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Item[] items = new Item[4];
+            for (int k = 0; k < items.Length; k++)
+            {
+                items[k] = new Item { A = k, B = k, C = "c" + k, D = 10 * k };
+            }
+            Item[] copy = items.AsSpan().ToArray();
+            int[] others = { 1, 2, 3, 4 };
+            int[] numbers = { 5, 6, 7, 8 };
+            Assert.Equal("1689 35 2.5 c3", UseItems(items, new Item[5], numbers, others, 0, 2));
+            Assert.Equal("6 7 8 9", string.Join(' ', others));
+            Assert.Equal("5 13 23 35 xxx 22", $"{items[0].A} {items[1].A} {items[2].A} {items[3].A} {items[2].C} {items[2].D}");
+
+            Assert.Equal("0 3 3 c3", UseItems(copy, default, numbers, others, 4, 0));
+            Assert.Equal("0 3 3 c3", UseItems(copy, default, numbers, others, int.MaxValue, 0));
+            Assert.Throws<IndexOutOfRangeException>(() => { UseItems(copy, default, numbers, others, 4, 1); });
+            Assert.Throws<IndexOutOfRangeException>(() => { UseItems(copy, new Item[4], numbers, others, 3, 0); });
+            Assert.Throws<IndexOutOfRangeException>(() => { UseItems(copy, new Item[5], numbers, others, -1, 0); });
+            Assert.Throws<NullReferenceException>(() => { UseItems(null, new Item[5], numbers, others, 0, 0); });
+            Assert.Throws<NullReferenceException>(() => { UseItems(copy, new Item[5], numbers, null, 0, 0); });
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
     // Memory order of volatile accesses
 
     private class Message

@@ -3310,6 +3310,14 @@ GenTree* Compiler::fgMorphIndexAddr(GenTreeIndexAddr* indexAddr)
         addr = gtNewOperNode(GT_ADD, arrPtrType, arrRef, addr);
     }
 
+#ifdef TARGET_INTERP
+    if ((boundsCheck != nullptr) && addr->TypeIs(TYP_BYREF))
+    {
+        // CSE can take this address by itself, see gtMarkAddrMode. It must not move above the bounds check either.
+        addr->SetHasOrderingSideEffect();
+    }
+#endif // TARGET_INTERP
+
     // TODO-Throughput: bash the INDEX_ADDR to ARR_ADDR here instead of creating a new node.
     addr = new (this, GT_ARR_ADDR) GenTreeArrAddr(addr, elemTyp, elemStructType, elemOffs);
 
