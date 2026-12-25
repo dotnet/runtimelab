@@ -6709,12 +6709,6 @@ void ClrRestoreNonvolatileContext(PCONTEXT ContextRecord, size_t targetSSP)
 }
 
 #ifdef FEATURE_INTERPRETER
-InterpThreadContext* Thread::GetInterpThreadContext()
-{
-    LIMITED_METHOD_CONTRACT;
-    return m_pInterpThreadContext;
-}
-
 InterpThreadContext* Thread::GetOrCreateInterpThreadContext()
 {
     CONTRACTL

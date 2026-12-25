@@ -2147,6 +2147,7 @@ NOINLINE // MSVC does not inline functions with exception handlers, and warns ab
 FORCEINLINE
 #endif
 static void* ExecuteInterpretedMethodBody(
+    Thread* thread,
     TransitionBlock* pTransitionBlock,
     TADDR byteCodeAddr,
     void* retBuff,
@@ -2160,12 +2161,12 @@ static void* ExecuteInterpretedMethodBody(
         InterpMethodContextFrame interpMethodContextFrame = {0};
         InterpreterFrame interpreterFrame;
 
-        Frames(TransitionBlock* pTransitionBlock)
-        : interpreterFrame(pTransitionBlock, &interpMethodContextFrame)
+        Frames(Thread* thread, TransitionBlock* pTransitionBlock)
+        : interpreterFrame(thread, pTransitionBlock, &interpMethodContextFrame)
         {
         }
     }
-    frames(pTransitionBlock);
+    frames(thread, pTransitionBlock);
 
     frames.interpMethodContextFrame.startIp = dac_cast<PTR_InterpByteCodeStart>(byteCodeAddr);
     frames.interpMethodContextFrame.pStack = sp;
@@ -2195,7 +2196,7 @@ static void* ExecuteInterpretedMethodBody(
     #error Unsupported architecture
 #endif
 
-    frames.interpreterFrame.Pop();
+    frames.interpreterFrame.Pop(thread);
 
     return frames.interpMethodContextFrame.pRetVal;
 }
@@ -2252,7 +2253,7 @@ NOINLINE static void* ExecuteInterpretedMethodFromUnmanaged(
         }
 #endif // DEBUGGING_SUPPORTED
 
-        retVal = ExecuteInterpretedMethodBody(pTransitionBlock, (TADDR)pInterpreterCode, retBuff, threadContext, sp);
+        retVal = ExecuteInterpretedMethodBody(thread, pTransitionBlock, (TADDR)pInterpreterCode, retBuff, threadContext, sp);
         GCX_COOP_REGION_END();
     }
 
@@ -2270,7 +2271,14 @@ extern "C" void* STDCALL ExecuteInterpretedMethod(TransitionBlock* pTransitionBl
 {
     // Argument registers are in the TransitionBlock
     // The stack arguments are right after the pTransitionBlock
-    InterpThreadContext *threadContext = GetInterpThreadContext();
+
+    // Compiled code calls small interpreted methods in loops, so look up the thread only once here
+    Thread* thread = GetThread();
+    InterpThreadContext *threadContext = thread->GetInterpThreadContext();
+    if (threadContext == nullptr)
+    {
+        threadContext = thread->GetOrCreateInterpThreadContext();
+    }
     int8_t *sp = threadContext->pStackPointer;
 
     InterpByteCodeStart* pInterpreterCode = dac_cast<PTR_InterpByteCodeStart>(byteCodeAddr);
@@ -2280,7 +2288,7 @@ extern "C" void* STDCALL ExecuteInterpretedMethod(TransitionBlock* pTransitionBl
             pTransitionBlock, pInterpreterCode, retBuff, threadContext, sp);
     }
 
-    return ExecuteInterpretedMethodBody(pTransitionBlock, byteCodeAddr, retBuff, threadContext, sp);
+    return ExecuteInterpretedMethodBody(thread, pTransitionBlock, byteCodeAddr, retBuff, threadContext, sp);
 }
 
 void ExecuteInterpretedMethodWithArgs(TADDR targetIp, int8_t* args, size_t argSize, void* retBuff, PCODE callerIp)

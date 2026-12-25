@@ -963,8 +963,10 @@ public:
 #ifdef FEATURE_INTERPRETER
 public:
     PTR_InterpThreadContext m_pInterpThreadContext;
-    InterpThreadContext* GetInterpThreadContext();
+#ifndef DACCESS_COMPILE
+    InterpThreadContext* GetInterpThreadContext() { LIMITED_METHOD_CONTRACT; return m_pInterpThreadContext; }
     InterpThreadContext* GetOrCreateInterpThreadContext();
+#endif // !DACCESS_COMPILE
 #endif // FEATURE_INTERPRETER
 
     inline void SetTHAllocContextObj(TypeHandle th) {LIMITED_METHOD_CONTRACT; m_thAllocContextObj = th; }
