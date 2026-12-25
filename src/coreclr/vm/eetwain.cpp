@@ -2332,13 +2332,9 @@ bool InterpreterCodeManager::EnumGcRefs(PREGDISPLAY     pContext,
             methodName, curOffs));
     }
 
-    if (pCodeInfo->GetJitManager()->IsFilterFunclet(pCodeInfo))
-    {
-        // Filters are the only funclet that run during the 1st pass, and must have
-        // both the leaf and the parent frame reported.  In order to avoid double
-        // reporting of the untracked variables, do not report them for the filter.
-        flags |= NoReportUntracked;
-    }
+    // Unlike the filters in compiled code, the interpreter runs a filter funclet in its own data stack frame and not in
+    // the frame of its parent. The untracked slots of that frame are not reported by the parent, so they need to be
+    // reported here. The slots that the filter doesn't use are zero, see InterpExecMethod.
 
     bool reportScratchSlots;
 
