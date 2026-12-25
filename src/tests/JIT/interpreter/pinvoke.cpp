@@ -21,3 +21,8 @@ EXPORT_IT double sumTwoDoubles (double x, double y)
 {
     return x + y;
 }
+
+EXPORT_IT int callFunction (int (STDMETHODCALLTYPE *function)(int), int x)
+{
+    return function(x);
+}

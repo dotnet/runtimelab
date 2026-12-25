@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk.IL">
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and NativeProjectReference -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Precompiled methods are not interpreted -->
+    <CrossGenTest>false</CrossGenTest>
+    <!-- The interpreter is CoreCLR-VM specific -->
+    <NativeAotIncompatible>true</NativeAotIncompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="TailCallToPInvoke.il" />
+    <NativeProjectReference Include="../CMakeLists.txt" />
+    <CLRTestEnvironmentVariable Include="DOTNET_Interpreter" Value="TailCallToPInvoke:*" />
+  </ItemGroup>
+</Project>
