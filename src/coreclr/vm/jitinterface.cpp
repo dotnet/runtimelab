@@ -58,6 +58,7 @@
 #include "tailcallhelp.h"
 #include "patchpointinfo.h"
 #include "interptiering.h"
+#include "interpexec.h"
 
 #ifdef FEATURE_INTERPRETER_DIRECT_CALLS
 using RuntimeCodeGenInfo = CInterpreterJitInfo;
@@ -11682,6 +11683,7 @@ void CInterpreterJitInfo::WriteCode(EECodeGenManager * jitMgr)
     }
     CONTRACTL_END;
 
+    InterpEncodeOpcodes((InterpByteCodeStart*)((InterpreterCodeHeader*)m_CodeHeader)->GetCodeStartAddress());
     WriteCodeBytes();
     // Now that the code header was written to the final location, publish the code via the nibble map
     NibbleMapSet<InterpreterCodeHeader>();

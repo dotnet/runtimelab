@@ -12,4 +12,13 @@ typedef enum
 } InterpOpcode;
 #undef OPDEF
 
+// In published bytecode, the lower bits of the slot are the opcode. The runtime can use the other bits, see InterpEncodeOpcode.
+#define INTERP_OPCODE_BITS 12
+
+inline InterpOpcode InterpGetOpcode(int32_t slot)
+{
+    static_assert(INTOP_LAST <= (1 << INTERP_OPCODE_BITS), "Too many opcodes");
+    return (InterpOpcode)(slot & ((1 << INTERP_OPCODE_BITS) - 1));
+}
+
 #endif

@@ -156,6 +156,15 @@ struct ExceptionClauseArgs
     OBJECTREF throwable;
 };
 
+// Has to run before bytecode is published
+void InterpInitialize();
+
+// The value that the slot of an opcode has in published bytecode, see InterpGetOpcode
+int32_t InterpEncodeOpcode(InterpOpcode opcode);
+
+// Encodes the opcodes of bytecode that is about to be published
+void InterpEncodeOpcodes(InterpByteCodeStart* pCode);
+
 void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFrame *pFrame, InterpThreadContext *pThreadContext, ExceptionClauseArgs *pExceptionClauseArgs = NULL);
 EXTERN_C FCDECL2(ContinuationObject*, AsyncHelpers_ResumeInterpreterContinuation, ContinuationObject* cont, uint8_t* resultStorage);
 

@@ -36,7 +36,7 @@ void InterpreterWalker::Init(const int32_t* ip, InterpMethod* pInterpMethod)
 int32_t InterpreterWalker::ResolveOpcode(const int32_t* ip) const
 {
     _ASSERTE(ip != NULL);
-    int32_t opcode = *ip;
+    int32_t opcode = InterpGetOpcode(*ip);
 
     // If this is a breakpoint patch, get the original opcode from the patch table
     if (opcode == INTOP_BREAKPOINT)
@@ -48,7 +48,7 @@ int32_t InterpreterWalker::ResolveOpcode(const int32_t* ip) const
             DebuggerControllerPatch* patch = patchTable->GetPatch((CORDB_ADDRESS_TYPE*)ip);
             if (patch != NULL && patch->IsActivated())
             {
-                opcode = (int32_t)patch->opcode;
+                opcode = InterpGetOpcode((int32_t)patch->opcode);
             }
         }
     }

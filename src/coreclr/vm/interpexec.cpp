@@ -1104,8 +1104,8 @@ NOINLINE static void InterpTryActivateDelayedR2RCode(InterpreterFrame* pInterpre
     // A debugger breakpoint on this instruction replaces entry[0] and dispatches the saved opcode, and
     // a concurrent activation may already have rewritten entry[0] after this thread dispatched it.
     int32_t* entry = const_cast<int32_t*>(ip);
-    _ASSERTE(entry[0] == INTOP_SAFEPOINT_TRY_ACTIVATE || entry[0] == INTOP_BREAKPOINT ||
-             entry[0] == INTOP_SAFEPOINT_AND_SKIP);
+    _ASSERTE(InterpGetOpcode(entry[0]) == INTOP_SAFEPOINT_TRY_ACTIVATE || InterpGetOpcode(entry[0]) == INTOP_BREAKPOINT ||
+             InterpGetOpcode(entry[0]) == INTOP_SAFEPOINT_AND_SKIP);
 
     // Reentrant calls interpret while activation is in progress. If activation throws, leave
     // the flag cleared so later calls do not retry it.
@@ -1120,8 +1120,8 @@ NOINLINE static void InterpTryActivateDelayedR2RCode(InterpreterFrame* pInterpre
     }
     // Checked after activation because the debugger can patch entry[0] with INTOP_BREAKPOINT while this
     // thread is in preemptive mode. The breakpoint dispatches the saved opcode, so leave it in place.
-    if (nextActivationFlag == nullptr && entry[0] == INTOP_SAFEPOINT_TRY_ACTIVATE)
-        entry[0] = INTOP_SAFEPOINT_AND_SKIP;
+    if (nextActivationFlag == nullptr && InterpGetOpcode(entry[0]) == INTOP_SAFEPOINT_TRY_ACTIVATE)
+        entry[0] = InterpEncodeOpcode(INTOP_SAFEPOINT_AND_SKIP);
 
     // A non-null flag means another module is still pending.
     entry[1] = static_cast<int32_t>(reinterpret_cast<uintptr_t>(nextActivationFlag));
@@ -1145,15 +1145,31 @@ NOINLINE static void InterpTryActivateDelayedR2RCode(InterpreterFrame* pInterpre
 #define USE_COMPUTED_GOTO 1
 #endif
 
-#if USE_COMPUTED_GOTO
+// The slot of an opcode also holds the position of its handler, see InterpEncodeOpcode, so the dispatch doesn't have to load
+// the address of the handler from a table. GCC can move unlikely handlers to another section, where they are too far away.
+#if USE_COMPUTED_GOTO && defined(HOST_ARM64) && defined(__clang__)
+#define USE_DIRECT_DISPATCH 1
+#endif
+
+#if USE_DIRECT_DISPATCH
+static FORCEINLINE const void* GetHandler(const char* firstHandler, uint32_t opcode)
+{
+    // One instruction. The compiler would use a second one for the shift.
+    const void* handler;
+    asm("add %0, %1, %2, lsr %3" : "=r"(handler) : "r"(firstHandler), "r"((uint64_t)opcode), "I"(INTERP_OPCODE_BITS));
+    return handler;
+}
+
+#define INTOP_CASE(x) LABEL_ ## x:
+#define INTOP_DISPATCH(op) opcode = (uint32_t)(op); goto *(void*)GetHandler(firstHandler, opcode)
+#elif USE_COMPUTED_GOTO
 #define INTOP_CASE(x) LABEL_ ## x:
 #define INTOP_DISPATCH(op) opcode = (uint32_t)(op); goto *s_dispatchTable[opcode]
-#define INTOP_NEXT INTOP_DISPATCH(ip[0])
 #else
 #define INTOP_CASE(x) case x:
 #define INTOP_DISPATCH(op) opcode = (uint32_t)(op); goto SWITCH_OPCODE
+#endif // USE_DIRECT_DISPATCH
 #define INTOP_NEXT INTOP_DISPATCH(ip[0])
-#endif // USE_COMPUTED_GOTO
 #define INTOP_EXIT_FRAME_NO_LOCALLOC goto EXIT_FRAME_IN_LOOP
 #define INTOP_EXIT_FRAME do { pThreadContext->frameDataAllocator.PopInfo(pFrame); INTOP_EXIT_FRAME_NO_LOCALLOC; } while (0)
 
@@ -1798,6 +1814,78 @@ static MethodDesc* TryGetUnboxedTarget(MethodDesc* pMD, UnboxedThis* pUnboxedThi
     return pTarget;
 }
 
+#if USE_DIRECT_DISPATCH
+static const char* s_firstHandler; // the one with the lowest address
+static int32_t s_opcodeSlots[INTOP_LAST];
+
+static void InitializeOpcodeSlots(const void* const* handlers)
+{
+    const char* first = (const char*)handlers[0];
+    for (int i = 1; i < INTOP_LAST; i++)
+    {
+        first = min(first, (const char*)handlers[i]);
+    }
+    for (int i = 0; i < INTOP_LAST; i++)
+    {
+        size_t position = (const char*)handlers[i] - first;
+        if (position >= ((size_t)1 << (32 - INTERP_OPCODE_BITS)))
+        {
+            EEPOLICY_HANDLE_FATAL_ERROR_WITH_MESSAGE(COR_E_EXECUTIONENGINE, W("The interpreter loop is too large\n"));
+        }
+        s_opcodeSlots[i] = (int32_t)((uint32_t)i | ((uint32_t)position << INTERP_OPCODE_BITS));
+    }
+    s_firstHandler = first;
+}
+#endif // USE_DIRECT_DISPATCH
+
+void InterpInitialize()
+{
+    WRAPPER_NO_CONTRACT;
+
+#if USE_DIRECT_DISPATCH
+    // Only the function itself has access to the addresses of its labels
+    InterpExecMethod(NULL, NULL, NULL, NULL);
+#endif // USE_DIRECT_DISPATCH
+}
+
+int32_t InterpEncodeOpcode(InterpOpcode opcode)
+{
+    LIMITED_METHOD_CONTRACT;
+
+#if USE_DIRECT_DISPATCH
+    return s_opcodeSlots[opcode];
+#elif defined(_DEBUG)
+    // Find code that uses the slot as the opcode
+    return (int32_t)((uint32_t)opcode | (~(uint32_t)opcode << INTERP_OPCODE_BITS));
+#else
+    return opcode;
+#endif
+}
+
+void InterpEncodeOpcodes(InterpByteCodeStart* pCode)
+{
+    LIMITED_METHOD_CONTRACT;
+
+#if USE_DIRECT_DISPATCH || defined(_DEBUG)
+    static const uint8_t s_instructionLengths[] = {
+        #define OPDEF(a,b,c,d,e,f) c,
+        #include "intops.def"
+        #undef OPDEF
+    };
+
+    int32_t* ip = const_cast<int32_t*>(pCode->GetByteCodes());
+    const int32_t* end = ip + pCode->Method->codeSize;
+    while (ip < end)
+    {
+        InterpOpcode opcode = (InterpOpcode)*ip;
+        _ASSERTE((uint32_t)opcode < INTOP_LAST);
+        *ip = InterpEncodeOpcode(opcode);
+        ip += (opcode == INTOP_SWITCH) ? 3 + ip[2] : s_instructionLengths[opcode];
+    }
+    _ASSERTE(ip == end);
+#endif // USE_DIRECT_DISPATCH || _DEBUG
+}
+
 void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFrame *pFrame, InterpThreadContext *pThreadContext, ExceptionClauseArgs *pExceptionClauseArgs)
 {
     CONTRACTL
@@ -1806,6 +1894,25 @@ void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFr
         MODE_COOPERATIVE;
     }
     CONTRACTL_END;
+
+#if USE_COMPUTED_GOTO
+    static const void* const s_dispatchTable[] = {
+        #define OPDEF(a,b,c,d,e,f) &&LABEL_ ## a,
+        #include "intops.def"
+        #undef OPDEF
+    };
+    static_assert(sizeof(s_dispatchTable) / sizeof(s_dispatchTable[0]) == INTOP_LAST, "Dispatch table size mismatch");
+#endif // USE_COMPUTED_GOTO
+
+#if USE_DIRECT_DISPATCH
+    if (UNLIKELY(pFrame == NULL))
+    {
+        InitializeOpcodeSlots(s_dispatchTable);
+        return;
+    }
+
+    const char* firstHandler = s_firstHandler;
+#endif // USE_DIRECT_DISPATCH
 
     TADDR resumeSP = 0;
     TADDR resumeIP = 0;
@@ -1864,15 +1971,6 @@ void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFr
     MethodDesc* targetMethod;
     uint32_t opcode;
 
-#if USE_COMPUTED_GOTO
-    static const void* const s_dispatchTable[] = {
-        #define OPDEF(a,b,c,d,e,f) &&LABEL_ ## a,
-        #include "intops.def"
-        #undef OPDEF
-    };
-    static_assert(sizeof(s_dispatchTable) / sizeof(s_dispatchTable[0]) == INTOP_LAST, "Dispatch table size mismatch");
-#endif // USE_COMPUTED_GOTO
-
 MAIN_LOOP:
     try
     {
@@ -1886,7 +1984,7 @@ MAIN_LOOP:
 #else
             opcode = ip[0];
 SWITCH_OPCODE:
-            switch (opcode)
+            switch (InterpGetOpcode(opcode))
             {
 #endif // !USE_COMPUTED_GOTO
 #ifdef DEBUG
@@ -1928,7 +2026,7 @@ SWITCH_OPCODE:
                         if (seqPointOffset >= 0)
                         {
                             callbackIp = pFrame->startIp->GetByteCodes() + seqPointOffset;
-                            _ASSERTE(*callbackIp == INTOP_DEBUG_SEQ_POINT || *callbackIp == INTOP_BREAKPOINT);
+                            _ASSERTE(InterpGetOpcode(*callbackIp) == INTOP_DEBUG_SEQ_POINT || InterpGetOpcode(*callbackIp) == INTOP_BREAKPOINT);
                         }
                         g_pDebugInterface->OnMethodEnter((void*)callbackIp);
                     }
@@ -3724,7 +3822,7 @@ SWITCH_OPCODE:
                 INTOP_CASE(INTOP_CALLVIRT)
                 {
                     pFrame->ip = ip;
-                    frameNeedsTailcallUpdate = (opcode == INTOP_CALLVIRT_TAIL);
+                    frameNeedsTailcallUpdate = (InterpGetOpcode(opcode) == INTOP_CALLVIRT_TAIL);
                     returnOffset = ip[1];
                     callArgsOffset = ip[2];
                     methodSlot = ip[3];
@@ -3786,7 +3884,7 @@ SWITCH_OPCODE:
                 INTOP_CASE(INTOP_CALLI_TAIL)
                 INTOP_CASE(INTOP_CALLI)
                 {
-                    frameNeedsTailcallUpdate = (opcode == INTOP_CALLI_TAIL);
+                    frameNeedsTailcallUpdate = (InterpGetOpcode(opcode) == INTOP_CALLI_TAIL);
                     returnOffset = ip[1];
                     int8_t* returnValueAddress = LOCAL_VAR_ADDR(returnOffset, int8_t);
                     callArgsOffset = ip[2];
@@ -3923,7 +4021,7 @@ SWITCH_OPCODE:
                 INTOP_CASE(INTOP_CALLDELEGATE)
                 {
                     pFrame->ip = ip;
-                    frameNeedsTailcallUpdate = (opcode == INTOP_CALLDELEGATE_TAIL);
+                    frameNeedsTailcallUpdate = (InterpGetOpcode(opcode) == INTOP_CALLDELEGATE_TAIL);
                     returnOffset = ip[1];
                     callArgsOffset = ip[2];
                     methodSlot = ip[3];
@@ -4133,7 +4231,7 @@ SWITCH_OPCODE:
 #endif
                 INTOP_CASE(INTOP_CALL_TAIL)
                 {
-                    frameNeedsTailcallUpdate = (opcode == INTOP_CALL_TAIL);
+                    frameNeedsTailcallUpdate = (InterpGetOpcode(opcode) == INTOP_CALL_TAIL);
                     returnOffset = ip[1];
                     callArgsOffset = ip[2];
                     methodSlot = ip[3];
@@ -5112,9 +5210,9 @@ do                                                                      \
                 INTOP_CASE(INTOP_HANDLE_CONTINUATION)
                 {
                     pFrame->ip = ip;
-                    int32_t helperOffset = opcode == INTOP_HANDLE_CONTINUATION_GENERIC ? 4 : 3;
-                    int32_t ipAdjust = opcode == INTOP_HANDLE_CONTINUATION_GENERIC ? 5 : 4;
-                    int32_t suspendDataOffset = opcode == INTOP_HANDLE_CONTINUATION_GENERIC ? 3 : 2;
+                    int32_t helperOffset = InterpGetOpcode(opcode) == INTOP_HANDLE_CONTINUATION_GENERIC ? 4 : 3;
+                    int32_t ipAdjust = InterpGetOpcode(opcode) == INTOP_HANDLE_CONTINUATION_GENERIC ? 5 : 4;
+                    int32_t suspendDataOffset = InterpGetOpcode(opcode) == INTOP_HANDLE_CONTINUATION_GENERIC ? 3 : 2;
                     InterpAsyncSuspendData *pAsyncSuspendData = (InterpAsyncSuspendData*)pMethod->pDataItems[ip[suspendDataOffset]];
 
                     // Zero out locals that need zeroing
@@ -5137,7 +5235,7 @@ do                                                                      \
                     MethodDesc *pILTargetMethod = NULL;
                     HELPER_FTN_P_PP helperFtn = NULL;
                     HELPER_FTN_P_PPIP helperFtnGeneric = NULL;
-                    if (opcode == INTOP_HANDLE_CONTINUATION_GENERIC)
+                    if (InterpGetOpcode(opcode) == INTOP_HANDLE_CONTINUATION_GENERIC)
                     {
                         helperFtnGeneric = GetPossiblyIndirectHelper<HELPER_FTN_P_PPIP>(pMethod, ip[helperOffset], &pILTargetMethod);
                     }
@@ -5155,7 +5253,7 @@ do                                                                      \
                         // Pass argument to the target method
                         SET_LOCAL_VAR_OBJREF(callArgsOffset, pInterpreterFrame->GetContinuation());
                         LOCAL_VAR(callArgsOffset + INTERP_STACK_SLOT_SIZE, MethodTable*) = pContinuationType;
-                        if (opcode == INTOP_HANDLE_CONTINUATION_GENERIC)
+                        if (InterpGetOpcode(opcode) == INTOP_HANDLE_CONTINUATION_GENERIC)
                         {
                             LOCAL_VAR(callArgsOffset + 2 * INTERP_STACK_SLOT_SIZE, int32_t) = pAsyncSuspendData->keepAliveOffset;
                             LOCAL_VAR(callArgsOffset + 3 * INTERP_STACK_SLOT_SIZE, uintptr_t) = LOCAL_VAR(ip[2], uintptr_t);
@@ -5170,7 +5268,7 @@ do                                                                      \
                     OBJECTREF chainedContinuation = pInterpreterFrame->GetContinuation();
                     pInterpreterFrame->SetContinuation(NULL);
                     Object** pDest = LOCAL_VAR_ADDR(ip[1], Object*);
-                    if (opcode == INTOP_HANDLE_CONTINUATION_GENERIC)
+                    if (InterpGetOpcode(opcode) == INTOP_HANDLE_CONTINUATION_GENERIC)
                     {
                         uintptr_t context = LOCAL_VAR(ip[2], uintptr_t);
                         ip += ipAdjust;
@@ -5439,8 +5537,8 @@ do                                                                      \
 
                         // Now we have an IP to where we should resume execution. This should be an INTOP_HANDLE_CONTINUATION_RESUME opcode
                         // And before it should be an INTOP_HANDLE_CONTINUATION_SUSPEND opcode
-                        _ASSERTE(*ip == INTOP_HANDLE_CONTINUATION_RESUME);
-                        _ASSERTE(*(ip-3) == INTOP_HANDLE_CONTINUATION_SUSPEND);
+                        _ASSERTE(InterpGetOpcode(*ip) == INTOP_HANDLE_CONTINUATION_RESUME);
+                        _ASSERTE(InterpGetOpcode(*(ip-3)) == INTOP_HANDLE_CONTINUATION_SUSPEND);
                         INTOP_NEXT;
                     }
                     ip += 3;

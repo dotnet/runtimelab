@@ -42,7 +42,7 @@ bool InterpreterExecutionControl::ApplyPatch(DebuggerControllerPatch* patch)
 
     // Check if there is already a breakpoint patch at this address
     uint32_t currentOpcode = *(uint32_t*)patch->address;
-    if (currentOpcode == INTOP_BREAKPOINT)
+    if (InterpGetOpcode(currentOpcode) == INTOP_BREAKPOINT)
     {
         LOG((LF_CORDB, LL_INFO1000, "InterpreterEC::ApplyPatch Patch already applied at %p\n",
             patch->address));
@@ -51,7 +51,7 @@ bool InterpreterExecutionControl::ApplyPatch(DebuggerControllerPatch* patch)
 
     patch->opcode = currentOpcode; // Save original opcode
     patch->m_interpActivated = true; // Mark as activated (needed since opcode 0 is valid for interpreter)
-    *(uint32_t*)patch->address = INTOP_BREAKPOINT;
+    *(uint32_t*)patch->address = InterpEncodeOpcode(INTOP_BREAKPOINT);
     LOG((LF_CORDB, LL_INFO10000, "InterpreterEC::ApplyPatch Breakpoint inserted at %p, saved opcode 0x%zx\n",
         patch->address, (size_t)patch->opcode));
 
