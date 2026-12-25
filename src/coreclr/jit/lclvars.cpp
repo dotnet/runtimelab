@@ -1598,7 +1598,8 @@ bool Compiler::StructPromotionHelper::CanPromoteStructType(CORINFO_CLASS_HANDLE 
     {
         structPromotionInfo.containsHoles = true;
 
-        if (treeNodes[0].hasSignificantPadding)
+        // Vector<T> has two fields of eight bytes, even if it is larger. It only gets here if the target has no SIMD types.
+        if (treeNodes[0].hasSignificantPadding || (treeNodes[0].simdTypeHnd != NO_CLASS_HANDLE))
         {
             // Struct has significant data not covered by fields we would promote;
             // this would typically result in dependent promotion, so leave this

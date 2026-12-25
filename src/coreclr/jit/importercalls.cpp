@@ -601,11 +601,13 @@ var_types Compiler::impImportCall(OPCODE                  opcode,
                 call = gtNewCallNode(CT_USER_FUNC, callInfo->hMethod, callRetTyp, di);
                 call->gtFlags |= GTF_CALL_VIRT_VTABLE;
 
+#ifndef TARGET_INTERP
                 if (opts.OptimizationEnabled())
                 {
                     // Mark this method to expand the virtual call target early in fgMorphCall
                     call->AsCall()->SetExpandedEarly();
                 }
+#endif // !TARGET_INTERP
                 break;
             }
 
@@ -613,6 +615,19 @@ var_types Compiler::impImportCall(OPCODE                  opcode,
             {
                 assert(!(mflags & CORINFO_FLG_STATIC)); // can't call a static method
                 assert(!(clsFlags & CORINFO_FLG_VALUECLASS));
+
+#ifdef TARGET_INTERP
+                // The interpreter resolves virtual and interface calls itself, except when the target
+                // depends on a generic context.
+                if ((sig->sigInst.methInstCount == 0) &&
+                    ((info.compCompHnd->getClassAttribs(info.compCompHnd->getMethodClass(callInfo->hMethod)) &
+                      CORINFO_FLG_SHAREDINST) == 0))
+                {
+                    call = gtNewCallNode(CT_USER_FUNC, callInfo->hMethod, callRetTyp, di);
+                    call->gtFlags |= GTF_CALL_VIRT_VTABLE;
+                    break;
+                }
+#endif // TARGET_INTERP
 
                 const bool needsFatPointerHandling =
                     (sig->sigInst.methInstCount != 0) && IsTargetAbi(CORINFO_NATIVEAOT_ABI);
@@ -1259,10 +1274,10 @@ DEVIRT:
 
 DONE:
 
-#if defined(DEBUG) || defined(TARGET_WASMARCH)
+#if defined(DEBUG) || defined(TARGET_WASMARCH) || defined(TARGET_INTERP)
     // In debug we want to be able to register callsites with the EE.
     assert(call->AsCall()->callSig == nullptr);
-#ifdef TARGET_WASMARCH
+#if defined(TARGET_WASMARCH) || defined(TARGET_INTERP)
     call->AsCall()->callSig = new (this, CMK_ASTNode) CORINFO_SIG_INFO;
 #else
     call->AsCall()->callSig = new (this, CMK_DebugOnly) CORINFO_SIG_INFO;
@@ -3354,6 +3369,15 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
         }
     }
 
+#ifdef TARGET_INTERP
+    if (ni == NI_PRIMITIVE_ConvertToIntegerNative)
+    {
+        // Call the method, see impDependsOnHardware. Leave the method itself to the interpreter's compiler.
+        return mustExpand ? impUnsupportedNamedIntrinsic(CORINFO_HELP_THROW_NOT_IMPLEMENTED, method, sig, mustExpand)
+                          : nullptr;
+    }
+#endif // TARGET_INTERP
+
     // We specially support the following on all platforms to allow for dead
     // code optimization and to more generally support recursive intrinsics.
 
@@ -4533,12 +4557,12 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
                 {
                     break;
                 }
-#if !defined(TARGET_XARCH) && !defined(TARGET_ARM64)
+#if !defined(TARGET_XARCH) && !defined(TARGET_ARM64) && !defined(TARGET_INTERP)
                 else if (genTypeSize(retType) < 4)
                 {
                     break;
                 }
-#endif // !defined(TARGET_XARCH) && !defined(TARGET_ARM64)
+#endif // !defined(TARGET_XARCH) && !defined(TARGET_ARM64) && !defined(TARGET_INTERP)
 
                 if ((retType == TYP_REF) &&
                     (impStackTop(1).val->IsIntegralConst(0) || impStackTop(1).val->IsIconHandle(GTF_ICON_OBJ_HDL)))
@@ -4579,12 +4603,12 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
                 {
                     break;
                 }
-#if !defined(TARGET_XARCH) && !defined(TARGET_ARM64)
+#if !defined(TARGET_XARCH) && !defined(TARGET_ARM64) && !defined(TARGET_INTERP)
                 else if (genTypeSize(retType) < 4)
                 {
                     break;
                 }
-#endif // !defined(TARGET_XARCH) && !defined(TARGET_ARM64)
+#endif // !defined(TARGET_XARCH) && !defined(TARGET_ARM64) && !defined(TARGET_INTERP)
 
                 if ((retType == TYP_REF) &&
                     (impStackTop().val->IsIntegralConst(0) || impStackTop().val->IsIconHandle(GTF_ICON_OBJ_HDL)))
@@ -5936,7 +5960,7 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
                 }
 #endif // TARGET_RISCV64
 
-#if !defined(FEATURE_HW_INTRINSICS) && !defined(TARGET_RISCV64)
+#if !defined(FEATURE_HW_INTRINSICS) && !defined(TARGET_RISCV64) && !defined(TARGET_INTERP)
                 if (isNative)
                 {
                     GenTree* op2 = impImplicitR4orR8Cast(impPopStack().val, callType);
@@ -5956,7 +5980,7 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
                     impStoreToTemp(temp, minMax, CHECK_SPILL_NONE);
                     retNode = gtNewLclvNode(temp, callType);
                 }
-#endif // !FEATURE_HW_INTRINSICS && !TARGET_RISCV64
+#endif // !FEATURE_HW_INTRINSICS && !TARGET_RISCV64 && !TARGET_INTERP
             }
 
             // TODO-CQ: Returning this as an intrinsic blocks inlining and is undesirable
@@ -5971,7 +5995,7 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
     {
 #ifdef TARGET_WASMARCH
         NYI_WASM("Unhandled must expand intrinsic");
-#else
+#elif !defined(TARGET_INTERP) // which leaves such methods to the simple interpreter compiler
         assert(!"Unhandled must expand intrinsic, throwing NotImplementedException");
 #endif
         return impUnsupportedNamedIntrinsic(CORINFO_HELP_THROW_NOT_IMPLEMENTED, method, sig, mustExpand);
@@ -7617,6 +7641,10 @@ GenTree* Compiler::impTransformThis(GenTree*                thisPtr,
 
 bool Compiler::impCanPInvokeInline()
 {
+#ifdef TARGET_INTERP
+    // P/Invokes go through their IL stubs.
+    return false;
+#endif // TARGET_INTERP
     return getInlinePInvokeEnabled() && (!opts.compDbgCode) && (compCodeOpt() != SMALL_CODE) &&
            (!opts.compNoPInvokeInlineCB) // profiler is preventing inline pinvoke
         ;
@@ -9610,6 +9638,17 @@ void Compiler::impMarkInlineCandidateHelper(GenTreeCall*           call,
         return;
     }
 
+#ifdef TARGET_INTERP
+    if ((methAttr & CORINFO_FLG_INTRINSIC) != 0)
+    {
+        if (impDependsOnHardware(lookupNamedIntrinsic(fncHandle)))
+        {
+            inlineResult->NoteFatal(InlineObservation::CALLEE_IS_NOINLINE);
+            return;
+        }
+    }
+#endif // TARGET_INTERP
+
     /* Cannot inline synchronized methods */
 
     if (methAttr & CORINFO_FLG_SYNCH)
@@ -9836,6 +9875,22 @@ bool Compiler::IsTargetIntrinsic(NamedIntrinsic intrinsicName)
             return false;
     }
 
+#elif defined(TARGET_INTERP)
+    switch (intrinsicName)
+    {
+        case NI_System_Math_Abs:
+        case NI_System_Math_Ceiling:
+        case NI_System_Math_Floor:
+        case NI_System_Math_MaxNative:
+        case NI_System_Math_MinNative:
+        case NI_System_Math_Round:
+        case NI_System_Math_Sqrt:
+        case NI_System_Math_Truncate:
+            return true;
+
+        default:
+            return false;
+    }
 #elif defined(TARGET_WASMARCH)
 
     // TODO-WASM-CQ: we can likely support more intrinsics here
@@ -10161,7 +10216,9 @@ void Compiler::impDevirtualizeCall(GenTreeCall*            call,
     // It may or may not know enough to devirtualize...
     if (isInterface)
     {
+#ifndef TARGET_INTERP // which marks all virtual and interface calls as vtable calls
         assert(call->IsVirtualStub() || call->IsGenericVirtual(this));
+#endif // !TARGET_INTERP
         JITDUMP("--- base class is interface\n");
     }
 
@@ -11628,6 +11685,40 @@ GenTree* Compiler::impMathIntrinsic(CORINFO_METHOD_HANDLE method,
     return op1;
 }
 
+#ifdef TARGET_INTERP
+//------------------------------------------------------------------------
+// impDependsOnHardware: Check for intrinsics whose precompiled version can have another result than their IL
+//
+// Arguments:
+//    ni -- identity returned by lookupNamedIntrinsic
+//
+// Returns:
+//    True if the intrinsic must be called, because the interpreter's compiler calls it. A result must not change when a
+//    method is optimized.
+//
+// Notes:
+//    Examples are the properties for hardware support, conversions of values that are out of range, and the sum of a
+//    vector of negative zeros.
+//
+bool Compiler::impDependsOnHardware(NamedIntrinsic ni)
+{
+    switch (ni)
+    {
+        case NI_IsSupported:
+        case NI_IsHardwareAccelerated:
+        case NI_PRIMITIVE_ConvertToIntegerNative:
+        case NI_System_Math_MaxNative:
+        case NI_System_Math_MinNative:
+        case NI_System_Numerics_Intrinsic:
+        case NI_System_Runtime_Intrinsics_Intrinsic:
+            return true;
+
+        default:
+            return false;
+    }
+}
+#endif // TARGET_INTERP
+
 //------------------------------------------------------------------------
 // resolveNamedIntrinsic: resolve an intrinsic identity for import or inline screening
 //
@@ -11655,6 +11746,14 @@ NamedIntrinsic Compiler::resolveNamedIntrinsic(CORINFO_METHOD_HANDLE method, Nam
     {
         return intrinsic;
     }
+
+#ifdef TARGET_INTERP
+    // Call the property like the interpreter's compiler does, see impDependsOnHardware. The property itself calls itself.
+    if (isSupportQuery && !gtIsRecursiveCall(method, false))
+    {
+        return NI_Illegal;
+    }
+#endif // TARGET_INTERP
 
     NamedIntrinsic result   = NI_Illegal;
     NamedIntrinsic fallback = NI_System_Runtime_Intrinsics_Intrinsic;
@@ -13581,6 +13680,11 @@ GenTree* Compiler::impUnsupportedNamedIntrinsic(unsigned              helper,
     // `MustThrowException` node when `opts.OptimizationEnabled()` is true. When optimizations are disabled (Tier0
     // / MinOpts / debug code) we keep the legacy behavior of returning `nullptr` and emitting a GT_CALL so as not
     // to perturb debugging or tier-up scenarios.
+
+#ifdef TARGET_INTERP
+    // Leave the method to the simple interpreter compiler, which has its own list of intrinsics.
+    fatal(CORJIT_SKIPPED);
+#endif // TARGET_INTERP
 
     if ((helper == CORINFO_HELP_THROW_TYPE_NOT_SUPPORTED) && IsAot())
     {

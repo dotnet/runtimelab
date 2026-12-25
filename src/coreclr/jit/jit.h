@@ -269,7 +269,7 @@
 
 #elif defined(TARGET_INTERP)
 #if defined(TARGET_X86) || defined(TARGET_AMD64) || defined(TARGET_ARM) || defined(TARGET_ARM64) ||                    \
-    defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64) || defined(TARGET_WASM)
+    defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64) || defined(TARGET_WASMARCH)
 #error Cannot define TARGET_INTERP together with a native target architecture
 #endif
 
@@ -369,7 +369,7 @@ void* __cdecl operator new[](std::size_t size, std::align_val_t alignment, const
 #define DEBUGARG(x)
 #endif
 
-#if defined(DEBUG) || defined(TARGET_WASMARCH)
+#if defined(DEBUG) || defined(TARGET_WASMARCH) || defined(TARGET_INTERP)
 #define INDEBUG_OR_WASM(x) x
 #else
 #define INDEBUG_OR_WASM(x)

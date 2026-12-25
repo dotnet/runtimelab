@@ -984,7 +984,7 @@ protected:
 
         /* Use whatever bits are left over for small constants */
 
-#if ID_EXTRA_BITS <= 0
+#if ID_EXTRA_BITS <= 1
 #define ID_BIT_SMALL_CNS 30 // Not 32 or 31 here to avoid breaking the math below.
 #else
 #define ID_BIT_SMALL_CNS (32 - ID_EXTRA_BITS)

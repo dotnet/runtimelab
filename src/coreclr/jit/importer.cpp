@@ -9422,6 +9422,9 @@ void Compiler::impImportBlockCode(BasicBlock* block)
                     }
 
                     CORINFO_CALLINFO_FLAGS flags = CORINFO_CALLINFO_ALLOWINSTPARAM | CORINFO_CALLINFO_SECURITYCHECKS;
+#ifdef TARGET_INTERP
+                    flags |= CORINFO_CALLINFO_DISALLOW_STUB;
+#endif // TARGET_INTERP
                     if (opcode == CEE_CALLVIRT)
                     {
                         flags |= CORINFO_CALLINFO_CALLVIRT;
