@@ -2332,6 +2332,33 @@ public unsafe class InterpreterOptimizer
         return "wrong";
     }
 
+    private struct SmallFilterFields
+    {
+        public short A;
+        public byte B;
+        public int C;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static SmallFilterFields GetSmallFilterFields(int value) =>
+        new SmallFilterFields { A = (short)-value, B = (byte)-value, C = value * 3 };
+
+    // The fields of the struct are separate locals.
+    [MethodImpl(NoInlining)]
+    private static string FilterStructFields(int number)
+    {
+        SmallFilterFields fields = default;
+        try
+        {
+            ThrowNumber(number);
+        }
+        catch when ((fields = GetSmallFilterFields(number)).C == number * 3 && fields.A == -number)
+        {
+            return $"{fields.A} {fields.B} {fields.C}";
+        }
+        return "wrong";
+    }
+
     [MethodImpl(NoInlining)]
     private static int FilterThrows(int number)
     {
@@ -2513,6 +2540,7 @@ public unsafe class InterpreterOptimizer
             Assert.Equal("22 8 -1", FilterLocals(7, -3, 65000, 1L << 40, 2.5f, 1.5));
             Assert.Equal("second 22 8 -2", FilterLocals(7, 3, 65000, 1L << 40, 2.5f, 1.5));
             Assert.Equal("6 -6 c6 12", FilterStructs(5));
+            Assert.Equal("-9 247 27", FilterStructFields(9));
             Assert.Equal(4, FilterThrows(4));
             Assert.Equal("localTrue1", FilterReferences(true));
             Assert.Equal("localFalse1", FilterReferences(false));

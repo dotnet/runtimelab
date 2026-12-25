@@ -581,8 +581,7 @@ void InterpCodeGen::EmitParentLoad(var_types type, int32_t dst, GenTreeLclVarCom
 
 void InterpCodeGen::EmitParentStore(GenTreeLclVarCommon* store)
 {
-    static const InterpOpcode ops[]  = {INTOP_STIND_I1, INTOP_STIND_I2, INTOP_STIND_I4, INTOP_STIND_I8};
-    int32_t                   offset = LocalOffset(store);
+    int32_t offset = LocalOffset(store);
     if (varTypeIsStruct(store))
     {
         ClassLayout* layout = store->GetLayout(m_compiler);
@@ -599,7 +598,12 @@ void InterpCodeGen::EmitParentStore(GenTreeLclVarCommon* store)
     {
         type = genActualType(type);
     }
-    int32_t src = UseAs(type, store->Data());
+    EmitParentStore(type, offset, UseAs(type, store->Data()));
+}
+
+void InterpCodeGen::EmitParentStore(var_types type, int32_t offset, int32_t src)
+{
+    static const InterpOpcode ops[] = {INTOP_STIND_I1, INTOP_STIND_I2, INTOP_STIND_I4, INTOP_STIND_I8};
     Emit(ops[genLog2(genTypeSize(type))], ParentFrame(), src, offset);
 }
 
@@ -3071,7 +3075,7 @@ void InterpCodeGen::EmitNode(int32_t index)
         {
             // Stores the fields of a struct to separate locals
             GenTreeStoreLclVars* store = node->AsStoreLclVars();
-            if (!store->Data()->IsCall() || m_inFilter)
+            if (!store->Data()->IsCall())
             {
                 Bailout("store of several fields"); // the locals could overlap the source
             }
@@ -3087,7 +3091,21 @@ void InterpCodeGen::EmitNode(int32_t index)
                 }
                 if (IsSmallInPlace(varDsc))
                 {
-                    EmitLocalStore(varDsc->TypeGet(), dst, src + (int32_t)dest.Offset);
+                    if (m_inFilter)
+                    {
+                        EmitParentStore(varDsc->TypeGet(), dst, src + (int32_t)dest.Offset);
+                    }
+                    else
+                    {
+                        EmitLocalStore(varDsc->TypeGet(), dst, src + (int32_t)dest.Offset);
+                    }
+                }
+                else if (m_inFilter)
+                {
+                    int32_t temp = AllocTemp(TK_Other);
+                    m_toRelease.push_back(EncodeRelease(TK_Other, temp));
+                    Emit(LocalLoadOp(varDsc->TypeGet()), temp, src + (int32_t)dest.Offset);
+                    EmitParentStore(genActualType(varDsc), dst, temp);
                 }
                 else
                 {

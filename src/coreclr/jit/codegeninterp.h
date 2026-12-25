@@ -228,6 +228,7 @@ class InterpCodeGen
     int32_t ParentFrame();
     void    EmitParentLoad(var_types type, int32_t dst, GenTreeLclVarCommon* lcl, unsigned size);
     void    EmitParentStore(GenTreeLclVarCommon* store);
+    void    EmitParentStore(var_types type, int32_t offset, int32_t src);
     void    EmitFilterEntry(BasicBlock* block);
     bool    IsMarshaledPInvoke(CORINFO_METHOD_HANDLE method);
     bool    IsNativeStructCall(GenTreeCall* call);
