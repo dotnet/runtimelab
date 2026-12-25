@@ -478,12 +478,19 @@ public unsafe class InterpreterOptimizer
             Assert.True(CallOpenDelegate(typeof(Target<int>), i));
         }
 
+        // A limit for each type, because this thread can hardly run while the other one collects all the time
+        int limit = 0;
         bool stop = false;
         Thread collector = new Thread(() =>
         {
+            int count = 0;
             while (!Volatile.Read(ref stop))
             {
-                GC.Collect(0, GCCollectionMode.Forced, blocking: true, compacting: true);
+                if (count < Volatile.Read(ref limit))
+                {
+                    GC.Collect(0, GCCollectionMode.Forced, blocking: true, compacting: true);
+                    count++;
+                }
                 Thread.Yield();
             }
         });
@@ -501,6 +508,7 @@ public unsafe class InterpreterOptimizer
                     {
                         Type type = typeof(Pair<,>).MakeGenericType(typeof(Pair<,>).MakeGenericType(first, second), third);
                         type = typeof(Target<>).MakeGenericType(type);
+                        Volatile.Write(ref limit, (i + 1) * 10);
                         Assert.True((i++ % 3) switch
                         {
                             0 => CallVirtual(type, i),
