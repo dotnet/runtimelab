@@ -11404,6 +11404,9 @@ public:
 #if defined(TARGET_WASMARCH)
         INDEBUG(compGSSecurityCheckBlocker = "Not currently enabled for Wasm";)
         return false;
+#elif defined(TARGET_INTERP)
+        INDEBUG(compGSSecurityCheckBlocker = "The interpreter has no security cookie";)
+        return false;
 #endif
 
         if (opts.compDbgEnC)

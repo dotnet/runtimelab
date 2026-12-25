@@ -1257,8 +1257,8 @@ void Compiler::fgMorphCallInlineHelper(GenTreeCall* call, InlineResult* result, 
 #endif // defined(DEBUG)
 
 #ifdef TARGET_INTERP
-    // More is inlined than for native targets. Without a lower limit, a few methods need so much memory that it determines
-    // the footprint of the process, but they don't get faster.
+    // More is inlined than for native targets. Without a lower limit, a few methods need so much memory that it
+    // determines the footprint of the process, but they don't get faster.
     const float maxLocals = 0.2f;
 #else
     const float maxLocals = 0.9f;
@@ -1597,15 +1597,6 @@ void Compiler::fgInvokeInlineeCompiler(GenTreeCall* call, InlineResult* inlineRe
         inlineResult->NoteFatal(InlineObservation::CALLSITE_LACKS_RETURN);
         return;
     }
-
-#ifdef TARGET_INTERP
-    if (InlineeCompiler->getNeedsGSSecurityCookie())
-    {
-        // The interpreter has no GS cookies. The optimizer would have to leave the root method to the interpreter's compiler.
-        inlineResult->NoteFatal(InlineObservation::CALLEE_NEEDS_GS_COOKIE);
-        return;
-    }
-#endif // TARGET_INTERP
 
     // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
     // The inlining attempt cannot be failed starting from this point.

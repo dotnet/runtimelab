@@ -11759,7 +11759,8 @@ NamedIntrinsic Compiler::resolveNamedIntrinsic(CORINFO_METHOD_HANDLE method, Nam
     }
 
 #ifdef TARGET_INTERP
-    // Call the property like the interpreter's compiler does, see impDependsOnHardware. The property itself calls itself.
+    // Call the property like the interpreter's compiler does, see impDependsOnHardware. The property itself calls
+    // itself.
     if (isSupportQuery && !gtIsRecursiveCall(method, false))
     {
         return NI_Illegal;

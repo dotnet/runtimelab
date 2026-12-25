@@ -363,6 +363,9 @@ public:
         return m_stackArgSize;
     }
 
+    static unsigned ArgAlignment(Compiler* comp, ClassLayout* structLayout);
+    static unsigned PlaceArg(Compiler* comp, unsigned* nextOffset, ClassLayout* structLayout);
+
     ABIPassingInformation Classify(Compiler*    comp,
                                    var_types    type,
                                    ClassLayout* structLayout,

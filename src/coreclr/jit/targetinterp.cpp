@@ -24,6 +24,49 @@ InterpClassifier::InterpClassifier(const ClassifierInfo& info)
 }
 
 //-----------------------------------------------------------------------------
+// ArgAlignment:
+//   Get the alignment of an argument on the interpreter stack.
+//
+// Parameters:
+//   comp         - Compiler instance
+//   structLayout - The layout of a struct, or nullptr for a primitive type
+//
+// Returns:
+//   INTERP_STACK_SLOT_SIZE or INTERP_STACK_ALIGNMENT, as InterpCompiler::GetInterpTypeStackSize.
+//
+unsigned InterpClassifier::ArgAlignment(Compiler* comp, ClassLayout* structLayout)
+{
+    if ((structLayout != nullptr) && (structLayout->GetSize() > INTERP_STACK_SLOT_SIZE) &&
+        (comp->info.compCompHnd->getClassAlignmentRequirement(structLayout->GetClassHandle(), false) >
+         INTERP_STACK_SLOT_SIZE))
+    {
+        return INTERP_STACK_ALIGNMENT;
+    }
+    return INTERP_STACK_SLOT_SIZE;
+}
+
+//-----------------------------------------------------------------------------
+// PlaceArg:
+//   Find the place of the next argument on the interpreter stack. This must match how the interpreter lays out
+//   arguments, which are passed by value and in order.
+//
+// Parameters:
+//   comp         - Compiler instance
+//   nextOffset   - [in, out] The end of the arguments so far
+//   structLayout - The layout of a struct, or nullptr for a primitive type
+//
+// Returns:
+//   The offset of the argument.
+//
+unsigned InterpClassifier::PlaceArg(Compiler* comp, unsigned* nextOffset, ClassLayout* structLayout)
+{
+    unsigned size   = (structLayout != nullptr) ? structLayout->GetSize() : INTERP_STACK_SLOT_SIZE;
+    unsigned offset = roundUp(*nextOffset, ArgAlignment(comp, structLayout));
+    *nextOffset     = offset + roundUp(size, INTERP_STACK_SLOT_SIZE);
+    return offset;
+}
+
+//-----------------------------------------------------------------------------
 // Classify:
 //   Classify a parameter for the interpreter calling convention.
 //
@@ -37,11 +80,6 @@ InterpClassifier::InterpClassifier(const ClassifierInfo& info)
 // Returns:
 //   Classification information for the parameter.
 //
-// Notes:
-//   Every argument is passed by value on the interpreter stack, in order, in a
-//   slot whose size is rounded up to INTERP_STACK_SLOT_SIZE. This must match how
-//   the interpreter lays out call arguments.
-//
 ABIPassingInformation InterpClassifier::Classify(Compiler*    comp,
                                                  var_types    type,
                                                  ClassLayout* structLayout,
@@ -49,9 +87,7 @@ ABIPassingInformation InterpClassifier::Classify(Compiler*    comp,
 {
     unsigned size = varTypeIsStruct(type) ? structLayout->GetSize() : genTypeSize(type);
 
-    // TODO-Interp: arguments that need INTERP_STACK_ALIGNMENT (e.g. Vector128) are not handled yet.
-    unsigned          offset = m_stackArgSize;
+    unsigned          offset = PlaceArg(comp, &m_stackArgSize, varTypeIsStruct(type) ? structLayout : nullptr);
     ABIPassingSegment seg    = ABIPassingSegment::OnStack(offset, 0, size);
-    m_stackArgSize += roundUp(size, INTERP_STACK_SLOT_SIZE);
     return ABIPassingInformation::FromSegmentByValue(comp, seg);
 }

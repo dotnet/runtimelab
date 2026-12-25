@@ -197,6 +197,77 @@ public unsafe class InterpreterOptimizer
         return result;
     }
 
+    // The JIT stores the fields of these results in separate locals
+
+    private struct SmallFields
+    {
+        public byte A;
+        public short B;
+        public int C;
+        public string D;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static SmallFields GetSmallFields(int value) =>
+        new SmallFields { A = (byte)value, B = (short)-value, C = value, D = "x" + value };
+
+    [MethodImpl(NoInlining)]
+    private static string FieldsInLoop(int count)
+    {
+        SmallFields fields = default;
+        int sum = 0;
+        for (int i = 0; i < count; i++)
+        {
+            fields = GetSmallFields(fields.A + i);
+            sum += fields.A * 100 + fields.B;
+        }
+        return sum + fields.D + fields.C;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static (int, string) GetPair(int value) => (value, "y" + value);
+
+    [MethodImpl(NoInlining)]
+    private static string UsePair(int value)
+    {
+        (int number, string text) = GetPair(value);
+        GC.Collect(0);
+        return text + number;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string UseOneField(int value) => GetPair(value).Item2;
+
+    [MethodImpl(NoInlining)]
+    private static (int, int) GetInts(int value) => (value, value + 5);
+
+    [MethodImpl(NoInlining)]
+    private static void ThrowIfZero(int value)
+    {
+        if (value == 0)
+        {
+            throw new ArgumentException();
+        }
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int FieldsInHandler(int value)
+    {
+        (int First, int Second) pair = (1, 2);
+        try
+        {
+            pair = GetInts(value);
+            pair.First++;
+            ThrowIfZero(value);
+            pair.Second = 7;
+        }
+        catch (ArgumentException)
+        {
+            pair.Second *= 3;
+        }
+        return pair.First * 100 + pair.Second;
+    }
+
     [MethodImpl(NoInlining)]
     private static void Use<T>(ref T value) => s_calls++;
 
@@ -210,6 +281,11 @@ public unsafe class InterpreterOptimizer
             Assert.Equal(88, SmallResultIntoLocal(42));
             ThreeInts result = ReturnResult(i);
             Assert.Equal((1, i, 3), (result.A, result.B, result.C));
+            Assert.Equal("990x66", FieldsInLoop(4));
+            Assert.Equal("y55", UsePair(5));
+            Assert.Equal("y6", UseOneField(6));
+            Assert.Equal(115, FieldsInHandler(0));
+            Assert.Equal(407, FieldsInHandler(3));
         }
     }
 
@@ -285,6 +361,231 @@ public unsafe class InterpreterOptimizer
         for (int i = 0; i < 50; i++)
         {
             Assert.Equal(5, PassResult(12345));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Arguments that are aligned to 16 bytes
+
+    private struct VectorAndInt
+    {
+        public Vector128<int> Vector;
+        public int Value;
+    }
+
+    private interface IAligned
+    {
+        string Instance(int a, Vector128<int> b, string c, Int128 d, int e);
+    }
+
+    private class Aligned : IAligned
+    {
+        [MethodImpl(NoInlining)]
+        public virtual string Instance(int a, Vector128<int> b, string c, Int128 d, int e) =>
+            "instance " + Static(a, b, c, d, e);
+
+        [MethodImpl(NoInlining)]
+        public static string Static(int a, Vector128<int> b, string c, Int128 d, int e)
+        {
+            GC.Collect(0);
+            return $"{a} {b} {c} {d} {e}";
+        }
+
+        [MethodImpl(NoInlining)]
+        public static string VectorFirst(Vector128<int> a, string b, int c) => $"{a} {b} {c}";
+
+        [MethodImpl(NoInlining)]
+        public static string Structs(ReferenceAndInts a, VectorAndInt b, string c, Vector256<long> d, byte e) =>
+            $"{a.A} {b.Vector} {b.Value} {c} {d} {e}";
+    }
+
+    private delegate string AlignedDelegate(int a, Vector128<int> b, string c, Int128 d, int e);
+    private delegate string OpenAlignedDelegate(Aligned obj, int a, Vector128<int> b, string c, Int128 d, int e);
+
+    [MethodImpl(NoInlining)]
+    private static Vector128<int> CreateVector(int value) => Vector128.Create(value, 1, 2, 3);
+
+    [MethodImpl(NoInlining)]
+    private static string CallStatic(int x) => Aligned.Static(x, CreateVector(x), "s" + x, x * 2, x + 1);
+
+    [MethodImpl(NoInlining)]
+    private static string CallVectorFirst(int x) => Aligned.VectorFirst(CreateVector(x), "s" + x, x + 1);
+
+    [MethodImpl(NoInlining)]
+    private static string CallStructs(int x) =>
+        Aligned.Structs(new ReferenceAndInts { A = x }, new VectorAndInt { Vector = CreateVector(x), Value = x + 1 },
+                        "s" + x, Vector256.Create(1L, 2, 3, x), (byte)x);
+
+    [MethodImpl(NoInlining)]
+    private static string CallVirtual(Aligned obj, int x) =>
+        obj.Instance(x, CreateVector(x), "s" + x, x * 2, x + 1);
+
+    [MethodImpl(NoInlining)]
+    private static string CallInterface(IAligned obj, int x) =>
+        obj.Instance(x, CreateVector(x), "s" + x, x * 2, x + 1);
+
+    [MethodImpl(NoInlining)]
+    private static string CallDelegate(AlignedDelegate function, int x) =>
+        function(x, CreateVector(x), "s" + x, x * 2, x + 1);
+
+    [MethodImpl(NoInlining)]
+    private static string CallOpenDelegate(OpenAlignedDelegate function, Aligned obj, int x) =>
+        function(obj, x, CreateVector(x), "s" + x, x * 2, x + 1);
+
+    [MethodImpl(NoInlining)]
+    private static unsafe string CallPointer(delegate*<int, Vector128<int>, string, Int128, int, string> function, int x) =>
+        function(x, CreateVector(x), "s" + x, x * 2, x + 1);
+
+    [Fact]
+    public static unsafe void AlignedArguments()
+    {
+        Aligned obj = new Aligned();
+        AlignedDelegate openStatic = Aligned.Static;
+        AlignedDelegate closedInstance = obj.Instance;
+        OpenAlignedDelegate openInstance = (OpenAlignedDelegate)Delegate.CreateDelegate(
+            typeof(OpenAlignedDelegate), typeof(Aligned).GetMethod(nameof(Aligned.Instance)));
+
+        for (int i = 0; i < WarmUp; i++)
+        {
+            const string Expected = "7 <7, 1, 2, 3> s7 14 8";
+            Assert.Equal(Expected, CallStatic(7));
+            Assert.Equal("<7, 1, 2, 3> s7 8", CallVectorFirst(7));
+            Assert.Equal("7 <7, 1, 2, 3> 8 s7 <1, 2, 3, 7> 7", CallStructs(7));
+            Assert.Equal("instance " + Expected, CallVirtual(obj, 7));
+            Assert.Equal("instance " + Expected, CallInterface(obj, 7));
+            Assert.Equal(Expected, CallDelegate(openStatic, 7));
+            Assert.Equal("instance " + Expected, CallDelegate(closedInstance, 7));
+            Assert.Equal("instance " + Expected, CallOpenDelegate(openInstance, obj, 7));
+            Assert.Equal(Expected, CallPointer(&Aligned.Static, 7));
+        }
+    }
+
+    // stackalloc of a variable size, or in a loop. The memory is freed when the method returns, whatever it returns.
+
+    [MethodImpl(NoInlining)]
+    private static long StackAllocLong(int count)
+    {
+        long* memory = stackalloc long[count];
+        long sum = 0;
+        for (int i = 0; i < count; i++)
+        {
+            sum += memory[i]; // is zero
+            memory[i] = i;
+        }
+        for (int i = 0; i < count; i++)
+        {
+            sum += memory[i];
+        }
+        return sum;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void StackAllocVoid(int count, int[] result)
+    {
+        int* memory = stackalloc int[count];
+        memory[count - 1] = count;
+        result[0] = memory[count - 1];
+    }
+
+    [MethodImpl(NoInlining)]
+    private static Bytes24 StackAllocStruct(int count)
+    {
+        long* memory = stackalloc long[count];
+        memory[count - 1] = count;
+        return new Bytes24 { A = memory[count - 1], C = memory[0] };
+    }
+
+    [MethodImpl(NoInlining)]
+    private static sbyte StackAllocSmall(int count)
+    {
+        sbyte* memory = stackalloc sbyte[count];
+        memory[count - 1] = -5;
+        return memory[count - 1];
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int StackAllocInLoop(int count)
+    {
+        int sum = 0;
+        for (int i = 1; i <= count; i++)
+        {
+            int* constant = stackalloc int[2];
+            int* variable = stackalloc int[i];
+            sum += constant[0] + constant[1] + variable[i - 1]; // is zero
+            constant[1] = variable[i - 1] = i;
+            sum += constant[1] + variable[i - 1];
+        }
+        return sum;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int StackAllocRecursive(int depth)
+    {
+        int* memory = stackalloc int[depth + 1];
+        memory[depth] = depth;
+        int sum = (depth == 0) ? 0 : StackAllocRecursive(depth - 1);
+        return sum + memory[depth];
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int StackAllocThrow(int count)
+    {
+        int* memory = stackalloc int[count];
+        memory[0] = count;
+        throw new InvalidOperationException(memory[0].ToString());
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int StackAllocCatch(int count)
+    {
+        int* memory = stackalloc int[count];
+        memory[count - 1] = 1;
+        try
+        {
+            StackAllocThrow(count);
+        }
+        catch (InvalidOperationException e)
+        {
+            memory[count - 1] += int.Parse(e.Message);
+        }
+        return memory[count - 1];
+    }
+
+    private static int StackAllocInlined(int value)
+    {
+        int* memory = stackalloc int[2];
+        memory[0] += value;
+        memory[1] += value;
+        return memory[0] + memory[1];
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int StackAllocInlinedInLoop(int count)
+    {
+        int sum = 0;
+        for (int i = 0; i < count; i++)
+        {
+            sum += StackAllocInlined(i);
+        }
+        return sum;
+    }
+
+    [Fact]
+    public static void StackAllocations()
+    {
+        int[] result = new int[1];
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(4950, StackAllocLong(100));
+            StackAllocVoid(9, result);
+            Assert.Equal(9, result[0]);
+            Bytes24 bytes = StackAllocStruct(20);
+            Assert.Equal((20, 0, 0), (bytes.A, bytes.B, bytes.C));
+            Assert.Equal(-5, StackAllocSmall(3));
+            Assert.Equal(110, StackAllocInLoop(10));
+            Assert.Equal(210, StackAllocRecursive(20));
+            Assert.Equal(31, StackAllocCatch(30));
+            Assert.Equal(90, StackAllocInlinedInLoop(10));
         }
     }
 
@@ -1879,6 +2180,260 @@ public unsafe class InterpreterOptimizer
             s_calls = 0;
             Assert.Throws<ApplicationException>(action);
             Assert.Equal(handlers, s_calls);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // A filter runs in a frame of its own, but uses the locals of the method.
+
+    private struct FilterFields
+    {
+        public int A;
+        public short B;
+        public string C;
+        public long D;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void ThrowNumber(int number) => throw new ArgumentOutOfRangeException("p" + number);
+
+    private static int NumberOf(Exception e) => int.Parse(((ArgumentException)e).ParamName.AsSpan(1));
+
+    [MethodImpl(NoInlining)]
+    private static bool AreEqual(int left, int right) => left == right;
+
+    [MethodImpl(NoInlining)]
+    private static bool Increment(ref int value) => ++value > 0;
+
+    [MethodImpl(NoInlining)]
+    private static bool ThrowInFilter() => throw new InvalidOperationException();
+
+    [MethodImpl(NoInlining)]
+    private static FilterFields GetFilterFields(int value) =>
+        new FilterFields { A = value, B = (short)-value, C = "c" + value, D = value * 2L };
+
+    [MethodImpl(NoInlining)]
+    private static bool HasFields(FilterFields fields, in FilterFields same) =>
+        (fields.A == same.A) && (fields.B == same.B) && (fields.C == same.C) && (fields.D == same.D);
+
+    [MethodImpl(NoInlining)]
+    private static object AllocateAndCollect(object result)
+    {
+        GC.Collect(0);
+        for (int i = 0; i < 10; i++)
+        {
+            new string('x', i + 1);
+        }
+        return result;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static object AllocateTracked(WeakReference reference)
+    {
+        object obj = new object();
+        reference.Target = obj;
+        return obj;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static bool IsAliveAfterCollect(WeakReference reference)
+    {
+        GC.Collect(0);
+        return reference.IsAlive;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static bool KeepAlive(object obj, bool result)
+    {
+        GC.KeepAlive(obj);
+        return result;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int FilterSelects(int number)
+    {
+        try
+        {
+            ThrowNumber(number);
+        }
+        catch (ArgumentException e) when (NumberOf(e) == 1)
+        {
+            return 10;
+        }
+        catch (ArgumentException e) when (NumberOf(e) > 2)
+        {
+            return 20;
+        }
+        catch
+        {
+            return 30;
+        }
+        return 0;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string FilterLocals(int number, sbyte s, ushort u, long l, float f, double d)
+    {
+        int exposed = number;
+        int sum = number * 2;
+        short small = (short)(number - 9);
+        try
+        {
+            sum++;
+            ThrowNumber(number);
+        }
+        catch (ArgumentException e) when (AreEqual(sum += NumberOf(e), number * 3 + 1) && Increment(ref exposed) && (s == -3) &&
+                                          (u == 65000) && (l == 1L << 40) && (f == 2.5f) && (d == 1.5) && (small++ == number - 9))
+        {
+            return $"{sum} {exposed} {small}";
+        }
+        catch when (AreEqual(exposed, number + 1))
+        {
+            return $"second {sum} {exposed} {small}";
+        }
+        return "wrong";
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string FilterStructs(int number)
+    {
+        FilterFields first = GetFilterFields(number);
+        FilterFields second = default;
+        try
+        {
+            ThrowNumber(number);
+        }
+        catch when ((second = GetFilterFields(number + 1)).C == "c" + (number + 1) && HasFields(first, first) && !HasFields(first, second) &&
+                    (first = second).D == number * 2 + 2)
+        {
+            return $"{first.A} {first.B} {first.C} {second.D}";
+        }
+        return "wrong";
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int FilterThrows(int number)
+    {
+        int stored = 0;
+        try
+        {
+            ThrowNumber(number);
+        }
+        catch when ((stored = number) == number && ThrowInFilter())
+        {
+            return -1;
+        }
+        catch (ArgumentException)
+        {
+            return stored; // the store before the exception is visible
+        }
+        return -2;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string FilterReferences(bool condition)
+    {
+        string local = "local" + condition;
+        try
+        {
+            ThrowNumber(1);
+        }
+        catch (Exception e) when (string.Concat(new string('a', 3), condition ? AllocateAndCollect("b") : AllocateAndCollect("c"),
+                                                AllocateAndCollect(local)) == (condition ? "aaab" : "aaac") + local)
+        {
+            return local + NumberOf(e);
+        }
+        return "wrong";
+    }
+
+    [MethodImpl(NoInlining)]
+    private static bool FilterTemporary(bool condition)
+    {
+        WeakReference reference = new WeakReference(null);
+        try
+        {
+            ThrowNumber(1);
+        }
+        catch when (KeepAlive(condition ? AllocateTracked(reference) : null, IsAliveAfterCollect(reference)))
+        {
+            return true;
+        }
+        catch
+        {
+        }
+        return false;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string FilterAfterCalls(int depth)
+    {
+        // The frames of the calls are still there while the filters run. Their finally clauses run after them.
+        string local = "d" + depth;
+        try
+        {
+            try
+            {
+                if (depth == 0)
+                {
+                    ThrowNumber(3);
+                }
+                return FilterAfterCalls(depth - 1);
+            }
+            finally
+            {
+                s_calls += (local == "d" + depth) ? 1 : 1000;
+            }
+        }
+        catch (Exception e) when (NumberOf(e) == depth)
+        {
+            return local;
+        }
+    }
+
+    private static class FilterGeneric<T>
+    {
+        [MethodImpl(NoInlining)]
+        private static string NameOf<U>() => typeof(U).Name;
+
+        [MethodImpl(NoInlining)]
+        public static string Test<U>()
+        {
+            try
+            {
+                ThrowNumber(1);
+            }
+            catch when (NameOf<U[]>() == "String[]" && NameOf<T>() == "Object")
+            {
+                return NameOf<T>() + NameOf<U>();
+            }
+            catch (Exception e) when (e is T)
+            {
+                return "is " + NameOf<T>();
+            }
+            return "";
+        }
+    }
+
+    [Fact]
+    public static void ExceptionFilters()
+    {
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(10, FilterSelects(1));
+            Assert.Equal(30, FilterSelects(2));
+            Assert.Equal(20, FilterSelects(3));
+            Assert.Equal("22 8 -1", FilterLocals(7, -3, 65000, 1L << 40, 2.5f, 1.5));
+            Assert.Equal("second 22 8 -2", FilterLocals(7, 3, 65000, 1L << 40, 2.5f, 1.5));
+            Assert.Equal("6 -6 c6 12", FilterStructs(5));
+            Assert.Equal(4, FilterThrows(4));
+            Assert.Equal("localTrue1", FilterReferences(true));
+            Assert.Equal("localFalse1", FilterReferences(false));
+            Assert.True(FilterTemporary(true));
+            s_calls = 0;
+            Assert.Equal("d3", FilterAfterCalls(6));
+            Assert.Equal(7, s_calls);
+            Assert.Equal("ObjectString", FilterGeneric<object>.Test<string>());
+            Assert.Equal("is ArgumentException", FilterGeneric<ArgumentException>.Test<object>());
         }
     }
 

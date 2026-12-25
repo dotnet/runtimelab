@@ -67,14 +67,14 @@ class InterpCodeGen
 
     struct AddrMode
     {
-        GenTree* base  = nullptr;
-        GenTree* index = nullptr;
-        ssize_t  scale = 0;
-        ssize_t  offset = 0;
-        bool     index64 = false;
-        bool     isLocal = false; // the address is the frame offset localOffset
+        GenTree* base        = nullptr;
+        GenTree* index       = nullptr;
+        ssize_t  scale       = 0;
+        ssize_t  offset      = 0;
+        bool     index64     = false;
+        bool     isLocal     = false; // the address is the frame offset localOffset
         int32_t  localOffset = 0;
-        bool     isAbs = false; // the address is the constant in offset
+        bool     isAbs       = false; // the address is the constant in offset
     };
 
     struct ILMapping
@@ -109,19 +109,19 @@ class InterpCodeGen
     bool      m_final = false; // second pass
 
     // Frame layout
-    int32_t* m_lclOffset     = nullptr;
-    int32_t  m_argsSize      = 0;
-    int32_t  m_zeroStart     = 0;
-    int32_t  m_zeroEnd       = 0;
-    int32_t  m_localsEnd     = 0;
-    int32_t  m_tempBase[TK_Count];
-    int32_t  m_tempMax[TK_Count];
-    int32_t  m_tempCur[TK_Count];
-    int32_t  m_constBase     = 0;
-    int32_t  m_callArgs      = 0; // offset of the outgoing arguments
-    int32_t  m_maxCallArgs   = 0;
-    int32_t  m_retHome       = -1; // struct that is returned
-    ClassLayout* m_retLayout = nullptr;
+    int32_t*     m_lclOffset = nullptr;
+    int32_t      m_argsSize  = 0;
+    int32_t      m_zeroStart = 0;
+    int32_t      m_zeroEnd   = 0;
+    int32_t      m_localsEnd = 0;
+    int32_t      m_tempBase[TK_Count];
+    int32_t      m_tempMax[TK_Count];
+    int32_t      m_tempCur[TK_Count];
+    int32_t      m_constBase   = 0;
+    int32_t      m_callArgs    = 0; // offset of the outgoing arguments
+    int32_t      m_maxCallArgs = 0;
+    int32_t      m_retHome     = -1; // struct that is returned
+    ClassLayout* m_retLayout   = nullptr;
 
     jitstd::vector<int32_t>     m_freeTemps[TK_Count];
     jitstd::vector<StructTemp>  m_structTemps;
@@ -141,6 +141,7 @@ class InterpCodeGen
     int32_t     m_prevInstr   = -1; // start of the one before it
     bool        m_hasCall     = false;
     bool        m_inLoop      = false;
+    bool        m_inFilter    = false; // the current block is part of an exception filter
     bool        m_blockHasLabelMapping = false;
 
     [[noreturn]] void Bailout(const char* reason);
@@ -173,11 +174,11 @@ class InterpCodeGen
     bool TryEmitBranchFolded(RelopCond cond, var_types type, int32_t a, int32_t b);
 
     // Temps
-    int32_t AllocTemp(TempKind kind);
+    int32_t  AllocTemp(TempKind kind);
     TempKind KindOf(var_types type);
-    int32_t AllocStructTemp(ClassLayout* layout);
-    void    ReleaseConsumed(size_t mark = 0);
-    void    SetTemp(NodeInfo& info, var_types type);
+    int32_t  AllocStructTemp(ClassLayout* layout);
+    void     ReleaseConsumed(size_t mark = 0);
+    void     SetTemp(NodeInfo& info, var_types type);
 
     // Operands
     NodeInfo& Info(GenTree* node);
@@ -223,11 +224,17 @@ class InterpCodeGen
     void    EmitJTrue(GenTree* node);
     void    EmitSwitch(GenTree* node);
     void    EmitReturn(GenTree* node);
+    void    EmitReturnStruct(int32_t src, unsigned size);
+    int32_t ParentFrame();
+    void    EmitParentLoad(var_types type, int32_t dst, GenTreeLclVarCommon* lcl, unsigned size);
+    void    EmitParentStore(GenTreeLclVarCommon* store);
+    void    EmitFilterEntry(BasicBlock* block);
     bool    IsMarshaledPInvoke(CORINFO_METHOD_HANDLE method);
     bool    IsNativeStructCall(GenTreeCall* call);
     void    EmitCall(GenTreeCall* call, int32_t dst);
     bool    TryEmitHelper(GenTreeCall* call, int32_t dst);
     void    EmitArg(int32_t dst, CallArg& arg);
+    int32_t PlaceArg(int32_t* next, ClassLayout* structLayout);
     int32_t ArgumentSlot(int32_t index);
 
     void Layout();

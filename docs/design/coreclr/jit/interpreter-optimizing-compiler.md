@@ -137,7 +137,10 @@ the affected method keeps its bytecode, and the program does not notice.
 
 ### Compilation phases
 
-The phases up to rationalization are those of the other targets. Lowering, register allocation and the native emitter do not run. Shared code that runs later, such as the last liveness pass and the flow graph update after it, must not rely on lowering. For example, the operand of a switch can still have side effects.
+The phases up to rationalization are those of the other targets. Lowering, register allocation and the native emitter do not run.
+Shared code that runs later, such as the last liveness pass and the flow graph update after it, must not rely on lowering. For
+example, the operand of a switch can still have side effects.
+
 `InterpCodeGen` in `codegeninterp.cpp` generates bytecode from LIR.
 
 `TARGET_INTERP` has 64-bit little-endian target properties. All parameters are passed on the interpreter stack, in IL order.
@@ -159,9 +162,6 @@ often stays with the process, and a few methods needed five times as much as all
 application slower. A very large method with hundreds of small calls can take two to three times as long as without it. That is
 still only a quarter of the time with the interpreter's compiler.
 
-Methods that would need a GS cookie, for example because of a small `localloc`, are not inlined, because the caller could not be
-optimized then. Every `async` method calls such methods.
-
 ### Frame
 
 Every value has a slot in the interpreter frame:
@@ -173,6 +173,9 @@ parameters | constants | locals | locals to zero | GC locals | GC temporaries | 
 Slots have eight bytes, and structs take as many as they need. Fields of promoted structs have their own slots, or stay in the
 parent if the promotion is dependent. Temporaries are assigned while code is generated, but the layout needs to know their number.
 The code is therefore generated twice: the first pass counts, and the second pass uses the final offsets.
+
+Memory for `localloc` comes from the allocator that the interpreter's compiler uses as well, and is freed when the method returns.
+There is no GS cookie, as in tier 0. Return addresses are not stored in the interpreter frame, so an overflow cannot change them.
 
 ### Instruction selection
 
@@ -204,6 +207,9 @@ directly to its destination only if it fills complete slots, and through a tempo
 
 Native functions can write a struct result while they still read the memory that their arguments point to, for example in
 `x = Native(&x)`. These results always go through a temporary (`InterpCodeGen::IsNativeStructCall`).
+
+Structs that need more than eight bytes of alignment, such as `Vector128<T>`, start at a multiple of 16 bytes in the argument area
+(`InterpClassifier::PlaceArg`). Delegate calls remove the first argument, so they need to know where the first of these structs is.
 
 P/Invoke methods without marshalling are called with `INTOP_CALL_PINVOKE`, and all others through their IL stub. The two compilers
 have to make the same choice, because the call stub of a method remembers its target.
@@ -261,6 +267,10 @@ The optimizer leaves out branches to the next instruction, so a call can be the 
 progress, the IP of the frame is the return address, which is then outside the region. The runtime therefore has to attribute
 exceptions from preparing the target to the call, as it does for exceptions from the called method.
 
+A filter runs while the frames of the methods that the try region called are still there. It has its own frame of the same size at
+the end of the stack. The temporaries of the filter are in that frame, and it accesses the locals through the address of the frame
+of its method. Values are not contained there, because the instructions with local operands would use the wrong frame.
+
 ### Debugging and profiling
 
 - IL offsets follow the rules of the native targets. Code of an inlined method belongs to the call. Stack traces show line numbers.
@@ -276,12 +286,9 @@ exceptions from preparing the target to the call, as it does for exceptions from
 
 The optimizer finds out whether it supports a method before it allocates memory for the result. It returns `CORJIT_SKIPPED` for
 
-- exception filters,
 - runtime async methods,
 - explicit tail calls that would need a helper, because the helpers identify the caller by its native return address, and `jmp`,
 - `varargs` methods and methods with `UnmanagedCallersOnlyAttribute`,
-- `localloc`, and structs with fixed buffers, because these methods need a GS cookie,
-- parameters and arguments that need an alignment of more than eight bytes,
 - LIR nodes without an implementation.
 
 The caller then uses the interpreter's compiler. This keeps the optimizer simple: a gap costs performance, not correctness.

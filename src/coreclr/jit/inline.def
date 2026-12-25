@@ -49,7 +49,6 @@ INLINE_OBSERVATION(LOCALLOC_TOO_LARGE,        bool,   "localloc size too large",
 INLINE_OBSERVATION(LOG_REPLAY_REJECT,         bool,   "rejected by log replay",               FATAL,       CALLEE)
 INLINE_OBSERVATION(MARKED_AS_SKIPPED,         bool,   "skipped by complus request",           FATAL,       CALLEE)
 INLINE_OBSERVATION(MAXSTACK_TOO_BIG,          bool,   "maxstack too big"  ,                   FATAL,       CALLEE)
-INLINE_OBSERVATION(NEEDS_GS_COOKIE,           bool,   "needs a GS cookie",                    FATAL,       CALLEE)
 INLINE_OBSERVATION(NO_METHOD_INFO,            bool,   "cannot get method info",               FATAL,       CALLEE)
 INLINE_OBSERVATION(NOT_PROFITABLE_INLINE,     bool,   "unprofitable inline",                  FATAL,       CALLEE)
 INLINE_OBSERVATION(RANDOM_REJECT,             bool,   "random reject",                        FATAL,       CALLEE)
