@@ -285,6 +285,7 @@ public:
         uint32_t nativeOffset,
         uint32_t token,
         uint32_t ilOffset,
+        const char* bytecode,
         void* ctx);
 
 private:
@@ -306,7 +307,8 @@ private:
         const GUID* moduleGuid,
         uint32_t nativeOffset,
         uint32_t token,
-        uint32_t ilOffset);
+        uint32_t ilOffset,
+        const char* bytecode);
 
     void EndCurrentConsoleThreadBlock();
     void EndCurrentJsonThreadBlock();
@@ -467,6 +469,10 @@ public:
     static uint64_t GetFramePointer(
         void* context);
 
+    static const size_t* GetGeneralRegisters(
+        void* context,
+        size_t* count);
+
     static void WriteCrashSiteFrameToJson(
         SignalSafeJsonWriter* writer,
         void* context);
@@ -495,7 +501,8 @@ public:
         const GUID* moduleGuid,
         uint32_t nativeOffset,
         uint32_t token,
-        uint32_t ilOffset);
+        uint32_t ilOffset,
+        const char* bytecode);
 
     static void WriteFrameToConsole(
         SignalSafeConsoleWriter* consoleWriter,
@@ -563,6 +570,7 @@ public:
         uint32_t nativeOffset,
         uint32_t token,
         uint32_t ilOffset,
+        const char* bytecode,
         void* ctx);
 
     static void WriteFrameToReport(
@@ -578,7 +586,8 @@ public:
         const GUID* moduleGuid,
         uint32_t nativeOffset,
         uint32_t token,
-        uint32_t ilOffset);
+        uint32_t ilOffset,
+        const char* bytecode);
 
     static bool WriteToFile(
         int fd,
@@ -1277,6 +1286,32 @@ CrashReportHelpers::GetFramePointer(
     return CRASH_MCREG_FP(ucontext);
 }
 
+const size_t*
+CrashReportHelpers::GetGeneralRegisters(
+    void* context,
+    size_t* count)
+{
+    *count = 0;
+    if (context == nullptr)
+    {
+        return nullptr;
+    }
+
+    ucontext_t* ucontext = reinterpret_cast<ucontext_t*>(context);
+#if defined(TARGET_APPLE)
+    *count = sizeof(ucontext->uc_mcontext->__ss) / sizeof(size_t);
+    return reinterpret_cast<const size_t*>(&ucontext->uc_mcontext->__ss);
+#elif defined(__linux__) && defined(TARGET_AMD64)
+    *count = sizeof(ucontext->uc_mcontext.gregs) / sizeof(size_t);
+    return reinterpret_cast<const size_t*>(&ucontext->uc_mcontext.gregs[0]);
+#elif defined(__linux__) && defined(TARGET_ARM64)
+    *count = sizeof(ucontext->uc_mcontext.regs) / sizeof(size_t);
+    return reinterpret_cast<const size_t*>(&ucontext->uc_mcontext.regs[0]);
+#else
+    return nullptr;
+#endif
+}
+
 void
 CrashReportHelpers::WriteCrashSiteFrameToJson(
     SignalSafeJsonWriter* writer,
@@ -1397,7 +1432,8 @@ CrashReportHelpers::WriteFrameToJson(
     const GUID* moduleGuid,
     uint32_t nativeOffset,
     uint32_t token,
-    uint32_t ilOffset)
+    uint32_t ilOffset,
+    const char* bytecode)
 {
     if (writer == nullptr)
     {
@@ -1426,6 +1462,10 @@ CrashReportHelpers::WriteFrameToJson(
         {
             writer->WriteHexAsString("token", token);
             writer->WriteHexAsString("il_offset", ilOffset);
+            if (bytecode != nullptr)
+            {
+                writer->WriteString("bytecode", bytecode);
+            }
         }
         if (HasModuleName(moduleName))
         {
@@ -1710,6 +1750,7 @@ CrashReportHelpers::WriteFrame(
     uint32_t nativeOffset,
     uint32_t token,
     uint32_t ilOffset,
+    const char* bytecode,
     void* ctx)
 {
     FrameContext* frameContext = reinterpret_cast<FrameContext*>(ctx);
@@ -1731,7 +1772,8 @@ CrashReportHelpers::WriteFrame(
         moduleGuid,
         nativeOffset,
         token,
-        ilOffset);
+        ilOffset,
+        bytecode);
 }
 
 void
@@ -1748,7 +1790,8 @@ CrashReportHelpers::WriteFrameToReport(
     const GUID* moduleGuid,
     uint32_t nativeOffset,
     uint32_t token,
-    uint32_t ilOffset)
+    uint32_t ilOffset,
+    const char* bytecode)
 {
     if (frameContext == nullptr)
     {
@@ -1776,7 +1819,7 @@ CrashReportHelpers::WriteFrameToReport(
         methodNameBuffer,
         methodNameBufferSize,
         ip, stackPointer, methodName, className, moduleName,
-        moduleTimestamp, moduleSize, moduleGuid, nativeOffset, token, ilOffset);
+        moduleTimestamp, moduleSize, moduleGuid, nativeOffset, token, ilOffset, bytecode);
 
     bool consoleCapped = frameLimitPerThread != 0 &&
         frameIndex >= frameLimitPerThread;
@@ -1823,7 +1866,8 @@ ThreadEnumerationContext::OnFrame(
     const GUID* moduleGuid,
     uint32_t nativeOffset,
     uint32_t token,
-    uint32_t ilOffset)
+    uint32_t ilOffset,
+    const char* bytecode)
 {
     CrashReportHelpers::WriteFrameToReport(
         &m_frameContext,
@@ -1838,7 +1882,8 @@ ThreadEnumerationContext::OnFrame(
         moduleGuid,
         nativeOffset,
         token,
-        ilOffset);
+        ilOffset,
+        bytecode);
 }
 
 void
@@ -1855,6 +1900,7 @@ ThreadEnumerationContext::FrameCallback(
     uint32_t nativeOffset,
     uint32_t token,
     uint32_t ilOffset,
+    const char* bytecode,
     void* ctx)
 {
     if (ctx == nullptr)
@@ -1873,7 +1919,8 @@ ThreadEnumerationContext::FrameCallback(
         moduleGuid,
         nativeOffset,
         token,
-        ilOffset);
+        ilOffset,
+        bytecode);
 }
 
 void
@@ -1973,7 +2020,9 @@ ThreadEnumerationContext::EnumerateThreads(
         return;
     }
 
-    callback(m_crashingTid, &ThreadCallback, &FrameCallback, this);
+    size_t registerCount = 0;
+    const size_t* registers = CrashReportHelpers::GetGeneralRegisters(m_signalContext, &registerCount);
+    callback(m_crashingTid, registers, registerCount, &ThreadCallback, &FrameCallback, this);
 
     if (m_threadCount == 0)
     {

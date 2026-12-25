@@ -46,6 +46,7 @@ using InProcCrashReportFrameCallback = void (*)(
     uint32_t nativeOffset,
     uint32_t token,
     uint32_t ilOffset,
+    const char* bytecode,
     void* ctx);
 
 using InProcCrashReportWalkStackCallback = void (*)(
@@ -59,8 +60,11 @@ using InProcCrashReportThreadCallback = void (*)(
     uint32_t exceptionHResult,
     void* ctx);
 
+// `crashRegisters` are the general registers of the crashing thread in the order in which the OS saves them.
 using InProcCrashReportEnumerateThreadsCallback = void (*)(
     uint64_t crashingTid,
+    const size_t* crashRegisters,
+    size_t crashRegisterCount,
     InProcCrashReportThreadCallback threadCallback,
     InProcCrashReportFrameCallback frameCallback,
     void* ctx);

@@ -22,11 +22,17 @@
 #include "inproccrashreporter.h"
 #include "threadsuspend.h"
 #include "gcenv.h"
+#ifdef FEATURE_INTERPRETER
+#include "interpexec.h"
+#endif // FEATURE_INTERPRETER
 
 struct WalkContext
 {
     InProcCrashReportFrameCallback callback;
     void* userCtx;
+    // Registers of the crash if it happened in the interpreter itself, for the first frame only
+    const size_t* interpreterRegisters;
+    size_t interpreterRegisterCount;
 };
 
 struct CrashReportStackWalkerScratch
@@ -278,6 +284,34 @@ FrameCallbackAdapter(
         return SWA_CONTINUE;
     }
 
+    const char* bytecode = nullptr;
+#ifdef FEATURE_INTERPRETER
+    if (canResolveOffsets && pCF->GetCodeInfo()->IsInterpretedCode())
+    {
+        // An interpreted method can have two versions of its bytecode, and a crash can depend on which one runs.
+        PCODE startAddress = pCF->GetCodeInfo()->GetStartAddress();
+        InterpByteCodeStart* pByteCode = reinterpret_cast<InterpByteCodeStart*>(startAddress);
+        bytecode = pByteCode->Method->pReplacedCode != nullptr ? "optimized" : "initial";
+
+        // The interpreter writes its position to the frame only at calls and loops. Between them it is in a register.
+        if (ctx->interpreterRegisters != nullptr)
+        {
+            size_t codeSize = pCF->GetCodeManager()->GetFunctionSize(pCF->GetGCInfoToken());
+            for (size_t i = 0; i < ctx->interpreterRegisterCount; i++)
+            {
+                size_t offset = ctx->interpreterRegisters[i] - startAddress;
+                if (offset >= sizeof(InterpByteCodeStart) && offset < codeSize && (offset % sizeof(int32_t)) == 0)
+                {
+                    ip = startAddress + offset;
+                    nativeOffset = static_cast<uint32_t>(offset);
+                    break;
+                }
+            }
+        }
+    }
+#endif // FEATURE_INTERPRETER
+    ctx->interpreterRegisters = nullptr;
+
     if (g_pDebugInterface != nullptr && canResolveOffsets)
     {
         DWORD resolvedILOffset = 0;
@@ -328,6 +362,7 @@ FrameCallbackAdapter(
         nativeOffset,
         static_cast<uint32_t>(token),
         ilOffset,
+        bytecode,
         ctx->userCtx);
     return SWA_CONTINUE;
 }
@@ -337,7 +372,9 @@ void
 CrashReportWalkThread(
     Thread* pThread,
     InProcCrashReportFrameCallback frameCallback,
-    void* ctx)
+    void* ctx,
+    const size_t* crashRegisters = nullptr,
+    size_t crashRegisterCount = 0)
 {
     CrashReportStackWalkerState* state = GetStackWalkerState();
     if (pThread == nullptr || frameCallback == nullptr || state == nullptr)
@@ -347,6 +384,17 @@ CrashReportWalkThread(
 
     state->walkContext.callback = frameCallback;
     state->walkContext.userCtx = ctx;
+    state->walkContext.interpreterRegisters = nullptr;
+    state->walkContext.interpreterRegisterCount = 0;
+#ifdef FEATURE_INTERPRETER
+    // Calls to native code have a frame of their own
+    Frame* pFrame = pThread->GetFrame();
+    if (pFrame != FRAME_TOP && pFrame->GetFrameIdentifier() == FrameIdentifier::InterpreterFrame)
+    {
+        state->walkContext.interpreterRegisters = crashRegisters;
+        state->walkContext.interpreterRegisterCount = crashRegisterCount;
+    }
+#endif // FEATURE_INTERPRETER
     pThread->StackWalkFrames(FrameCallbackAdapter, &state->walkContext,
         QUICKUNWIND | FUNCTIONSONLY | ALLOW_ASYNC_STACK_WALK);
 }
@@ -546,6 +594,8 @@ static
 void
 CrashReportEnumerateThreads(
     uint64_t crashingTid,
+    const size_t* crashRegisters,
+    size_t crashRegisterCount,
     InProcCrashReportThreadCallback threadCallback,
     InProcCrashReportFrameCallback frameCallback,
     void* ctx)
@@ -591,7 +641,7 @@ CrashReportEnumerateThreads(
         uint64_t crashOsId = static_cast<uint64_t>(pCrashThread->GetOSThreadId());
         threadCallback(crashOsId, true, crashHasException ? scratch.crashExceptionType : "", crashHresult, ctx);
 
-        CrashReportWalkThread(pCrashThread, frameCallback, ctx);
+        CrashReportWalkThread(pCrashThread, frameCallback, ctx, crashRegisters, crashRegisterCount);
     }
 
     // Walk the remaining managed threads only when the runtime was

@@ -284,6 +284,7 @@ of its method. Values are not contained there, because the instructions with loc
   `InterpMethod::pReplacedCode` leads to it, so that breakpoints are set in both versions, and addresses in the old one belong to
   the right debug information.
 - Locations of variables are not reported.
+- Crash reports tell for each interpreted method whether the initial or the optimized bytecode ran.
 - Profilers and event listeners see the second compilation in the same way as any other compilation of a method.
 
 ## Fallback
