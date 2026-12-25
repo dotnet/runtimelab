@@ -11474,12 +11474,19 @@ public:
 #define DEFAULT_MIN_OPTS_BB_COUNT     2000
 #define DEFAULT_MIN_OPTS_LV_NUM_COUNT 2000
 #define DEFAULT_MIN_OPTS_LV_REF_COUNT 8000
+#ifdef TARGET_INTERP
+#define LARGE_METHOD_LIMIT_FACTOR 5 // up to this many times the limits above, methods are optimized with fewer phases
+#endif
 
 // Maximum number of locals before turning off the inlining
 #define MAX_LV_NUM_COUNT_FOR_INLINING 512
 
         bool canUseTier0Opts;
         bool canUseAllOpts;
+        // The method is over the limits for full optimization. The phases whose time grows faster than the size of the
+        // method don't run then.
+        bool compLargeMethod = false;
+
         bool compMinOpts;
         bool compMinOptsIsSet = false;
 #ifdef DEBUG
@@ -12653,6 +12660,9 @@ protected:
     void compSetProcessor();
     void compInitDebuggingInfo();
     void compSetOptimizationLevel();
+#ifdef TARGET_INTERP
+    bool compUseLargeMethodPhases();
+#endif
 #if defined(TARGET_ARMARCH) || defined(TARGET_RISCV64)
     bool compRsvdRegCheck(FrameLayoutState curState);
 #endif

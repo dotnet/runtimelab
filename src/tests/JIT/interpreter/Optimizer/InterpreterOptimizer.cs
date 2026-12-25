@@ -1170,6 +1170,141 @@ public unsafe class InterpreterOptimizer
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // Methods that are too large for full optimization
+
+    private static void LargeMethodStep(ref int a, ref int b, int value)
+    {
+        if ((a & 1) != 0)
+        {
+            a += b + value;
+        }
+        else
+        {
+            b = a ^ value;
+            a >>= 1;
+        }
+    }
+
+    // static string Large(int[] state, int count) {
+    //     int a = state[0], b = state[1];
+    //     for (int i = 0; i < count; i++) switch (i * 7 % cases) { case 0: LargeMethodStep(ref a, ref b, 0); break; ... }
+    //     state[0] = a; state[1] = b;
+    //     return InterpreterOptimizerInlinee.Inlinee(); }
+    // with LargeMethodStep written out in each case.
+    private static Func<int[], int, string> CreateLargeMethod(int cases)
+    {
+        AssemblyBuilder assembly = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("LargeMethod"), AssemblyBuilderAccess.Run);
+        // The name of the type matches DOTNET_Interpreter in the project files
+        TypeBuilder type = assembly.DefineDynamicModule("M").DefineType("InterpreterOptimizerLargeMethod", TypeAttributes.Public);
+        ILGenerator il = type.DefineMethod("Large", MethodAttributes.Public | MethodAttributes.Static, typeof(string), new[] { typeof(int[]), typeof(int) }).GetILGenerator();
+        LocalBuilder[] state = { il.DeclareLocal(typeof(int)), il.DeclareLocal(typeof(int)) };
+        LocalBuilder i = il.DeclareLocal(typeof(int));
+        Label start = il.DefineLabel();
+        Label next = il.DefineLabel();
+        Label end = il.DefineLabel();
+        Label[] targets = new Label[cases];
+        for (int k = 0; k < cases; k++)
+        {
+            targets[k] = il.DefineLabel();
+        }
+
+        for (int k = 0; k < 2; k++)
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldc_I4, k);
+            il.Emit(OpCodes.Ldelem_I4);
+            il.Emit(OpCodes.Stloc, state[k]);
+        }
+        il.MarkLabel(start);
+        il.Emit(OpCodes.Ldloc, i);
+        il.Emit(OpCodes.Ldarg_1);
+        il.Emit(OpCodes.Bge, end);
+        il.Emit(OpCodes.Ldloc, i);
+        il.Emit(OpCodes.Ldc_I4_7);
+        il.Emit(OpCodes.Mul);
+        il.Emit(OpCodes.Ldc_I4, cases);
+        il.Emit(OpCodes.Rem);
+        il.Emit(OpCodes.Switch, targets);
+        il.Emit(OpCodes.Br, next);
+        for (int k = 0; k < cases; k++)
+        {
+            Label isEven = il.DefineLabel();
+            il.MarkLabel(targets[k]);
+            il.Emit(OpCodes.Ldloc, state[0]);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.And);
+            il.Emit(OpCodes.Brfalse, isEven);
+            il.Emit(OpCodes.Ldloc, state[0]);
+            il.Emit(OpCodes.Ldloc, state[1]);
+            il.Emit(OpCodes.Ldc_I4, k);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, state[0]);
+            il.Emit(OpCodes.Br, next);
+            il.MarkLabel(isEven);
+            il.Emit(OpCodes.Ldloc, state[0]);
+            il.Emit(OpCodes.Ldc_I4, k);
+            il.Emit(OpCodes.Xor);
+            il.Emit(OpCodes.Stloc, state[1]);
+            il.Emit(OpCodes.Ldloc, state[0]);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Shr);
+            il.Emit(OpCodes.Stloc, state[0]);
+            il.Emit(OpCodes.Br, next);
+        }
+        il.MarkLabel(next);
+        il.Emit(OpCodes.Ldloc, i);
+        il.Emit(OpCodes.Ldc_I4_1);
+        il.Emit(OpCodes.Add);
+        il.Emit(OpCodes.Stloc, i);
+        il.Emit(OpCodes.Br, start);
+        il.MarkLabel(end);
+        for (int k = 0; k < 2; k++)
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldc_I4, k);
+            il.Emit(OpCodes.Ldloc, state[k]);
+            il.Emit(OpCodes.Stelem_I4);
+        }
+        il.Emit(OpCodes.Call, typeof(InterpreterOptimizerInlinee).GetMethod("Inlinee"));
+        il.Emit(OpCodes.Ret);
+        return type.CreateType().GetMethod("Large").CreateDelegate<Func<int[], int, string>>();
+    }
+
+    [Fact]
+    public static void LargeMethods()
+    {
+        // The first one is over the limits for full optimization, the second one is too large for any
+        foreach (int cases in new[] { 1500, 5000 })
+        {
+            Func<int[], int, string> large = CreateLargeMethod(cases);
+            int[] state = { 1, 2 };
+            int a = 1;
+            int b = 2;
+            string Run()
+            {
+                string caller = large(state, 100);
+                for (int i = 0; i < 100; i++)
+                {
+                    LargeMethodStep(ref a, ref b, i * 7 % cases);
+                }
+                Assert.Equal(a, state[0]);
+                Assert.Equal(b, state[1]);
+                return caller;
+            }
+
+            for (int i = 0; i < WarmUp; i++)
+            {
+                Run();
+            }
+            if (HasOptimizer() && (cases == 1500))
+            {
+                CheckOptimized(Run, "Large!");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
     // Memory order of volatile accesses
 
     private class Message

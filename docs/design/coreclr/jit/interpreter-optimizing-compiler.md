@@ -353,6 +353,10 @@ The optimizer finds out whether it supports a method before it allocates memory 
 
 The caller then uses the interpreter's compiler. This keeps the optimizer simple: a gap costs performance, not correctness.
 
+The JIT does not optimize methods over certain limits, for example 60,000 bytes of IL or 2,000 blocks. Here, methods up to five times
+as large are optimized without the phases that need SSA and the ones for loops, whose time and memory grow faster than the method
+(`Compiler::compUseLargeMethodPhases`). Even larger methods are compiled with minimal optimizations.
+
 ## Relation to the interpreter's compiler
 
 There are three ways to combine the two compilers.

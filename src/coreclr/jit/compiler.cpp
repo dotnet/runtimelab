@@ -3577,6 +3577,29 @@ void Compiler::compInitDebuggingInfo()
     }
 }
 
+#ifdef TARGET_INTERP
+//------------------------------------------------------------------------
+// compUseLargeMethodPhases: Decide how to compile a method that is over the limits for full optimization.
+//
+// Return Value:
+//    True to optimize it without loop optimizations and without the phases that need SSA. These are the ones that take
+//    long and need much memory in large methods. False if it is too large even for that.
+//
+// Notes:
+//    For machine code, minimal optimizations are good enough for such methods. Here the alternative is to interpret
+//    the bytecode of the simple compiler, which is 1.5 to 3 times as slow as the bytecode of these phases.
+//
+bool Compiler::compUseLargeMethodPhases()
+{
+    opts.compLargeMethod = (info.compILCodeSize <= LARGE_METHOD_LIMIT_FACTOR * DEFAULT_MIN_OPTS_CODE_SIZE) &&
+                           (opts.instrCount <= LARGE_METHOD_LIMIT_FACTOR * DEFAULT_MIN_OPTS_INSTR_COUNT) &&
+                           (fgBBcount <= LARGE_METHOD_LIMIT_FACTOR * DEFAULT_MIN_OPTS_BB_COUNT) &&
+                           (lvaCount <= LARGE_METHOD_LIMIT_FACTOR * DEFAULT_MIN_OPTS_LV_NUM_COUNT) &&
+                           (opts.lvRefCount <= LARGE_METHOD_LIMIT_FACTOR * DEFAULT_MIN_OPTS_LV_REF_COUNT);
+    return opts.compLargeMethod;
+}
+#endif // TARGET_INTERP
+
 void Compiler::compSetOptimizationLevel()
 {
     bool theMinOptsValue;
@@ -3692,6 +3715,9 @@ void Compiler::compSetOptimizationLevel()
     // For AOT we never drop down to MinOpts unless unless CLFLG_MINOPT is set
     else if (!IsAot())
     {
+#ifdef TARGET_INTERP
+        const bool isMinOptsForced = theMinOptsValue;
+#endif
         if ((unsigned)JitConfig.JitMinOptsCodeSize() < info.compILCodeSize)
         {
             JITLOG((LL_INFO10, "IL Code Size exceeded, using MinOpts for method %s\n", info.compFullName));
@@ -3717,6 +3743,9 @@ void Compiler::compSetOptimizationLevel()
             JITLOG((LL_INFO10, "Local Variable Ref count exceeded, using MinOpts for method %s\n", info.compFullName));
             theMinOptsValue = true;
         }
+#ifdef TARGET_INTERP
+        theMinOptsValue = isMinOptsForced || (theMinOptsValue && !compUseLargeMethodPhases());
+#endif
         if (theMinOptsValue == true)
         {
             JITLOG((LL_INFO10000,
@@ -3737,7 +3766,11 @@ void Compiler::compSetOptimizationLevel()
          (DEFAULT_MIN_OPTS_BB_COUNT < fgBBcount) || (DEFAULT_MIN_OPTS_LV_NUM_COUNT < lvaCount) ||
          (DEFAULT_MIN_OPTS_LV_REF_COUNT < opts.lvRefCount)))
     {
+#ifdef TARGET_INTERP
+        theMinOptsValue = !compUseLargeMethodPhases();
+#else
         theMinOptsValue = true;
+#endif
     }
 #endif // DEBUG
 
@@ -4631,29 +4664,32 @@ void Compiler::compCompile(void** methodCodePtr, uint32_t* methodCodeSize, JitFl
         //
         DoPhase(this, PHASE_ADJUST_THROW_LIKELIHOODS, adjustThrowEdgeLikelihoods);
 
-        // Discover and classify natural loops (e.g. mark iterative loops as such).
-        //
-        DoPhase(this, PHASE_FIND_LOOPS, &Compiler::optFindLoopsPhase);
+        if (!opts.compLargeMethod)
+        {
+            // Discover and classify natural loops (e.g. mark iterative loops as such).
+            //
+            DoPhase(this, PHASE_FIND_LOOPS, &Compiler::optFindLoopsPhase);
 
-        // Re-establish profile consistency, now that inlining and morph have run.
-        //
-        DoPhase(this, PHASE_REPAIR_PROFILE_POST_MORPH, &Compiler::fgRepairProfile);
+            // Re-establish profile consistency, now that inlining and morph have run.
+            //
+            DoPhase(this, PHASE_REPAIR_PROFILE_POST_MORPH, &Compiler::fgRepairProfile);
 
-        // Invert loops
-        //
-        DoPhase(this, PHASE_INVERT_LOOPS, &Compiler::optInvertLoops);
+            // Invert loops
+            //
+            DoPhase(this, PHASE_INVERT_LOOPS, &Compiler::optInvertLoops);
 
-        // Scale block weights and mark run rarely blocks.
-        //
-        DoPhase(this, PHASE_SET_BLOCK_WEIGHTS, &Compiler::optSetBlockWeights);
+            // Scale block weights and mark run rarely blocks.
+            //
+            DoPhase(this, PHASE_SET_BLOCK_WEIGHTS, &Compiler::optSetBlockWeights);
 
-        // Clone loops with optimization opportunities, and choose one based on dynamic condition evaluation.
-        //
-        DoPhase(this, PHASE_CLONE_LOOPS, &Compiler::optCloneLoops);
+            // Clone loops with optimization opportunities, and choose one based on dynamic condition evaluation.
+            //
+            DoPhase(this, PHASE_CLONE_LOOPS, &Compiler::optCloneLoops);
 
-        // Unroll loops
-        //
-        DoPhase(this, PHASE_UNROLL_LOOPS, &Compiler::optUnrollLoops);
+            // Unroll loops
+            //
+            DoPhase(this, PHASE_UNROLL_LOOPS, &Compiler::optUnrollLoops);
+        }
 
         // Compute dominators and exceptional entry blocks
         //
@@ -4724,6 +4760,23 @@ void Compiler::compCompile(void** methodCodePtr, uint32_t* methodCodeSize, JitFl
         doVNBasedDeadStoreRemoval = doValueNum && (JitConfig.JitDoVNBasedDeadStoreRemoval() != 0);
         doVNBasedIntrinExpansion  = doValueNum;
 #endif // defined(OPT_CONFIG)
+
+        if (opts.compLargeMethod)
+        {
+            doSsa                     = false;
+            doEarlyProp               = false;
+            doValueNum                = false;
+            doLoopHoisting            = false;
+            doCopyProp                = false;
+            doOptimizeIVs             = false;
+            doBranchOpt               = false;
+            doCse                     = false;
+            doAssertionProp           = false;
+            doVNBasedIntrinExpansion  = false;
+            doRangeAnalysis           = false;
+            doRangeCheckCloning       = false;
+            doVNBasedDeadStoreRemoval = false;
+        }
 
         if (opts.optRepeat)
         {
