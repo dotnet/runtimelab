@@ -3220,7 +3220,7 @@ void InterpCompiler::EmitStoreVar(int32_t var)
         AddIns(INTOP_LOAD_FRAMEVAR);
         PushInterpType(InterpTypeI, NULL);
         m_pLastNewIns->SetDVar(m_pStackPointer[-1].var);
-        EmitStind(interpType, m_pVars[var].clsHnd, m_pVars[var].offset, true /* reverseSVarOrder */, false /* enableImplicitArgConversionRules */);
+        EmitStind(interpType, m_pVars[var].clsHnd, m_pVars[var].offset, true /* reverseSVarOrder */);
         return;
     }
 
@@ -6947,7 +6947,7 @@ void InterpCompiler::EmitLdind(InterpType interpType, CORINFO_CLASS_HANDLE clsHn
     m_pLastNewIns->SetDVar(m_pStackPointer[-1].var);
 }
 
-void InterpCompiler::EmitStind(InterpType interpType, CORINFO_CLASS_HANDLE clsHnd, int32_t offset, bool reverseSVarOrder, bool enableImplicitArgConversionRules)
+void InterpCompiler::EmitStind(InterpType interpType, CORINFO_CLASS_HANDLE clsHnd, int32_t offset, bool reverseSVarOrder)
 {
     int stackIndexValue;
     int stackIndexAddress;
@@ -6970,7 +6970,7 @@ void InterpCompiler::EmitStind(InterpType interpType, CORINFO_CLASS_HANDLE clsHn
     {
         EmitConv(m_pStackPointer + stackIndexValue, StackTypeR8, INTOP_CONV_R8_R4);
     }
-    else if (enableImplicitArgConversionRules && interpType == InterpTypeI8 && m_pStackPointer[stackIndexValue].GetStackType() == StackTypeI4) // This subtly differs from the published ECMA spec for section III.1.6, and is what is defined in the Ecma-335-Augments.md document
+    else if (interpType == InterpTypeI8 && m_pStackPointer[stackIndexValue].GetStackType() == StackTypeI4) // This subtly differs from the published ECMA spec for section III.1.6, and is what is defined in the Ecma-335-Augments.md document
     {
         EmitConv(m_pStackPointer + stackIndexValue, StackTypeI8, INTOP_CONV_I8_I4);
     }
@@ -7226,7 +7226,7 @@ void InterpCompiler::EmitStaticFieldAccess(InterpType interpFieldType, CORINFO_F
             if (isLoad)
                 EmitLdind(interpFieldType, pFieldInfo->structType, 0);
             else
-                EmitStind(interpFieldType, pFieldInfo->structType, 0, true, true /* enableImplicitArgConversionRules */);
+                EmitStind(interpFieldType, pFieldInfo->structType, 0, true);
             break;
     }
 }
@@ -9599,7 +9599,7 @@ retry_emit:
                 }
                 else
                 {
-                    EmitStind(interpType, resolvedToken.hClass, 0, false, false /* enableImplicitArgConversionRules */);
+                    EmitStind(interpType, resolvedToken.hClass, 0, false);
                 }
                 m_ip += 5;
                 break;
@@ -9612,7 +9612,7 @@ retry_emit:
                 ResolveToken(getU4LittleEndian(m_ip + 1), CORINFO_TOKENKIND_Class, &resolvedToken);
                 InterpType interpType = GetInterpType(m_compHnd->asCorInfoType(resolvedToken.hClass));
                 EmitLdind(interpType, resolvedToken.hClass, 0);
-                EmitStind(interpType, resolvedToken.hClass, 0, false, false /* enableImplicitArgConversionRules */);
+                EmitStind(interpType, resolvedToken.hClass, 0, false);
                 m_ip += 5;
                 break;
             }
@@ -10984,13 +10984,13 @@ retry_emit:
                     m_pLastNewIns->SetSVar(m_pStackPointer[-2].var);
                     PushInterpType(InterpTypeByRef, NULL);
                     m_pLastNewIns->SetDVar(m_pStackPointer[-1].var);
-                    EmitStind(interpFieldType, fieldInfo.structType, 0, true, true /* enableImplicitArgConversionRules */);
+                    EmitStind(interpFieldType, fieldInfo.structType, 0, true);
                     m_pStackPointer--;
                 }
                 else
                 {
                     assert(fieldInfo.fieldAccessor == CORINFO_FIELD_INSTANCE);
-                    EmitStind(interpFieldType, fieldInfo.structType, fieldInfo.offset, false, true /* enableImplicitArgConversionRules */);
+                    EmitStind(interpFieldType, fieldInfo.structType, fieldInfo.offset, false);
                 }
                 m_ip += 5;
 
@@ -11168,7 +11168,7 @@ retry_emit:
                     AddIns(INTOP_MEMBAR);
                     volatile_ = false;
                 }
-                EmitStind(interpType, NULL, 0, false, false /* enableImplicitArgConversionRules */);
+                EmitStind(interpType, NULL, 0, false);
                 m_ip++;
                 break;
             }
