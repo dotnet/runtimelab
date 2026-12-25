@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
+using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -31,7 +32,13 @@ public class DynamicMethodReuse
 
     // Nothing uses the delegate after the call has started, but the method must stay alive while it is compiled.
     [ConditionalFact(typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.IsMultithreadingSupported))]
-    public static void CollectionDuringFirstCall()
+    public static void CollectionDuringFirstCall() => CallDuringCollections(CallInt, 2000);
+
+    // The same for a method of a collectible assembly.
+    [ConditionalFact(typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.IsMultithreadingSupported))]
+    public static void UnloadDuringFirstCall() => CallDuringCollections(CallCollectible, 500);
+
+    private static void CallDuringCollections(IntFunction call, int count)
     {
         bool stop = false;
         var thread = new Thread(() =>
@@ -41,10 +48,11 @@ public class DynamicMethodReuse
                 Collect();
             }
         });
+        thread.IsBackground = true;
         thread.Start();
-        for (int i = 0; i < 2000; i++)
+        for (int i = 0; i < count; i++)
         {
-            Assert.Equal(i + 7, CallInt(i));
+            Assert.Equal(i + 7, call(i));
         }
         Volatile.Write(ref stop, true);
         thread.Join();
@@ -68,12 +76,29 @@ public class DynamicMethodReuse
     private static IntFunction CreateAdd()
     {
         var method = new DynamicMethod("Add", typeof(int), new[] { typeof(object), typeof(int) }, typeof(DynamicMethodReuse).Module);
-        ILGenerator il = method.GetILGenerator();
+        EmitAdd(method.GetILGenerator());
+        return (IntFunction)method.CreateDelegate(typeof(IntFunction), "target");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int CallCollectible(int a) => CreateCollectibleAdd()(a);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static IntFunction CreateCollectibleAdd()
+    {
+        AssemblyBuilder assembly = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Collectible"), AssemblyBuilderAccess.RunAndCollect);
+        TypeBuilder type = assembly.DefineDynamicModule("Collectible").DefineType("Adder", TypeAttributes.Public);
+        MethodBuilder method = type.DefineMethod("Add", MethodAttributes.Public | MethodAttributes.Static, typeof(int), new[] { typeof(object), typeof(int) });
+        EmitAdd(method.GetILGenerator());
+        return type.CreateType().GetMethod("Add").CreateDelegate<IntFunction>("target");
+    }
+
+    private static void EmitAdd(ILGenerator il)
+    {
         il.Emit(OpCodes.Ldarg_1);
         il.Emit(OpCodes.Ldc_I4_7);
         il.Emit(OpCodes.Add);
         il.Emit(OpCodes.Ret);
-        return (IntFunction)method.CreateDelegate(typeof(IntFunction), "target");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

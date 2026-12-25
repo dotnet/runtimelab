@@ -498,12 +498,17 @@ MethodDesc* GetTargetPInvokeMethodDesc(PCODE target)
     return pResult;
 }
 
-// The resolver of a dynamic method, or NULL for other methods. A caller of a dynamic method has to keep the resolver alive
-// while it prepares the call: the delegate that is called may be gone already, and the method is not on the stack yet.
-static OBJECTREF GetResolverOfDynamicMethod(MethodDesc *pMD)
+// The object that keeps a dynamic method or a method of a collectible assembly alive, or NULL if the method is never freed.
+// A caller has to protect it while it prepares the call: the delegate that is called may be gone already, and the method is
+// not on the stack yet.
+static OBJECTREF GetKeepAliveObject(MethodDesc *pMD)
 {
     WRAPPER_NO_CONTRACT;
-    return pMD->IsLCGMethod() ? pMD->AsDynamicMethodDesc()->GetLCGMethodResolver()->GetManagedResolver() : NULL;
+    if (pMD->IsLCGMethod())
+    {
+        return pMD->AsDynamicMethodDesc()->GetLCGMethodResolver()->GetManagedResolver();
+    }
+    return (OBJECTREF)pMD->GetLoaderAllocator()->GetExposedObject();
 }
 
 static CallStubHeader *CreateCallStubForMethod(MethodDesc *pMD, PCODE target)
@@ -533,14 +538,16 @@ static NOINLINE CallStubHeader *InvokeManagedMethodHelper(MethodDesc *pMD, PCODE
     }
     CONTRACTL_END
 
-    if (!pMD->IsLCGMethod())
+    if (!GetThread()->PreemptiveGCDisabled())
     {
+        // A P/Invoke method. Its caller keeps it alive.
+        _ASSERTE(!pMD->IsLCGMethod());
         return CreateCallStubForMethod(pMD, target);
     }
 
     CallStubHeader *pResult;
-    OBJECTREF resolver = GetResolverOfDynamicMethod(pMD);
-    GCPROTECT_BEGIN(resolver);
+    OBJECTREF keepAlive = GetKeepAliveObject(pMD);
+    GCPROTECT_BEGIN(keepAlive);
     pResult = CreateCallStubForMethod(pMD, target);
     GCPROTECT_END();
     return pResult;
@@ -1631,8 +1638,8 @@ static InterpByteCodeStart* PrepareInterpreterCode(MethodDesc* targetMethod, Int
     }
 #endif // FEATURE_PORTABLE_ENTRYPOINTS
 
-    OBJECTREF resolver = GetResolverOfDynamicMethod(targetMethod);
-    GCPROTECT_BEGIN(resolver);
+    OBJECTREF keepAlive = GetKeepAliveObject(targetMethod);
+    GCPROTECT_BEGIN(keepAlive);
     {
         GCX_PREEMP_REGION_BEGIN();
         if (targetMethod->ShouldCallPrestub())
