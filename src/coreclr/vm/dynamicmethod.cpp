@@ -270,6 +270,10 @@ DynamicMethodDesc* DynamicMethodTable::GetDynamicMethod(BYTE *psig, DWORD sigSiz
     // so that can't fail either.
     pNewMD->Reset(); // Run the Reset after setting the signature and flags, since Reset may need to examine
                      // the signature to establish the correct entrypoint details.
+#ifdef FEATURE_INTERPRETER
+    // The cookie depends on the signature and on the compiled code.
+    pNewMD->ClearCalliCookie();
+#endif // FEATURE_INTERPRETER
 
 #ifdef _DEBUG
     pNewMD->m_pszDebugMethodName = name;

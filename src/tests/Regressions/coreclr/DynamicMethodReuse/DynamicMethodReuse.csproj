@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Precompiled methods are not interpreted -->
+    <CrossGenTest>false</CrossGenTest>
+    <!-- DynamicMethod needs a JIT or an interpreter -->
+    <NativeAotIncompatible>true</NativeAotIncompatible>
+    <Optimize>true</Optimize>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="DynamicMethodReuse.cs" />
+    <!-- Interpret this class only, so that the dynamic methods are compiled -->
+    <CLRTestEnvironmentVariable Include="DOTNET_Interpreter" Value="DynamicMethodReuse:*" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(TestLibraryProjectPath)" />
+  </ItemGroup>
+</Project>

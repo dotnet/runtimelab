@@ -1782,7 +1782,7 @@ PCODE CallStubGenerator::GetInterpreterReturnTypeHandler(CallStubGenerator::Retu
 }
 
 // Generate the call stub for the given method.
-// The returned call stub header must be freed by the caller using FreeCallStub.
+// If pamTracker is NULL, the returned call stub header must be freed by the caller using delete[] (BYTE*).
 CallStubHeader *CallStubGenerator::GenerateCallStub(MethodDesc *pMD, AllocMemTracker *pamTracker, bool interpreterToNative)
 {
     STANDARD_VM_CONTRACT;
@@ -1811,7 +1811,9 @@ CallStubHeader *CallStubGenerator::GenerateCallStub(MethodDesc *pMD, AllocMemTra
 
     LoaderAllocator *pLoaderAllocator = pMD->GetLoaderAllocator();
     S_SIZE_T finalStubSize(sizeof(CallStubHeader) + m_routineIndex * sizeof(PCODE));
-    void *pHeaderStorage = pamTracker->Track(pLoaderAllocator->GetHighFrequencyHeap()->AllocMem(finalStubSize));
+    void *pHeaderStorage = (pamTracker != NULL)
+        ? pamTracker->Track(pLoaderAllocator->GetHighFrequencyHeap()->AllocMem(finalStubSize))
+        : new BYTE[finalStubSize.Value()];
 #if defined(TARGET_APPLE) && defined(TARGET_ARM64)
     bool hasSwiftError = m_isSwiftCallConv && m_hasSwiftError;
     bool hasSwiftReturnLowering = m_isSwiftCallConv && m_hasSwiftReturnLowering && !m_interpreterToNative;

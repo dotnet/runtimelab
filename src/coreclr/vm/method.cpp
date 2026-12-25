@@ -325,6 +325,22 @@ InterpreterCalliCookie MethodDesc::GetCalliCookie()
         return NULL;
     return (InterpreterCalliCookie)VolatileLoadWithoutBarrier(&codeData->CalliCookie);
 }
+
+// Deletes the calli cookie of a dynamic method when the MethodDesc is reused for another one
+void MethodDesc::ClearCalliCookie()
+{
+    LIMITED_METHOD_CONTRACT;
+
+    _ASSERTE(IsLCGMethod());
+    InterpreterCalliCookie cookie = GetCalliCookie();
+    if (cookie != NULL)
+    {
+        m_codeData->CalliCookie = NULL;
+#ifndef FEATURE_PORTABLE_ENTRYPOINTS
+        delete[] (BYTE*)cookie;
+#endif // !FEATURE_PORTABLE_ENTRYPOINTS
+    }
+}
 #endif // FEATURE_INTERPRETER
 
 #endif //!DACCESS_COMPILE
