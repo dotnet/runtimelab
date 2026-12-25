@@ -6727,7 +6727,7 @@ InterpThreadContext* Thread::GetOrCreateInterpThreadContext()
 
     if (m_pInterpThreadContext == nullptr)
     {
-        m_pInterpThreadContext = new InterpThreadContext();
+        m_pInterpThreadContext = new InterpThreadContext(this);
 
 #ifdef DEBUGGING_SUPPORTED
         if (CORDebuggerAttached() && g_pDebugInterface != NULL)

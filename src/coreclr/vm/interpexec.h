@@ -81,6 +81,10 @@ struct InterpThreadContext
 
     PTR_INT8 pStackMaxEnd;
 
+    // Interpreted calls also take a little of the native stack, for InterpMethodContextFrame
+    TADDR nativeStackLimit;
+    size_t nativeStackReserve;
+
     // Commits more memory if a frame that ends at pFrameEnd doesn't fit. Returns false if the stack can't grow that far.
     bool EnsureStack(int8_t *pFrameEnd)
     {
@@ -88,6 +92,13 @@ struct InterpThreadContext
         return (pFrameEnd <= pStackEnd) || GrowStack(pFrameEnd);
     }
     bool GrowStack(int8_t *pFrameEnd);
+
+    // Whether an address on the native stack is so close to its end that no more frames should be added
+    bool IsNativeStackExhausted(void *address) const
+    {
+        LIMITED_METHOD_CONTRACT;
+        return ((TADDR)address - nativeStackLimit) < nativeStackReserve;
+    }
 
 #ifdef DEBUGGING_SUPPORTED
     // Breakpoint bypass state. When the debugger wants the interpreter to skip
@@ -122,7 +133,7 @@ struct InterpThreadContext
     }
 #endif // DEBUGGING_SUPPORTED
 
-    InterpThreadContext();
+    InterpThreadContext(Thread *pThread);
     ~InterpThreadContext();
 };
 
