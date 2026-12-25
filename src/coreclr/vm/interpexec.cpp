@@ -62,14 +62,17 @@ struct InterpDispatchCacheEntry
 #define DISPATCH_CACHE_MASK (DISPATCH_CACHE_SIZE - 1)
 
 // A simple hash table that caches virtual method dispatch results.
-// Maps (DispatchToken, MethodTable*) to MethodDesc*.
+// Maps (DispatchToken, MethodTable*) to MethodDesc*. Also maps entry points to MethodDesc*, see EntryPointToMethodDesc.
 struct InterpDispatchCache
 {
     InterpDispatchCacheEntry* m_cache[DISPATCH_CACHE_SIZE];
     // List of dead entries to be freed at GC time
     InterpDispatchCacheEntry* m_pDeadList;
+    LONG m_deadCount;
+    // Number of times that ShouldReplace had to decide
+    uint32_t m_replaceCount;
 
-    MethodDesc* Lookup(size_t dispatchToken, void* pMT, uint16_t dispatchTokenHash)
+    InterpDispatchCacheEntry* Find(size_t dispatchToken, void* pMT, uint16_t dispatchTokenHash)
     {
         LIMITED_METHOD_CONTRACT;
 
@@ -79,9 +82,34 @@ struct InterpDispatchCache
         // Data dependency ensures field reads are ordered after loading of `pEntry`
         // The entry struct is immutable once created, so these reads are safe
         if (pEntry != nullptr && pEntry->pMT == pMT && pEntry->dispatchToken == dispatchToken)
-            return pEntry->pTargetMD;
+            return pEntry;
 
         return NULL;
+    }
+
+    MethodDesc* Lookup(size_t dispatchToken, void* pMT, uint16_t dispatchTokenHash)
+    {
+        LIMITED_METHOD_CONTRACT;
+
+        InterpDispatchCacheEntry* pEntry = Find(dispatchToken, pMT, dispatchTokenHash);
+        return (pEntry != nullptr) ? pEntry->pTargetMD : NULL;
+    }
+
+    // Replaced entries can't be freed before the next GC. If calls that share a place in the table alternate,
+    // each of them replaces the entry of the other one. To limit the memory that this takes until the next GC,
+    // replace fewer entries the more dead ones there are: all up to DISPATCH_CACHE_SIZE, then every second one,
+    // every fourth one and so on. Races on the counters only make this less exact.
+    bool ShouldReplace()
+    {
+        LIMITED_METHOD_CONTRACT;
+
+        uint32_t shift = min((uint32_t)VolatileLoadWithoutBarrier(&m_deadCount) / DISPATCH_CACHE_SIZE, 16u);
+        if (shift == 0)
+            return true;
+
+        uint32_t count = VolatileLoadWithoutBarrier(&m_replaceCount);
+        VolatileStoreWithoutBarrier(&m_replaceCount, count + 1);
+        return (count & ((1u << shift) - 1)) == 0;
     }
 
     void Insert(size_t dispatchToken, MethodTable* pMT, MethodDesc* pTargetMD, uint16_t dispatchTokenHash)
@@ -89,6 +117,9 @@ struct InterpDispatchCache
         LIMITED_METHOD_CONTRACT;
 
         size_t idx = Hash(dispatchToken, pMT, dispatchTokenHash);
+
+        if (VolatileLoadWithoutBarrier(&m_cache[idx]) != nullptr && !ShouldReplace())
+            return;
 
         InterpDispatchCacheEntry* pNewEntry = new (nothrow) InterpDispatchCacheEntry(pMT, dispatchToken, pTargetMD);
         if (pNewEntry == nullptr)
@@ -119,6 +150,7 @@ struct InterpDispatchCache
         }
 
         VolatileStoreWithoutBarrier(&m_pDeadList, (InterpDispatchCacheEntry*)nullptr);
+        VolatileStoreWithoutBarrier(&m_deadCount, (LONG)0);
     }
 
     // Add an entry to the dead list for later cleanup
@@ -133,6 +165,7 @@ struct InterpDispatchCache
             pEntry->pNextDead = pOldHead;
         }
         while (InterlockedCompareExchangeT(&m_pDeadList, pEntry, pOldHead) != pOldHead);
+        InterlockedIncrement(&m_deadCount);
     }
 
     // Same as VSD DispatchCache's HashToken + HashMT
@@ -160,7 +193,7 @@ struct InterpDispatchCache
                 continue;
 
             if (pEntry->pMT->GetLoaderAllocator() == pLoaderAllocator ||
-                pEntry->pTargetMD->GetLoaderAllocator() == pLoaderAllocator)
+                (pEntry->pTargetMD != NULL && pEntry->pTargetMD->GetLoaderAllocator() == pLoaderAllocator))
             {
                 VolatileStoreWithoutBarrier(&m_cache[i], (InterpDispatchCacheEntry*)nullptr);
                 // Given the EE is suspended, we can free the entry without worrying about races
@@ -197,25 +230,18 @@ void InterpDispatchCache_ClearForLoaderAllocator(LoaderAllocator* pLoaderAllocat
 }
 
 #ifndef FEATURE_PORTABLE_ENTRYPOINTS
-// Finds the method of an entry point and remembers it. Only precodes are remembered: they belong to the
-// loader allocator of their method, so ClearEntriesForLoaderAllocator drops them in time. Jitted code can be
-// freed on its own.
+// Finds the method of an entry point and remembers the result. Only the methods of precodes are remembered: precodes
+// belong to the loader allocator of their method, so ClearEntriesForLoaderAllocator drops them in time. Jitted code can
+// be freed on its own. For other entry points, the cache remembers that they have to be called as they are. If that
+// is not true any more because the memory has been reused, the call is slower but still correct.
 static NOINLINE MethodDesc* EntryPointToMethodDescSlow(PCODE entryPoint, uint16_t hash)
 {
     WRAPPER_NO_CONTRACT;
 
+    MethodDesc* pMD = NULL;
     RangeSection* pRS = ExecutionManager::FindCodeRange(entryPoint, ExecutionManager::GetScanFlags());
-    if ((pRS == NULL) || ((pRS->_flags & RangeSection::RANGE_SECTION_RANGELIST) == 0))
-        return NULL;
-
-    MethodDesc* pMD = NonVirtualEntry2MethodDesc(entryPoint);
-    if (pMD == NULL)
-        return NULL;
-
-    // INTOP_CALL_PINVOKE makes the native function the target of the method's call stub, so the stub can't be used
-    // for calls that need a GC transition.
-    if (pMD->IsPInvoke())
-        return NULL;
+    if ((pRS != NULL) && ((pRS->_flags & RangeSection::RANGE_SECTION_RANGELIST) != 0))
+        pMD = NonVirtualEntry2MethodDesc(entryPoint);
 
     g_InterpDispatchCache.Insert((size_t)entryPoint, g_pObjectClass, pMD, hash);
     return pMD;
@@ -233,8 +259,8 @@ static FORCEINLINE MethodDesc* EntryPointToMethodDesc(PCODE entryPoint)
     // Entry points share the table with virtual calls. System.Object has only small slot numbers as tokens,
     // so an address never matches one of them.
     uint16_t hash = (uint16_t)((entryPoint >> 3) ^ (entryPoint >> 15));
-    MethodDesc* pMD = g_InterpDispatchCache.Lookup((size_t)entryPoint, g_pObjectClass, hash);
-    return (pMD != NULL) ? pMD : EntryPointToMethodDescSlow(entryPoint, hash);
+    InterpDispatchCacheEntry* pEntry = g_InterpDispatchCache.Find((size_t)entryPoint, g_pObjectClass, hash);
+    return (pEntry != nullptr) ? pEntry->pTargetMD : EntryPointToMethodDescSlow(entryPoint, hash);
 #endif // FEATURE_PORTABLE_ENTRYPOINTS
 }
 
@@ -3665,7 +3691,9 @@ SWITCH_OPCODE:
                     {
                         goto CALL_INTERP_METHOD;
                     }
-                    else if ((targetMethod = EntryPointToMethodDesc(calliFunctionPointer)) != NULL)
+                    // INTOP_CALL_PINVOKE makes the native function the target of the method's call stub, so the stub can't
+                    // be used for calls that need a GC transition.
+                    else if ((targetMethod = EntryPointToMethodDesc(calliFunctionPointer)) != NULL && !targetMethod->IsPInvoke())
                     {
                         goto CALL_INTERP_METHOD;
                     }
