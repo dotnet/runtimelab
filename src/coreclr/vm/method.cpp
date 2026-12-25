@@ -326,7 +326,7 @@ InterpreterCalliCookie MethodDesc::GetCalliCookie()
     return (InterpreterCalliCookie)VolatileLoadWithoutBarrier(&codeData->CalliCookie);
 }
 
-// Deletes the calli cookie of a dynamic method when the MethodDesc is reused for another one
+// Deletes the calli cookie of a dynamic method that is destroyed. The MethodDesc can be reused for another one.
 void MethodDesc::ClearCalliCookie()
 {
     LIMITED_METHOD_CONTRACT;

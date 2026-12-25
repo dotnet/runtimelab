@@ -271,8 +271,7 @@ DynamicMethodDesc* DynamicMethodTable::GetDynamicMethod(BYTE *psig, DWORD sigSiz
     pNewMD->Reset(); // Run the Reset after setting the signature and flags, since Reset may need to examine
                      // the signature to establish the correct entrypoint details.
 #ifdef FEATURE_INTERPRETER
-    // The cookie depends on the signature and on the compiled code.
-    pNewMD->ClearCalliCookie();
+    _ASSERTE(pNewMD->GetCalliCookie() == NULL); // it depends on the signature and on the compiled code
 #endif // FEATURE_INTERPRETER
 
 #ifdef _DEBUG
@@ -892,6 +891,10 @@ bool DynamicMethodDesc::TryDestroy()
         // We failed to destroy the code heap memory, so we cannot continue with the destruction.
         return false;
     }
+
+#ifdef FEATURE_INTERPRETER
+    ClearCalliCookie();
+#endif // FEATURE_INTERPRETER
 
     // See ModuleHandle_GetDynamicMethod() for allocation of these DynamicMethodDesc members.
     // Free the member field memory here prior to storage reclamation below.
