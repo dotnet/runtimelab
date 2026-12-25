@@ -1963,6 +1963,12 @@ void InterpCodeGen::EmitSwitch(GenTree* node)
     {
         Op(INTOP_SAFEPOINT);
     }
+    if (genTypeSize(genActualType(node->gtGetOp1())) == 8)
+    {
+        // The opcode reads 32 bits. The JIT makes such a switch out of comparisons of a long with constants.
+        Emit(INTOP_BGE_UN_I8, src, Constant(count, /* is8 */ true));
+        EmitTarget(m_lastInstr, desc->GetCases()[count]->getDestinationBlock());
+    }
     Emit(INTOP_SWITCH, src, (int32_t)count);
     for (unsigned i = 0; i < count; i++)
     {
@@ -3080,7 +3086,22 @@ void InterpCodeGen::EmitNode(int32_t index)
             }
             GenTree* length = check->GetArrayLength();
             int32_t  idx    = Use(check->GetIndex());
-            if (length->OperIs(GT_ARR_LENGTH) && Info(length).contained)
+            if (genTypeSize(genActualType(check->GetIndex())) == 8)
+            {
+                // A native int index. The opcodes for the check compare 32 bits, so let them check the result of a
+                // comparison: 0 < (index < length).
+                int32_t len     = Use(length);
+                int32_t inRange = AllocTemp(TK_Other);
+                m_toRelease.push_back(EncodeRelease(TK_Other, inRange));
+                if (genTypeSize(genActualType(length)) == 4)
+                {
+                    Emit(INTOP_CONV_I8_U4, inRange, len);
+                    len = inRange;
+                }
+                Emit(INTOP_CLT_UN_I8, inRange, idx, len);
+                Emit(INTOP_J_BOUNDS, Constant(0, /* is8 */ false), inRange);
+            }
+            else if (length->OperIs(GT_ARR_LENGTH) && Info(length).contained)
             {
                 Emit(INTOP_J_BOUNDS_ARR, idx, Use(length->AsArrLen()->ArrRef()));
             }

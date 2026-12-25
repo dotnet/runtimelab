@@ -1179,6 +1179,84 @@ public unsafe class InterpreterOptimizer
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // Values of 64 bits where most opcodes read 32: array indexes, and the switches that the JIT makes of comparisons
+
+    [MethodImpl(NoInlining)]
+    private static int LoadAt(int[] array, long index) => array[index];
+
+    [MethodImpl(NoInlining)]
+    private static void StoreAt(string[] array, long index, string value) => array[index] = value;
+
+    [MethodImpl(NoInlining)]
+    private static int LoadAtBoth(int[] array, nint index) => array[index] * 10 + array[index ^ 1];
+
+    [MethodImpl(NoInlining)]
+    private static int LoadAtConstant(int[] array) => array[0x1_0000_0001];
+
+    [MethodImpl(NoInlining)]
+    private static bool IsOneOf(ulong value)
+    {
+        if (value == 1 || value == 3 || value == 4 || value == 7 || value == 9)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int CountOneOf(long[] values)
+    {
+        int count = 0;
+        foreach (long value in values)
+        {
+            if (value == 12 || value == 14 || value == 15 || value == 18)
+            {
+                continue;
+            }
+            count++;
+        }
+        return count;
+    }
+
+    [Fact]
+    public static void IndexesAndSwitchesOf64Bits()
+    {
+        const long High = 0x1_0000_0000;
+        int[] array = { 5, 7, 11 };
+        string[] strings = { "a", "b" };
+        long[] values = { 12, 13, 14, High + 12, 15, 18, 19, High + 18, -High + 14 };
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(7, LoadAt(array, 1));
+            Assert.Equal(75, LoadAtBoth(array, 1));
+            StoreAt(strings, 1, "c");
+            Assert.Equal("c", strings[1]);
+            Assert.True(IsOneOf(7));
+            Assert.False(IsOneOf(8));
+            Assert.Equal(5, CountOneOf(values));
+        }
+
+        foreach (long index in new[] { 3, -1, High, High + 1, 7 * High + 2, -High, long.MinValue, long.MinValue + 1, long.MaxValue })
+        {
+            Assert.Throws<IndexOutOfRangeException>(() => { LoadAt(array, index); });
+            Assert.Throws<IndexOutOfRangeException>(() => { LoadAtBoth(array, (nint)index); });
+            Assert.Throws<IndexOutOfRangeException>(() => { StoreAt(strings, index, "d"); });
+        }
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Throws<IndexOutOfRangeException>(() => { LoadAtConstant(array); });
+        }
+        Assert.Equal("a c", string.Join(" ", strings));
+
+        foreach (ulong value in new ulong[] { 1, 3, 4, 7, 9 })
+        {
+            Assert.True(IsOneOf(value));
+            Assert.False(IsOneOf(value + (ulong)High));
+            Assert.False(IsOneOf(value + (1ul << 63)));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
     // Control flow
 
     [MethodImpl(NoInlining)]
