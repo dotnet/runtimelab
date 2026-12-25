@@ -112,7 +112,8 @@ void dumpInterpCode(const int32_t* code, int32_t codeSizeSlots)
     while (ip < end)
     {
         dumpInterpInst(code, ip);
-        const int32_t len = s_interpOpLen[*ip];
+        // INTOP_SWITCH is followed by one target per case
+        const int32_t len = (*ip == INTOP_SWITCH) ? 3 + ip[2] : s_interpOpLen[*ip];
         ip += (len != 0) ? len : 1;
     }
     printf("End of method: %04x: IR_%04x\n", (int32_t)interpConvertOffset((int32_t)(ip - code)), (int32_t)(ip - code));

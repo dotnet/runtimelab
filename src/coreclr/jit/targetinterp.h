@@ -47,7 +47,7 @@
                                          // This is also the maximum number of registers for a MultiReg node.
 
 #define NOGC_WRITE_BARRIERS      0       // No specialized WriteBarrier JIT Helpers
-#define USER_ARGS_COME_LAST      0
+#define USER_ARGS_COME_LAST      1
 #ifdef TARGET_64BIT
 #define TARGET_POINTER_SIZE      8       // equal to sizeof(void*) and the managed pointer size in bytes for this target
 #else

@@ -9,8 +9,8 @@
 #include "interpmethod.h"
 
 const char*            Target::g_tgtCPUName           = "interp";
-const Target::ArgOrder Target::g_tgtArgOrder          = ARG_ORDER_L2R;
-const Target::ArgOrder Target::g_tgtUnmanagedArgOrder = ARG_ORDER_L2R;
+const Target::ArgOrder Target::g_tgtArgOrder          = ARG_ORDER_R2L;
+const Target::ArgOrder Target::g_tgtUnmanagedArgOrder = ARG_ORDER_R2L;
 
 //-----------------------------------------------------------------------------
 // InterpClassifier:
