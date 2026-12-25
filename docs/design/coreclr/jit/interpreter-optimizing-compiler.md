@@ -53,6 +53,9 @@ The optimizer is not part of the default build. The subset `clr.interpjit` build
 an architecture other than x64 and arm64, a message is logged and the feature is off. Interpreted methods run as they do without
 the setting.
 
+A Release build for a platform with a JIT contains no interpreter by default, so it also needs `-clrinterpreter`. This builds
+everything: `./build.sh clr+clr.interpjit+libs -rc Release -clrinterpreter` (`build.cmd` on Windows).
+
 ### When the feature is off
 
 The optimizer is not loaded, no counters are emitted and no thread is created. Some changes to the interpreter apply in any case:
