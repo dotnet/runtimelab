@@ -2288,7 +2288,8 @@ public:
     InterpreterFrame(TransitionBlock* pTransitionBlock, InterpMethodContextFrame* pContextFrame)
         : FramedMethodFrame(FrameIdentifier::InterpreterFrame, pTransitionBlock, NULL),
         m_pTopInterpMethodContextFrame(pContextFrame),
-        m_isFaulting(false)
+        m_isFaulting(false),
+        m_isPreparingCall(false)
 #if defined(HOST_AMD64) && defined(HOST_WINDOWS)
         , m_SSP(0)
 #endif
@@ -2355,6 +2356,20 @@ public:
         m_isFaulting = isFaulting;
     }
 
+    void SetIsPreparingCall(bool isPreparingCall)
+    {
+        LIMITED_METHOD_CONTRACT;
+        m_isPreparingCall = isPreparingCall;
+    }
+
+    // Called for an exception that the runtime has thrown on behalf of the topmost interpreted frame. Its IP is the
+    // address of the instruction that throws, or a return address if the target of a call could not be prepared.
+    void SetIsFaultingOrPreparingCall()
+    {
+        LIMITED_METHOD_CONTRACT;
+        m_isFaulting = !m_isPreparingCall;
+    }
+
     Interception GetInterception_Impl()
     {
         LIMITED_METHOD_DAC_CONTRACT;
@@ -2389,6 +2404,8 @@ private:
     PTR_InterpMethodContextFrame m_pTopInterpMethodContextFrame;
     // Set to true to indicate that the topmost interpreted frame has thrown an exception
     bool m_isFaulting;
+    // Set to true while the target of a call from the topmost interpreted frame is prepared, see PrepareInterpreterCode
+    bool m_isPreparingCall;
 #if defined(HOST_AMD64) && defined(HOST_WINDOWS)
     // Saved SSP of the InterpExecMethod for resuming after catch into interpreter frames.
     TADDR m_SSP;

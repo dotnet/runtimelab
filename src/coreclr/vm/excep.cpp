@@ -6594,7 +6594,7 @@ VOID DECLSPEC_NORETURN UnwindAndContinueRethrowHelperAfterCatch(Frame* pEntryFra
 #ifdef FEATURE_INTERPRETER
             if ((pEntryFrame != FRAME_TOP) && (pEntryFrame->GetFrameIdentifier() == FrameIdentifier::InterpreterFrame))
             {
-                ((InterpreterFrame*)pEntryFrame)->SetIsFaulting(true);
+                ((InterpreterFrame*)pEntryFrame)->SetIsFaultingOrPreparingCall();
             }
 #endif // FEATURE_INTERPRETER
             DispatchManagedException(orThrowable);

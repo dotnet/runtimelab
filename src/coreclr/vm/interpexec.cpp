@@ -1502,6 +1502,9 @@ static InterpByteCodeStart* PrepareInterpreterCode(MethodDesc* targetMethod, Int
     pFrame->ip = ip;
     pInterpreterFrame->SetTopInterpMethodContextFrame(pFrame);
 
+    // ip is already the return address of the call. This matters to an exception from the code below.
+    pInterpreterFrame->SetIsPreparingCall(true);
+
 #ifdef FEATURE_PORTABLE_ENTRYPOINTS
     // Resolve .override before compilation: if a MethodImpl has remapped
     // targetMethod's vtable slot, switch to the overriding method so we
@@ -1525,6 +1528,8 @@ static InterpByteCodeStart* PrepareInterpreterCode(MethodDesc* targetMethod, Int
         }
         GCX_PREEMP_REGION_END();
     }
+    pInterpreterFrame->SetIsPreparingCall(false);
+
     InterpByteCodeStart* targetIp = targetMethod->GetInterpreterCode();
 
     if (targetIp == NULL)
@@ -3623,7 +3628,6 @@ SWITCH_OPCODE:
                     // from the argument list while preserving 16-byte alignment for V128 arguments.
                     int32_t sizeOfArgsUpto16ByteAlignment = ip[4];
                     int32_t targetArgsSize = ip[5];
-                    ip += 6;
 
                     DELEGATEREF delegateObj = (DELEGATEREF)LOCAL_VAR_OBJREF(callArgsOffset);
                     NULL_CHECK(delegateObj);
@@ -3660,6 +3664,9 @@ SWITCH_OPCODE:
                         {
                             targetMethod = NonVirtualEntry2MethodDesc(actualTarget);
                         }
+
+                        // Not before the null checks above: they throw at ip.
+                        ip += 6;
 
                         PTR_InterpByteCodeStart targetIp;
                         if (!targetMethod->IsInterpreterCodeInitialized(targetIp))
@@ -3709,6 +3716,10 @@ SWITCH_OPCODE:
 
                             goto CALL_INTERP_METHOD;
                         }
+                    }
+                    else
+                    {
+                        ip += 6;
                     }
 
                     // Re-read the delegate from its slot: PrepareInterpreterCode above can trigger a GC.
@@ -5156,6 +5167,7 @@ RESUME_AFTER_CATCH:
         pThreadContext->pStackPointer = pFrame->pStack + pMethod->allocaSize;
 
         pInterpreterFrame->SetIsFaulting(false);
+        pInterpreterFrame->SetIsPreparingCall(false);
 
         // A tail call that threw before it was dispatched (e.g. on a null 'this') leaves the flag set, and the
         // handlers that jump to the shared call path rely on it being clear.
