@@ -472,7 +472,15 @@ MethodDesc* GetTargetPInvokeMethodDesc(PCODE target)
     return pResult;
 }
 
-static NOINLINE CallStubHeader *InvokeManagedMethodHelper(MethodDesc *pMD, PCODE target)
+// The resolver of a dynamic method, or NULL for other methods. A caller of a dynamic method has to keep the resolver alive
+// while it prepares the call: the delegate that is called may be gone already, and the method is not on the stack yet.
+static OBJECTREF GetResolverOfDynamicMethod(MethodDesc *pMD)
+{
+    WRAPPER_NO_CONTRACT;
+    return pMD->IsLCGMethod() ? pMD->AsDynamicMethodDesc()->GetLCGMethodResolver()->GetManagedResolver() : NULL;
+}
+
+static CallStubHeader *CreateCallStubForMethod(MethodDesc *pMD, PCODE target)
 {
     CONTRACTL
     {
@@ -486,6 +494,29 @@ static NOINLINE CallStubHeader *InvokeManagedMethodHelper(MethodDesc *pMD, PCODE
     GCX_PREEMP_REGION_BEGIN();
     pResult = UpdateCallStubForMethod(pMD, target == (PCODE)NULL ? pMD->GetMultiCallableAddrOfCode(CORINFO_ACCESS_ANY) : target);
     GCX_PREEMP_REGION_END();
+    return pResult;
+}
+
+static NOINLINE CallStubHeader *InvokeManagedMethodHelper(MethodDesc *pMD, PCODE target)
+{
+    CONTRACTL
+    {
+        THROWS;
+        MODE_ANY;
+        PRECONDITION(CheckPointer(pMD));
+    }
+    CONTRACTL_END
+
+    if (!pMD->IsLCGMethod())
+    {
+        return CreateCallStubForMethod(pMD, target);
+    }
+
+    CallStubHeader *pResult;
+    OBJECTREF resolver = GetResolverOfDynamicMethod(pMD);
+    GCPROTECT_BEGIN(resolver);
+    pResult = CreateCallStubForMethod(pMD, target);
+    GCPROTECT_END();
     return pResult;
 }
 
@@ -1574,6 +1605,8 @@ static InterpByteCodeStart* PrepareInterpreterCode(MethodDesc* targetMethod, Int
     }
 #endif // FEATURE_PORTABLE_ENTRYPOINTS
 
+    OBJECTREF resolver = GetResolverOfDynamicMethod(targetMethod);
+    GCPROTECT_BEGIN(resolver);
     {
         GCX_PREEMP_REGION_BEGIN();
         if (targetMethod->ShouldCallPrestub())
@@ -1585,6 +1618,7 @@ static InterpByteCodeStart* PrepareInterpreterCode(MethodDesc* targetMethod, Int
         }
         GCX_PREEMP_REGION_END();
     }
+    GCPROTECT_END();
     pInterpreterFrame->SetIsPreparingCall(false);
 
     InterpByteCodeStart* targetIp = targetMethod->GetInterpreterCode();

@@ -4,6 +4,7 @@
 using System;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Xunit;
 
 // The runtime reuses the internal data of a collected dynamic method for the next one, which can have another signature.
@@ -28,6 +29,27 @@ public class DynamicMethodReuse
         }
     }
 
+    // Nothing uses the delegate after the call has started, but the method must stay alive while it is compiled.
+    [ConditionalFact(typeof(TestLibrary.PlatformDetection), nameof(TestLibrary.PlatformDetection.IsMultithreadingSupported))]
+    public static void CollectionDuringFirstCall()
+    {
+        bool stop = false;
+        var thread = new Thread(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                Collect();
+            }
+        });
+        thread.Start();
+        for (int i = 0; i < 2000; i++)
+        {
+            Assert.Equal(i + 7, CallInt(i));
+        }
+        Volatile.Write(ref stop, true);
+        thread.Join();
+    }
+
     private static void Collect()
     {
         for (int i = 0; i < 2; i++)
@@ -40,7 +62,10 @@ public class DynamicMethodReuse
     // The delegates have a target, so that they call the dynamic method without a shuffle thunk.
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static int CallInt(int a)
+    private static int CallInt(int a) => CreateAdd()(a);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static IntFunction CreateAdd()
     {
         var method = new DynamicMethod("Add", typeof(int), new[] { typeof(object), typeof(int) }, typeof(DynamicMethodReuse).Module);
         ILGenerator il = method.GetILGenerator();
@@ -48,7 +73,7 @@ public class DynamicMethodReuse
         il.Emit(OpCodes.Ldc_I4_7);
         il.Emit(OpCodes.Add);
         il.Emit(OpCodes.Ret);
-        return ((IntFunction)method.CreateDelegate(typeof(IntFunction), "target"))(a);
+        return (IntFunction)method.CreateDelegate(typeof(IntFunction), "target");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
