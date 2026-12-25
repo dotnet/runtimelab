@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Needed for CLRTestTargetUnsupported and Process.Start -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- The runtime writes no crash report on Windows, and the test needs a second process -->
+    <CLRTestTargetUnsupported Condition="'$(TargetsWindows)' == 'true' or '$(TargetsMobile)' == 'true'">true</CLRTestTargetUnsupported>
+    <!-- Test expects corerun, and the interpreter is CoreCLR-VM specific -->
+    <NativeAotIncompatible>true</NativeAotIncompatible>
+    <Nullable>enable</Nullable>
+    <Optimize>true</Optimize>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="InterpreterCrashReport.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="InterpreterCrash.ilproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <OutputItemType>Content</OutputItemType>
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </ProjectReference>
+  </ItemGroup>
+</Project>

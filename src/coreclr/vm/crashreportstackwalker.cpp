@@ -288,10 +288,11 @@ FrameCallbackAdapter(
 #ifdef FEATURE_INTERPRETER
     if (canResolveOffsets && pCF->GetCodeInfo()->IsInterpretedCode())
     {
-        // An interpreted method can have two versions of its bytecode, and a crash can depend on which one runs.
+        // An interpreted method can have two versions of its bytecode, and a crash can depend on which one runs. The
+        // second one is not optimized either if the JIT does not support the method.
         PCODE startAddress = pCF->GetCodeInfo()->GetStartAddress();
         InterpByteCodeStart* pByteCode = reinterpret_cast<InterpByteCodeStart*>(startAddress);
-        bytecode = pByteCode->Method->pReplacedCode != nullptr ? "optimized" : "initial";
+        bytecode = pByteCode->Method->isOptimized ? "optimized" : "initial";
 
         // The interpreter writes its position to the frame only at calls and loops. Between them it is in a register.
         if (ctx->interpreterRegisters != nullptr)

@@ -43,6 +43,7 @@ struct InterpMethod
     bool initLocals;
     bool unmanagedCallersOnly;
     bool publishSecretStubParam;
+    bool isOptimized; // Made by the JIT, not by the interpreter's own compiler
     int32_t codeSize; // size in int32_t slots
     // Counts down with calls and loop iterations; at zero the runtime is told that the method runs often. Several
     // threads update it without synchronization, so that some counts can get lost.
@@ -63,7 +64,7 @@ struct InterpMethod
     InterpMethod(
         CORINFO_METHOD_HANDLE methodHnd, int32_t argsSize, int32_t allocaSize,
         void** pDataItems, bool initLocals, bool unmanagedCallersOnly,
-        bool publishSecretStubParam, int32_t codeSize, int32_t tierCounter
+        bool publishSecretStubParam, bool isOptimized, int32_t codeSize, int32_t tierCounter
     )
     {
 #if DEBUG
@@ -76,6 +77,7 @@ struct InterpMethod
         this->initLocals = initLocals;
         this->unmanagedCallersOnly = unmanagedCallersOnly;
         this->publishSecretStubParam = publishSecretStubParam;
+        this->isOptimized = isOptimized;
         this->codeSize = codeSize;
         this->tierCounter = tierCounter;
         this->isTierCountReported = 0;

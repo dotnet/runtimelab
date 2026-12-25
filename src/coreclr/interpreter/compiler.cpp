@@ -2086,7 +2086,7 @@ InterpMethod* InterpCompiler::FinalizeMethodData(void* baseAddressRW, void* base
     InterpMethod* pMethodRX = (InterpMethod*)(rxBase + interpMethodOffset);
     new (pMethodRW) InterpMethod(m_methodHnd, m_ILLocalsOffset, m_totalVarsStackSize, pDataItems,
                                   m_initLocals, m_unmanagedCallersOnly, m_publishSecretStubParam,
-                                  m_methodCodeSize, InterpConfig.InterpTieringThreshold());
+                                  /* isOptimized */ false, m_methodCodeSize, InterpConfig.InterpTieringThreshold());
 #ifdef FEATURE_READYTORUN_AUXILIARY_MODULES
     assert(m_pEntrySafepointIns != nullptr);
     pMethodRW->auxiliaryEntryOpcodeIndex = m_pEntrySafepointIns->nativeOffset;

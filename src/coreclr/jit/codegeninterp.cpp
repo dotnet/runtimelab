@@ -4931,7 +4931,8 @@ void InterpCodeGen::BuildOutput(void** methodCodePtr, uint32_t* methodCodeSize)
     new (base + interpMethodOffset)
         InterpMethod(comp->info.compMethodHnd, m_argsSize, allocaSize, (void**)(exec + dataItemsOffset),
                      /* initLocals */ comp->info.compInitMem, /* unmanagedCallersOnly */ false,
-                     /* publishSecretStubParam */ false, (int32_t)m_code.size(), /* tierCounter */ 0);
+                     /* publishSecretStubParam */ false, /* isOptimized */ true, (int32_t)m_code.size(),
+                     /* tierCounter */ 0);
     *(InterpMethod**)base = (InterpMethod*)(exec + interpMethodOffset);
 
     *methodCodePtr  = codeChunk.block;
