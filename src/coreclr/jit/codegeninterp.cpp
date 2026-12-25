@@ -830,13 +830,78 @@ static bool HasMemoryEffect(GenTree* node)
     }
 }
 
+// The opcodes for elements of an array check the index and load or store the element.
+// INTOP_STELEM_REF also checks the type, which is wrong if the element is a struct that holds a reference.
+static InterpOpcode ElementOp(GenTree* access)
+{
+    static const InterpOpcode ops[2][9] = {{INTOP_LDELEM_I1, INTOP_LDELEM_U1, INTOP_LDELEM_I2, INTOP_LDELEM_U2,
+                                            INTOP_LDELEM_I4, INTOP_LDELEM_I8, INTOP_LDELEM_R4, INTOP_LDELEM_R8,
+                                            INTOP_LDELEM_REF},
+                                           {INTOP_STELEM_I1, INTOP_STELEM_U1, INTOP_STELEM_I2, INTOP_STELEM_U2,
+                                            INTOP_STELEM_I4, INTOP_STELEM_I8, INTOP_STELEM_R4, INTOP_STELEM_R8,
+                                            INTOP_INVALID}};
+    int                       column;
+    switch (access->TypeGet())
+    {
+        case TYP_BYTE:
+            column = 0;
+            break;
+        case TYP_UBYTE:
+            column = 1;
+            break;
+        case TYP_SHORT:
+            column = 2;
+            break;
+        case TYP_USHORT:
+            column = 3;
+            break;
+        case TYP_INT:
+            column = 4;
+            break;
+        case TYP_LONG:
+            column = 5;
+            break;
+        case TYP_FLOAT:
+            column = 6;
+            break;
+        case TYP_DOUBLE:
+            column = 7;
+            break;
+        case TYP_REF:
+            column = 8;
+            break;
+        default:
+            return INTOP_INVALID;
+    }
+    return ops[access->OperIs(GT_IND) ? 0 : 1][column];
+}
+
+// Is this an array, an int index that needs a check, and nothing else?
+static bool HasElementOp(GenTreeIndexAddr* addr)
+{
+    return addr->IsBoundsChecked() && (genActualType(addr->Index()) == TYP_INT) &&
+           (addr->gtLenOffset == OFFSETOF__CORINFO_Array__length) &&
+           (addr->gtElemOffset == OFFSETOF__CORINFO_Array__data);
+}
+
+// Does one opcode do this load or store of an array element?
+static bool IsElementAccess(GenTree* node)
+{
+    if (!node->OperIs(GT_IND, GT_STOREIND) || IsVolatileAccess(node) || !node->AsIndir()->Addr()->OperIs(GT_INDEX_ADDR))
+    {
+        return false;
+    }
+    GenTreeIndexAddr* addr = node->AsIndir()->Addr()->AsIndexAddr();
+    return HasElementOp(addr) && (ElementOp(node) != INTOP_INVALID) && (genTypeSize(node) == addr->GetElemSize());
+}
+
 bool InterpCodeGen::NoEffectsBetween(int32_t from, int32_t to)
 {
     for (int32_t i = from + 1; i < to; i++)
     {
         GenTree* node = m_nodes[i].node;
-        if (HasMemoryEffect(node) || node->OperIs(GT_BOUNDS_CHECK, GT_NULLCHECK) || node->gtOverflowEx() ||
-            (node->OperIs(GT_DIV, GT_MOD, GT_UDIV, GT_UMOD) && varTypeIsIntegral(node)))
+        if (HasMemoryEffect(node) || node->OperIs(GT_BOUNDS_CHECK, GT_NULLCHECK, GT_INDEX_ADDR) ||
+            node->gtOverflowEx() || (node->OperIs(GT_DIV, GT_MOD, GT_UDIV, GT_UMOD) && varTypeIsIntegral(node)))
         {
             return false;
         }
@@ -846,6 +911,18 @@ bool InterpCodeGen::NoEffectsBetween(int32_t from, int32_t to)
         }
     }
     return true;
+}
+
+bool InterpCodeGen::MayThrowBetween(int32_t from, int32_t to)
+{
+    for (int32_t i = from + 1; i < to; i++)
+    {
+        if (m_nodes[i].node->OperMayThrow(m_compiler))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool InterpCodeGen::CanMoveLocalRead(int32_t from, int32_t to, GenTreeLclVarCommon* lcl)
@@ -1020,6 +1097,14 @@ void InterpCodeGen::AnalyzeBlock(BasicBlock* block)
                     }
                     break;
 
+                case GT_INDEX_ADDR:
+                    // The access checks the index. That has to come before any other exception.
+                    if (IsElementAccess(user) && NoEffectsBetween(i, info.user) && !MayThrowBetween(i, info.user))
+                    {
+                        Contain(info, root);
+                    }
+                    break;
+
                 case GT_BLK:
                 case GT_IND:
                     if (varTypeIsStruct(node) && !IsVolatileAccess(node) && !IsVolatileAccess(m_nodes[root].node) &&
@@ -1178,6 +1263,62 @@ void InterpCodeGen::EmitLea(int32_t dst, const AddrMode& am)
     {
         Emit(INTOP_ADD_I8_IMM, dst, Use(am.base), (int32_t)am.offset);
     }
+}
+
+//------------------------------------------------------------------------
+// EmitBoundsCheck64: Check an index of 64 bits. The opcodes for the check compare 32 bits, so let them check the result
+// of a comparison: 0 < (index < length).
+//
+void InterpCodeGen::EmitBoundsCheck64(int32_t index, int32_t length, bool isLength64)
+{
+    int32_t inRange = AllocTemp(TK_Other);
+    m_toRelease.push_back(EncodeRelease(TK_Other, inRange));
+    if (!isLength64)
+    {
+        Emit(INTOP_CONV_I8_U4, inRange, length);
+        length = inRange;
+    }
+    Emit(INTOP_CLT_UN_I8, inRange, index, length);
+    Emit(INTOP_J_BOUNDS, Constant(0, /* is8 */ false), inRange);
+}
+
+//------------------------------------------------------------------------
+// EmitIndexAddr: The address of an array element or of a character of a string. The JIT expands this node if it
+// optimizes.
+//
+void InterpCodeGen::EmitIndexAddr(GenTreeIndexAddr* node, int32_t dst)
+{
+    int32_t array = Use(node->Arr());
+    int32_t index = Use(node->Index());
+    if (HasElementOp(node))
+    {
+        Emit(INTOP_LDELEMA, dst, array, index, (int32_t)node->GetElemSize());
+        return;
+    }
+
+    const bool is64 = genTypeSize(genActualType(node->Index())) == 8;
+    if (!node->IsBoundsChecked())
+    {
+        if (!node->IsNotNull())
+        {
+            Emit(INTOP_J_NULLCHECK, array);
+        }
+    }
+    else if (is64)
+    {
+        int32_t length = AllocTemp(TK_Other);
+        m_toRelease.push_back(EncodeRelease(TK_Other, length));
+        Emit(INTOP_LDIND_I4, length, array, (int32_t)node->gtLenOffset);
+        EmitBoundsCheck64(index, length, /* isLength64 */ false);
+    }
+    else
+    {
+        // The length of a string is at the same offset as the length of an array.
+        assert(node->gtLenOffset == OFFSETOF__CORINFO_Array__length);
+        Emit(INTOP_J_BOUNDS_ARR, index, array);
+    }
+    Emit(is64 ? INTOP_J_LEAX8 : INTOP_J_LEAX, dst, array, index, (int32_t)node->GetElemSize(),
+         (int32_t)node->gtElemOffset);
 }
 
 // The first 64 KB count as null, see NULL_CHECK_SMALL in the interpreter
@@ -2328,7 +2469,9 @@ bool InterpCodeGen::TryEmitHelper(GenTreeCall* call, int32_t dst)
         }
         args[count++] = src;
     }
-    if (varTypeIsStruct(call) || varTypeIsFloating(call))
+    // Some helpers return a struct that holds just a reference, for example a RuntimeFieldHandle.
+    if (varTypeIsFloating(call) ||
+        (varTypeIsStruct(call) && (m_compiler->typGetObjLayout(call->gtRetClsHnd)->GetSize() != 8)))
     {
         Bailout("helper return type");
     }
@@ -2811,7 +2954,19 @@ void InterpCodeGen::EmitValue(GenTree* node, int32_t dst)
             Emit(node->TypeIs(TYP_FLOAT) ? INTOP_CKFINITE_R4 : INTOP_CKFINITE_R8, dst, Use(node->gtGetOp1()));
             break;
 
+        case GT_INDEX_ADDR:
+            EmitIndexAddr(node->AsIndexAddr(), dst);
+            break;
+
         case GT_IND:
+            if (node->AsIndir()->Addr()->OperIs(GT_INDEX_ADDR) && Info(node->AsIndir()->Addr()).contained)
+            {
+                GenTreeIndexAddr* addr  = node->AsIndir()->Addr()->AsIndexAddr();
+                int32_t           array = Use(addr->Arr());
+                int32_t           index = Use(addr->Index());
+                Emit(ElementOp(node), dst, array, index);
+                break;
+            }
             EmitLoad(node->TypeGet(), dst, GetAddr(node->AsIndir()->Addr()), /* singleUse */ true);
             break;
 
@@ -3087,6 +3242,14 @@ void InterpCodeGen::EmitNode(int32_t index)
         {
             GenTreeStoreInd* store   = node->AsStoreInd();
             int32_t          src     = UseAs(store->TypeGet(), store->Data());
+            if (store->Addr()->OperIs(GT_INDEX_ADDR) && Info(store->Addr()).contained)
+            {
+                GenTreeIndexAddr* addr  = store->Addr()->AsIndexAddr();
+                int32_t           array = Use(addr->Arr());
+                int32_t           index = Use(addr->Index());
+                Emit(ElementOp(store), array, index, src);
+                break;
+            }
             bool             barrier = store->TypeIs(TYP_REF) &&
                            (m_compiler->codeGen->gcInfo.gcIsWriteBarrierCandidate(store) != GCInfo::WBF_NoBarrier);
             EmitStore(store->TypeGet(), GetAddr(store->Addr()), src, barrier);
@@ -3122,18 +3285,7 @@ void InterpCodeGen::EmitNode(int32_t index)
             int32_t  idx    = Use(check->GetIndex());
             if (genTypeSize(genActualType(check->GetIndex())) == 8)
             {
-                // A native int index. The opcodes for the check compare 32 bits, so let them check the result of a
-                // comparison: 0 < (index < length).
-                int32_t len     = Use(length);
-                int32_t inRange = AllocTemp(TK_Other);
-                m_toRelease.push_back(EncodeRelease(TK_Other, inRange));
-                if (genTypeSize(genActualType(length)) == 4)
-                {
-                    Emit(INTOP_CONV_I8_U4, inRange, len);
-                    len = inRange;
-                }
-                Emit(INTOP_CLT_UN_I8, inRange, idx, len);
-                Emit(INTOP_J_BOUNDS, Constant(0, /* is8 */ false), inRange);
+                EmitBoundsCheck64(idx, Use(length), genTypeSize(genActualType(length)) == 8);
             }
             else if (length->OperIs(GT_ARR_LENGTH) && Info(length).contained)
             {

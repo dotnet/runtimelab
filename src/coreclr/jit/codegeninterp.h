@@ -242,6 +242,7 @@ class InterpCodeGen
     void AnalyzeBlock(BasicBlock* block);
     bool CanMoveLocalRead(int32_t from, int32_t to, GenTreeLclVarCommon* lcl);
     bool NoEffectsBetween(int32_t from, int32_t to);
+    bool MayThrowBetween(int32_t from, int32_t to);
     void Contain(NodeInfo& info, int32_t root);
     void ContainAddr(GenTree* addr, GenTree* user, int32_t root);
 
@@ -259,6 +260,8 @@ class InterpCodeGen
     bool    FillsSlots(GenTree* addr, unsigned size);
     void    EmitLocalStore(var_types type, int32_t dst, int32_t src);
     void    EmitLea(int32_t dst, const AddrMode& am);
+    void    EmitBoundsCheck64(int32_t index, int32_t length, bool isLength64);
+    void    EmitIndexAddr(GenTreeIndexAddr* node, int32_t dst);
     void    EmitStructTo(int32_t dst, GenTree* data, ClassLayout* layout);
     void    EmitBlockStore(GenTreeBlk* store);
     void    EmitBinary(GenTree* node, int32_t dst);

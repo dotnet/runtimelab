@@ -1816,6 +1816,93 @@ public unsafe class InterpreterOptimizer
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // Array elements of all kinds
+
+    private struct OneFloat
+    {
+        public float X;
+    }
+
+    private struct OneReference
+    {
+        public string X;
+    }
+
+    private sealed class Source
+    {
+        public float F;
+        public int[] Array;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static long CopyElement<T>(T[] array, int from, long to) where T : IEquatable<T>
+    {
+        ref T element = ref array[to];
+        element = array[from];
+        array[from] = default;
+        T copy = array[to];
+        return copy.Equals(element) && (array.Length > to) ? array.Length : -1;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string CopyElements(int[,] table, OneFloat[] floats, OneReference[] references, object[] objects, int i)
+    {
+        table[i, i + 1] = table[i + 1, i] + 1;
+        floats[i].X = floats[i + 1].X * 2;
+        references[i] = references[i + 1];
+        references[i + 1].X += "!";
+        objects[i] = references[i].X;
+        return $"{table[i, i + 1]} {floats[i].X} {references[i].X} {references[i + 1].X} {objects[i]}";
+    }
+
+    // The index is checked before the value is computed, except for primitive types
+    [MethodImpl(NoInlining)]
+    private static void StoreField(OneFloat[] array, int i, Source source) => array[i].X = source.F;
+
+    [MethodImpl(NoInlining)]
+    private static void StoreLength(OneFloat[] array, int i, Source source) => array[i].X = source.Array.Length;
+
+    [MethodImpl(NoInlining)]
+    private static void StoreIndirect(OneFloat[] array, int i, float* source) => array[i].X = *source;
+
+    [MethodImpl(NoInlining)]
+    private static void StoreObject(object[] array, int i, object value) => array[i] = value;
+
+    [Fact]
+    public static void ArrayElements()
+    {
+        Source noArray = new Source();
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(3, CopyElement(new sbyte[] { -1, 2, 3 }, 0, 2));
+            Assert.Equal(3, CopyElement(new ushort[] { 65535, 2, 3 }, 0, 2));
+            Assert.Equal(3, CopyElement(new int[] { -1, 2, 3 }, 0, 2));
+            Assert.Equal(3, CopyElement(new long[] { -1, 2, 3 }, 0, 2));
+            Assert.Equal(3, CopyElement(new double[] { -1, 2, 3 }, 0, 2));
+            Assert.Equal(3, CopyElement(new string[] { "a", "b", "c" }, 0, 2));
+            Assert.Equal(3, CopyElement(new Guid[] { new Guid(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), default, default }, 0, 2));
+            Assert.Throws<IndexOutOfRangeException>(() => { CopyElement(new int[3], 0, 3); });
+            Assert.Throws<IndexOutOfRangeException>(() => { CopyElement(new int[3], -1, 1); });
+            Assert.Throws<IndexOutOfRangeException>(() => { CopyElement(new Guid[3], 0, 1L << 32); });
+            Assert.Throws<NullReferenceException>(() => { CopyElement((long[])null, 0, 1); });
+
+            OneFloat[] floats = { default, new OneFloat { X = 1.25f } };
+            OneReference[] references = { default, new OneReference { X = "r" } };
+            object[] objects = new string[2];
+            Assert.Equal("6 2.5 r r! r", CopyElements(new int[,] { { 1, 2 }, { 5, 6 } }, floats, references, objects, 0));
+            Assert.Throws<ArrayTypeMismatchException>(() => { StoreObject(objects, 0, i); });
+            Assert.Throws<IndexOutOfRangeException>(() => { StoreObject(objects, 2, i); });
+
+            Assert.Throws<IndexOutOfRangeException>(() => { StoreField(floats, 2, null); });
+            Assert.Throws<IndexOutOfRangeException>(() => { StoreLength(floats, 2, noArray); });
+            Assert.Throws<IndexOutOfRangeException>(() => { StoreIndirect(floats, 2, null); });
+            Assert.Throws<NullReferenceException>(() => { StoreField(floats, 1, null); });
+            Assert.Throws<NullReferenceException>(() => { StoreLength(floats, 1, noArray); });
+            Assert.Throws<NullReferenceException>(() => { StoreIndirect(floats, 1, null); });
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
     // Native methods without marshalling. A GC does not have to wait for them, whether the bytecode of the caller is
     // optimized or not, and also if they are called through a pointer. Their stubs are compiled, not interpreted.
 
