@@ -965,6 +965,82 @@ public unsafe class InterpreterOptimizer
         return result;
     }
 
+    // The cases of these switches have no effect, but the optimizer finds out only after it has expanded them. The operand
+    // still has to be evaluated.
+
+    private static int s_evaluated;
+
+    [MethodImpl(NoInlining)]
+    private static int Evaluate(int x)
+    {
+        s_evaluated++;
+        return x;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int SwitchWithUnusedCases(int x)
+    {
+        int unused;
+        switch (Evaluate(x))
+        {
+            case 0: unused = 5; break;
+            case 1: unused = 7; break;
+            case 2: unused = 9; break;
+            default: unused = 11; break;
+        }
+        int zero = 0;
+        for (int i = 0; i < x; i++)
+        {
+            zero = 0 * i;
+        }
+        return unused * zero;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int BranchWithUnusedCases(int x)
+    {
+        int unused = (Evaluate(x) == 1) ? 5 : 7;
+        int zero = 0;
+        for (int i = 0; i < x; i++)
+        {
+            zero = 0 * i;
+        }
+        return unused * zero;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int DivisionWithUnusedCases(int x, int y)
+    {
+        int unused;
+        switch (x / y)
+        {
+            case 0: unused = 5; break;
+            case 1: unused = 7; break;
+            case 2: unused = 9; break;
+            default: unused = 11; break;
+        }
+        int zero = 0;
+        for (int i = 0; i < x; i++)
+        {
+            zero = 0 * i;
+        }
+        return unused * zero;
+    }
+
+    [Fact]
+    public static void UnusedCases()
+    {
+        for (int i = 0; i < WarmUp; i++)
+        {
+            s_evaluated = 0;
+            Assert.Equal(0, SwitchWithUnusedCases(i % 4));
+            Assert.Equal(0, BranchWithUnusedCases(i % 4));
+            Assert.Equal(2, s_evaluated);
+            Assert.Equal(0, DivisionWithUnusedCases(i % 4, 1));
+            Assert.Throws<DivideByZeroException>(() => DivisionWithUnusedCases(3, 0));
+        }
+    }
+
     [Fact]
     public static void ControlFlow()
     {

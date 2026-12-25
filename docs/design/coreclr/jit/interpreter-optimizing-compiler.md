@@ -137,7 +137,7 @@ the affected method keeps its bytecode, and the program does not notice.
 
 ### Compilation phases
 
-The phases up to rationalization are those of the other targets. Lowering, register allocation and the native emitter do not run.
+The phases up to rationalization are those of the other targets. Lowering, register allocation and the native emitter do not run. Shared code that runs later, such as the last liveness pass and the flow graph update after it, must not rely on lowering. For example, the operand of a switch can still have side effects.
 `InterpCodeGen` in `codegeninterp.cpp` generates bytecode from LIR.
 
 `TARGET_INTERP` has 64-bit little-endian target properties. All parameters are passed on the interpreter stack, in IL order.

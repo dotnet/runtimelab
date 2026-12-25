@@ -1737,6 +1737,10 @@ bool Compiler::fgOptimizeSwitchBranches(BasicBlock* block)
 
         if (block->IsLIR())
         {
+#ifdef TARGET_INTERP
+            // There is no lowering phase, so the operand can have side effects. Liveness removes it if it has none.
+            blockRange->Remove(switchTree, /* markOperandsUnused */ true);
+#else  // !TARGET_INTERP
             bool               isClosed;
             unsigned           sideEffects;
             LIR::ReadOnlyRange switchTreeRange = blockRange->GetTreeRange(switchTree, &isClosed, &sideEffects);
@@ -1747,6 +1751,7 @@ bool Compiler::fgOptimizeSwitchBranches(BasicBlock* block)
             assert((sideEffects & GTF_ALL_EFFECT) == 0);
 
             blockRange->Delete(this, block, std::move(switchTreeRange));
+#endif // !TARGET_INTERP
         }
         else
         {
