@@ -1685,6 +1685,137 @@ public unsafe class InterpreterOptimizer
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // Virtual calls on boxed structs
+
+    private interface IBoxed
+    {
+        int Next();
+        int Add(int number, long other);
+        string Describe(object prefix);
+        EightLongs Large(EightLongs value);
+        T Same<T>(T value, out Type type);
+        string Default() => "default " + Next();
+    }
+
+    private struct Boxed : IBoxed
+    {
+        private object _name;
+        private int _count;
+
+        public Boxed(string name) => _name = name;
+
+        // The object can move while its method runs
+        public int Next()
+        {
+            if (++_count % 16 == 0)
+            {
+                GC.Collect();
+            }
+            return _name.ToString().Length + _count;
+        }
+
+        public int Add(int number, long other) => _count += number + (int)other;
+        public string Describe(object prefix) => $"{prefix}{_name}{_count}";
+        public EightLongs Large(EightLongs value) => new EightLongs { A = value.A + _count, H = value.H };
+        public T Same<T>(T value, out Type type)
+        {
+            type = typeof(T);
+            _count++;
+            return value;
+        }
+        public override string ToString() => "Boxed " + _count;
+        public override int GetHashCode() => _count;
+        public override bool Equals(object other) => other is Boxed boxed && boxed._count == _count;
+    }
+
+    // Needs the exact type if T is a class
+    private struct Boxed<T> : IBoxed
+    {
+        private int _count;
+        private T _value;
+
+        public Boxed(T value) => _value = value;
+
+        public int Next()
+        {
+            if (++_count % 16 == 0)
+            {
+                GC.Collect();
+            }
+            return typeof(T).Name.Length + _count;
+        }
+
+        public int Add(int number, long other) => _count += number + (int)other + typeof(T).Name.Length;
+        public string Describe(object prefix) => $"{prefix}{typeof(T).Name}{_count}";
+        public EightLongs Large(EightLongs value) => new EightLongs { A = value.A + _count, H = value.H + typeof(T).Name.Length };
+        public TArg Same<TArg>(TArg value, out Type type)
+        {
+            type = typeof(Dictionary<T, TArg>);
+            _count++;
+            return value;
+        }
+        public override string ToString() => typeof(T[]).Name + _count;
+        public override int GetHashCode() => _count + typeof(T).Name.Length;
+        public override bool Equals(object other) => other is Boxed<T> boxed && boxed._count == _count;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string CallBoxed(IBoxed boxed, int number)
+    {
+        EightLongs large = boxed.Large(new EightLongs { A = number, H = 7 });
+        string result = $"{boxed.Next()} {boxed.Add(number, 2)} {boxed.Describe("-")} {large.A} {large.H} ";
+        result += $"{boxed.Same("s", out Type type1)} {type1} {boxed.Same(number, out Type type2)} {type2} {boxed.Default()} ";
+        object other = boxed;
+        return result + $"{other} {other.GetHashCode()} {other.Equals(boxed)} {other.Equals("")}";
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int Enumerate<T>(IEnumerator<T> values)
+    {
+        int count = 0;
+        while (values.MoveNext())
+        {
+            count += values.Current.ToString().Length;
+        }
+        values.Dispose();
+        return count;
+    }
+
+    [Fact]
+    public static void VirtualCallsOnBoxedStructs()
+    {
+        var words = new List<string> { "a", "bc" };
+        var numbers = new List<int> { 1, 23, 456 };
+        for (int i = 0; i < WarmUp; i++)
+        {
+            string boxed = CallBoxed(new Boxed("name"), i);
+            int c = i + 3;
+            Assert.Equal($"5 {c} -name{c} {i} 7 s System.String {i} System.Int32 default {c + 7} Boxed {c + 3} {c + 3} True False", boxed);
+
+            string withClass = CallBoxed(new Boxed<string>("x"), i);
+            c = i + 9;
+            Assert.Equal($"7 {c} -String{c} {i} 13 s {typeof(Dictionary<string, string>)} {i} {typeof(Dictionary<string, int>)} default {c + 9} String[]{c + 3} {c + 9} True False", withClass);
+
+            string withStruct = CallBoxed(new Boxed<int>(1), i);
+            c = i + 8;
+            Assert.Equal($"6 {c} -Int32{c} {i} 12 s {typeof(Dictionary<int, string>)} {i} {typeof(Dictionary<int, int>)} default {c + 8} Int32[]{c + 3} {c + 8} True False", withStruct);
+
+            // The enumerators are structs, and their methods can be compiled code
+            Assert.Equal(3, Enumerate(((IEnumerable<string>)words).GetEnumerator()));
+            Assert.Equal(6, Enumerate(((IEnumerable<int>)numbers).GetEnumerator()));
+        }
+
+        // The struct in the object changes
+        IBoxed counter = new Boxed("");
+        IBoxed genericCounter = new Boxed<object>(null);
+        for (int i = 1; i <= WarmUp; i++)
+        {
+            Assert.Equal(i, counter.Next());
+            Assert.Equal(i + "Object".Length, genericCounter.Next());
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
     // Native methods without marshalling. A GC does not have to wait for them, whether the bytecode of the caller is
     // optimized or not, and also if they are called through a pointer. Their stubs are compiled, not interpreted.
 

@@ -38,6 +38,14 @@ static inline void CompilerBarrier()
     std::atomic_signal_fence(std::memory_order_acq_rel);
 }
 
+// How a virtual call passes 'this' to its target
+enum class UnboxedThis : uint8_t
+{
+    No,          // the object
+    Yes,         // the address of the value in the boxed object
+    WithContext, // the same, followed by the MethodTable as the generic context
+};
+
 struct InterpDispatchCacheEntry
 {
     // MethodTable of the calling object
@@ -45,14 +53,17 @@ struct InterpDispatchCacheEntry
     size_t dispatchToken;
     // Resolved target MethodDesc
     MethodDesc* pTargetMD;
+    // Entries of virtual calls only, see TryGetUnboxedTarget
+    UnboxedThis unboxedThis;
     // Used for linking dead entries for cleanup during GC
     InterpDispatchCacheEntry* pNextDead;
 
-    InterpDispatchCacheEntry(MethodTable* pMT, size_t dispatchToken, MethodDesc* pTargetMD)
+    InterpDispatchCacheEntry(MethodTable* pMT, size_t dispatchToken, MethodDesc* pTargetMD, UnboxedThis unboxedThis)
     {
         this->pMT = pMT;
         this->dispatchToken = dispatchToken;
         this->pTargetMD = pTargetMD;
+        this->unboxedThis = unboxedThis;
         pNextDead = nullptr;
     }
 };
@@ -87,14 +98,6 @@ struct InterpDispatchCache
         return NULL;
     }
 
-    MethodDesc* Lookup(size_t dispatchToken, void* pMT, uint16_t dispatchTokenHash)
-    {
-        LIMITED_METHOD_CONTRACT;
-
-        InterpDispatchCacheEntry* pEntry = Find(dispatchToken, pMT, dispatchTokenHash);
-        return (pEntry != nullptr) ? pEntry->pTargetMD : NULL;
-    }
-
     // Replaced entries can't be freed before the next GC. If calls that share a place in the table alternate,
     // each of them replaces the entry of the other one. To limit the memory that this takes until the next GC,
     // replace fewer entries the more dead ones there are: all up to DISPATCH_CACHE_SIZE, then every second one,
@@ -112,7 +115,7 @@ struct InterpDispatchCache
         return (count & ((1u << shift) - 1)) == 0;
     }
 
-    void Insert(size_t dispatchToken, MethodTable* pMT, MethodDesc* pTargetMD, uint16_t dispatchTokenHash)
+    void Insert(size_t dispatchToken, MethodTable* pMT, MethodDesc* pTargetMD, uint16_t dispatchTokenHash, UnboxedThis unboxedThis = UnboxedThis::No)
     {
         LIMITED_METHOD_CONTRACT;
 
@@ -121,7 +124,7 @@ struct InterpDispatchCache
         if (VolatileLoadWithoutBarrier(&m_cache[idx]) != nullptr && !ShouldReplace())
             return;
 
-        InterpDispatchCacheEntry* pNewEntry = new (nothrow) InterpDispatchCacheEntry(pMT, dispatchToken, pTargetMD);
+        InterpDispatchCacheEntry* pNewEntry = new (nothrow) InterpDispatchCacheEntry(pMT, dispatchToken, pTargetMD, unboxedThis);
         if (pNewEntry == nullptr)
             return;
 
@@ -1728,9 +1731,9 @@ static InterpByteCodeStart* PrepareInterpreterCode(MethodDesc* targetMethod, Int
     return targetIp;
 }
 
-// Runs everything that can trigger a GC on the first call of a method. The arguments of the async helper methods are
-// not reported to the GC until the callee runs, so this has to happen before they are read.
-static NOINLINE void PrepareAsyncHelperMethod(MethodDesc* targetMethod, InterpMethodContextFrame* pFrame, InterpreterFrame* pInterpreterFrame, const int32_t* ip)
+// Runs everything that can trigger a GC on the first call of a method. This is for calls whose arguments the caller doesn't
+// report to the GC.
+static NOINLINE void PrepareCall(MethodDesc* targetMethod, InterpMethodContextFrame* pFrame, InterpreterFrame* pInterpreterFrame, const int32_t* ip)
 {
     pFrame->ip = ip;
 
@@ -1746,6 +1749,53 @@ static NOINLINE void PrepareAsyncHelperMethod(MethodDesc* targetMethod, InterpMe
         InvokeManagedMethodHelper(targetMethod, (PCODE)NULL);
     }
 #endif // !TARGET_WASMARCH
+}
+
+// A virtual method of a boxed struct is called through an unboxing stub. The interpreter can do the work of the stub itself:
+// it passes the address of the value as 'this', and the MethodTable if the method needs a generic context. Returns the
+// method that can be called in this way, or the stub if that is not possible.
+static MethodDesc* TryGetUnboxedTarget(MethodDesc* pMD, UnboxedThis* pUnboxedThis, InterpMethodContextFrame* pFrame, InterpreterFrame* pInterpreterFrame, const int32_t* ip)
+{
+    CONTRACTL
+    {
+        THROWS;
+        GC_TRIGGERS;
+        MODE_COOPERATIVE;
+    }
+    CONTRACTL_END;
+
+    *pUnboxedThis = UnboxedThis::No;
+
+    if (!pMD->IsUnboxingStub() || pMD->IsAsyncMethod())
+    {
+        return pMD;
+    }
+
+    MethodDesc* pTarget = CallWithSEHWrapper(
+        [pMD, pUnboxedThis]() {
+            MethodDesc* pTarget;
+            GCX_PREEMP_REGION_BEGIN();
+            pTarget = pMD->GetWrappedMethodDesc();
+            if (!pTarget->RequiresInstArg())
+            {
+                *pUnboxedThis = UnboxedThis::Yes;
+            }
+            else if (pTarget->RequiresInstMethodTableArg() && (MetaSig(pTarget).NumFixedArgs() == 0))
+            {
+                // The context follows 'this'. Other arguments would have to move.
+                *pUnboxedThis = UnboxedThis::WithContext;
+            }
+            GCX_PREEMP_REGION_END();
+            return pTarget;
+        });
+
+    if (*pUnboxedThis == UnboxedThis::No)
+    {
+        return pMD;
+    }
+
+    PrepareCall(pTarget, pFrame, pInterpreterFrame, ip);
+    return pTarget;
 }
 
 void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFrame *pFrame, InterpThreadContext *pThreadContext, ExceptionClauseArgs *pExceptionClauseArgs)
@@ -3703,14 +3753,30 @@ SWITCH_OPCODE:
                     }
 
                     // Try cache lookup first
-                    targetMethod = g_InterpDispatchCache.Lookup(dispatchToken, pObjMT, (uint16_t)dispatchTokenHash);
-
-                    if (targetMethod == NULL)
+                    UnboxedThis unboxedThis;
+                    InterpDispatchCacheEntry* pCacheEntry = g_InterpDispatchCache.Find(dispatchToken, pObjMT, (uint16_t)dispatchTokenHash);
+                    if (LIKELY(pCacheEntry != NULL))
+                    {
+                        targetMethod = pCacheEntry->pTargetMD;
+                        unboxedThis = pCacheEntry->unboxedThis;
+                    }
+                    else
                     {
                         // miss, resolve the virtual method and cache it. The receiver is re-read from its slot:
                         // CreateDispatchTokenForMethod above can trigger a GC.
                         targetMethod = ResolveVirtualCallTarget(pMD, LOCAL_VAR(callArgsOffset, Object*), pObjMT);
-                        g_InterpDispatchCache.Insert(dispatchToken, pObjMT, targetMethod, (uint16_t)dispatchTokenHash);
+                        targetMethod = TryGetUnboxedTarget(targetMethod, &unboxedThis, pFrame, pInterpreterFrame, ip + 5);
+                        g_InterpDispatchCache.Insert(dispatchToken, pObjMT, targetMethod, (uint16_t)dispatchTokenHash, unboxedThis);
+                    }
+
+                    if (UNLIKELY(unboxedThis != UnboxedThis::No))
+                    {
+                        // PrepareCall has run for the target, so nothing triggers a GC from here until it runs
+                        if (unboxedThis == UnboxedThis::WithContext)
+                        {
+                            LOCAL_VAR(callArgsOffset + INTERP_STACK_SLOT_SIZE, MethodTable*) = pObjMT;
+                        }
+                        LOCAL_VAR(callArgsOffset, int8_t*) += sizeof(MethodTable*);
                     }
 
                     ip += 5;
@@ -5081,7 +5147,7 @@ do                                                                      \
                     }
                     if (pILTargetMethod != NULL)
                     {
-                        PrepareAsyncHelperMethod(pILTargetMethod, pFrame, pInterpreterFrame, ip + ipAdjust);
+                        PrepareCall(pILTargetMethod, pFrame, pInterpreterFrame, ip + ipAdjust);
 
                         returnOffset = ip[1];
                         callArgsOffset = pMethod->allocaSize;
@@ -5163,7 +5229,7 @@ do                                                                      \
                     if (pContinuationContext != NULL)
                     {
                         MethodDesc *captureSyncContextMethod = pAsyncSuspendData->captureSyncContextMethod;
-                        PrepareAsyncHelperMethod(captureSyncContextMethod, pFrame, pInterpreterFrame, ip + 4);
+                        PrepareCall(captureSyncContextMethod, pFrame, pInterpreterFrame, ip + 4);
                         continuation = (CONTINUATIONREF)LOCAL_VAR_OBJREF(ip[2]);
                         pContinuationContext = continuation->GetContinuationContextObjectStorageOrNull();
                         int32_t *flagsAddress = continuation->GetFlagsAddress();
@@ -5201,7 +5267,7 @@ do                                                                      \
 
                     InterpAsyncSuspendData *pAsyncSuspendData = (InterpAsyncSuspendData*)pMethod->pDataItems[ip[5]];
                     MethodDesc *restoreContextsMethod = pAsyncSuspendData->restoreContextsOnSuspensionMethod;
-                    PrepareAsyncHelperMethod(restoreContextsMethod, pFrame, pInterpreterFrame, ip + 6);
+                    PrepareCall(restoreContextsMethod, pFrame, pInterpreterFrame, ip + 6);
 
                     OBJECTREF executionContext = LOCAL_VAR_OBJREF(ip[4]);
                     OBJECTREF syncContext = LOCAL_VAR_OBJREF(ip[4] + INTERP_STACK_SLOT_SIZE);
