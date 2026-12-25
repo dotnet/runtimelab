@@ -55,12 +55,12 @@ the setting.
 
 ### When the feature is off
 
-The optimizer is not loaded, no counters are emitted and no thread is created. Two changes to the interpreter apply in any case,
-because the opcodes are shared:
+The optimizer is not loaded, no counters are emitted and no thread is created. Some changes to the interpreter apply in any case:
 
 - Loads and stores through a pointer with an address below 64 KB throw `NullReferenceException`, see [Null checks](#null-checks).
   Before, only address zero did, and other small addresses ended the process.
 - Indirect calls and delegate calls remember the methods of the entry points that they have called.
+- On 64-bit platforms, the interpreter stack of a thread can grow to 8 MB, see [Frame](#frame).
 
 The handlers of the additional opcodes are at the end of the execution loop, so that those of the existing opcodes stay close
 together.
@@ -178,6 +178,13 @@ Slots have eight bytes, and structs take as many as they need. Fields of promote
 parent if the promotion is dependent. Temporaries are assigned while code is generated, but the layout needs to know their number.
 The code is therefore generated twice: the first pass counts, and the second pass uses the final offsets.
 
+The locals of inlined methods have their own slots too, so frames are larger than in tier 0. In one test, each level of a recursion
+took 96 bytes in tier 0 and 1,152 bytes when the method was optimized. A recursion that fits into the interpreter stack must not
+overflow it when the method becomes hot. On 64-bit platforms, a thread therefore reserves 8 MB instead of 1 MB. On Windows, it
+commits 1 MB at first and more when a frame does not fit. Each interpreted call also takes 48 bytes of the native stack, which can
+now be used up first. The interpreter checks both. These 48 bytes are only given back when `InterpExecMethod` returns, so when they
+add up to 64 KB, the next call starts another one.
+
 Memory for `localloc` comes from the allocator that the interpreter's compiler uses as well, and is freed when the method returns.
 There is no GS cookie, as in tier 0. Return addresses are not stored in the interpreter frame, so an overflow cannot change them.
 
@@ -294,7 +301,8 @@ The optimizer finds out whether it supports a method before it allocates memory 
 - runtime async methods,
 - explicit tail calls that would need a helper, because the helpers identify the caller by its native return address, and `jmp`,
 - `varargs` methods and methods with `UnmanagedCallersOnlyAttribute`,
-- LIR nodes without an implementation.
+- LIR nodes without an implementation. One of them is the address of an array element. It only remains in methods that are so large
+  that the JIT does not optimize them, with more than 60,000 bytes of IL for example.
 
 The caller then uses the interpreter's compiler. This keeps the optimizer simple: a gap costs performance, not correctness.
 
@@ -351,6 +359,7 @@ This was tested on macOS arm64 with `FEATURE_DYNAMIC_CODE_COMPILED=0`, which is 
 
 ## Open points
 
+- **Frame size.** Locals that are not live at the same time could share a slot, if they are of the same kind for the GC.
 - **On-stack replacement.** The mechanism of the JIT fits: the optimized version can use the same frame base, find the locals of
   tier 0 at their old offsets and place its own slots behind them. `INTOP_TIER_COUNT` in loops would be the patchpoint.
 - **Profile data.** Tier 0 could collect block counts and class profiles for the optimizer.
