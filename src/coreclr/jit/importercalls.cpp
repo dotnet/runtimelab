@@ -10112,7 +10112,13 @@ void Compiler::impDevirtualizeCall(GenTreeCall*            call,
         // the method can't be inlined, so there's no danger here in
         // seeing this particular flag bit in different states between
         // the cached and fresh values.
-        if ((freshBaseMethodAttribs & ~CORINFO_FLG_DONT_INLINE) != (baseMethodAttribs & ~CORINFO_FLG_DONT_INLINE))
+        //
+        // CORINFO_FLG_FORCEINLINE is not reported any more if
+        // CORINFO_FLG_DONT_INLINE is. CORINFO_FLG_COMPILED can change with
+        // calls of the method, and only influences whether inlining is
+        // worthwhile.
+        const DWORD flagsToIgnore = CORINFO_FLG_DONT_INLINE | CORINFO_FLG_FORCEINLINE | CORINFO_FLG_COMPILED;
+        if ((freshBaseMethodAttribs & ~flagsToIgnore) != (baseMethodAttribs & ~flagsToIgnore))
         {
             assert(!"mismatched method attributes");
         }
