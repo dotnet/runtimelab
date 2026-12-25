@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk.IL">
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <DisableProjectBuild Condition="'$(TargetArchitecture)' != 'x64' and '$(TargetArchitecture)' != 'arm64'">true</DisableProjectBuild>
+    <!-- Precompiled methods are not interpreted -->
+    <CrossGenTest>false</CrossGenTest>
+    <!-- The interpreter is CoreCLR-VM specific -->
+    <NativeAotIncompatible>true</NativeAotIncompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\StoreInt32ToNativeInt\StoreInt32ToNativeInt.il" />
+    <CLRTestEnvironmentVariable Include="DOTNET_Interpreter" Value="StoreInt32ToNativeInt:*" />
+    <CLRTestEnvironmentVariable Include="DOTNET_InterpTieredCompilation" Value="2" />
+    <CLRTestEnvironmentVariable Include="DOTNET_InterpTieringThreshold" Value="1" />
+  </ItemGroup>
+</Project>

@@ -16,6 +16,8 @@
   <PropertyGroup>
     <DOTNETVariables>
       DOTNET_InterpMode;
+      DOTNET_InterpTieredCompilation;
+      DOTNET_InterpTieringThreshold;
       DOTNET_TieredCompilation;
       DOTNET_DbgEnableMiniDump;
       DOTNET_EnableCrashReport;
@@ -105,6 +107,9 @@
     <TestEnvironment Include="interpmode1_no_tiered_compilation" InterpMode="1" TieredCompilation="0"/>
     <TestEnvironment Include="interpmode2_no_tiered_compilation" InterpMode="2" TieredCompilation="0"/>
     <TestEnvironment Include="interpmode3_no_tiered_compilation" InterpMode="3" TieredCompilation="0"/>
+    <!-- Every method is compiled by the optimizing compiler of the interpreter on its first call. Needs the subset clr.interpjit. -->
+    <TestEnvironment Include="interpmode1_optimized" TieredCompilation="" InterpMode="1" InterpTieredCompilation="2" InterpTieringThreshold="1" />
+    <TestEnvironment Include="interpmode1_tiering" TieredCompilation="" InterpMode="1" InterpTieredCompilation="1" InterpTieringThreshold="20" />
     <TestEnvironment Include="no_tiered_compilation" TieredCompilation="0" />
     <TestEnvironment Include="forcerelocs" ForceRelocs="1" />
     <TestEnvironment Include="jitstress1" JitStress="1" />

@@ -1,0 +1,1866 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Numerics;
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
+using System.Threading;
+using System.Threading.Tasks;
+using Xunit;
+
+internal static class Native
+{
+    [DllImport("kernel32", EntryPoint = "Sleep")]
+    public static extern void SleepWindows(uint milliseconds);
+
+    [DllImport("libc", EntryPoint = "usleep")]
+    public static extern int SleepUnix(uint microseconds);
+
+    // These return the bytes at the source, rotated by one. They write the result while they read the source.
+    [DllImport("pinvoke", EntryPoint = "rotateBytes3")]
+    public static extern unsafe Bytes3 RotateBytes3(Bytes3* source);
+
+    [DllImport("pinvoke", EntryPoint = "rotateBytes5")]
+    public static extern unsafe Bytes5 RotateBytes5(Bytes5* source);
+
+    [DllImport("pinvoke", EntryPoint = "rotateBytes6")]
+    public static extern unsafe Bytes6 RotateBytes6(Bytes6* source);
+
+    [DllImport("pinvoke", EntryPoint = "rotateBytes7")]
+    public static extern unsafe Bytes7 RotateBytes7(Bytes7* source);
+
+    [DllImport("pinvoke", EntryPoint = "rotateBytes24")]
+    public static extern unsafe Bytes24 RotateBytes24(Bytes24* source);
+}
+
+internal struct Bytes3
+{
+    public byte A, B, C;
+}
+
+internal struct Bytes5
+{
+    public byte A, B, C, D, E;
+}
+
+internal struct Bytes6
+{
+    public byte A, B, C, D, E, F;
+}
+
+internal struct Bytes7
+{
+    public byte A, B, C, D, E, F, G;
+}
+
+internal struct Bytes24
+{
+    public long A, B, C;
+}
+
+// Runs with DOTNET_InterpTieredCompilation, see the project files. The methods are compiled by the interpreter's
+// compiler first and by the optimizing compiler as soon as they are called or have looped often enough.
+public unsafe class InterpreterOptimizer
+{
+    private const MethodImplOptions NoInlining = MethodImplOptions.NoInlining;
+
+    // Enough calls to reach the threshold of the project that compiles in the background
+    private const int WarmUp = 200;
+
+    private static int s_calls;
+    private static int s_int;
+    private static object s_object = "x";
+    private static readonly int[] s_array = { 1, 2 };
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Methods are really optimized: the stack trace shows that a method has been inlined
+
+    [MethodImpl(NoInlining)]
+    private static string NameOfCaller() => new StackFrame(1).GetMethod().Name;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static string Inlined() => NameOfCaller() + "!";
+
+    [MethodImpl(NoInlining)]
+    private static string CallInlined() => Inlined() + "!";
+
+    // Every async method contains calls to methods with a small localloc
+    [MethodImpl(NoInlining)]
+    private static async Task<string> CallInlinedAsync(Task task)
+    {
+        await task;
+        return Inlined() + "!";
+    }
+
+    private static void CheckOptimized(Func<string> method, string expected)
+    {
+        Stopwatch time = Stopwatch.StartNew();
+        string actual;
+        int calls = 0;
+        do
+        {
+            actual = method();
+            if (++calls > WarmUp)
+            {
+                Thread.Sleep(1);
+            }
+        }
+        while ((actual != expected) && (time.Elapsed < TimeSpan.FromMinutes(1)));
+        Assert.Equal(expected, actual);
+    }
+
+    // The optimizing compiler is not a part of every build
+    private static bool HasOptimizer()
+    {
+        string name = "clrjit_universal_interp_" + RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+        name = OperatingSystem.IsWindows() ? name + ".dll" : OperatingSystem.IsMacOS() ? $"lib{name}.dylib" : $"lib{name}.so";
+        return (Environment.GetEnvironmentVariable("DOTNET_InterpTieredCompilation") != null) &&
+            File.Exists(Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location), name));
+    }
+
+    [Fact]
+    public static void MethodsAreOptimized()
+    {
+        if (HasOptimizer())
+        {
+            CheckOptimized(CallInlined, nameof(CallInlined) + "!!");
+            CheckOptimized(() => CallInlinedAsync(Task.CompletedTask).Result, "MoveNext!!");
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Struct results of calls. The interpreter writes results in units of eight bytes.
+
+    private struct Outer
+    {
+        public int Before;
+        public ThreeInts Inner;
+    }
+
+    private struct ByteOuter
+    {
+        public byte Before;
+        public ThreeBytes Inner;
+        public int After;
+    }
+
+    private struct EndOuter
+    {
+        public long Before;
+        public ThreeInts Inner;
+        public int After;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static long ResultIntoParameter(Outer outer, long next)
+    {
+        outer.Inner = Compiled.GetThreeInts();
+        return next;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int ResultIntoLocal(int value)
+    {
+        EndOuter outer;
+        outer.Before = value;
+        outer.After = value;
+        outer.Inner = Compiled.GetThreeInts();
+        Use(ref outer);
+        return outer.After + outer.Inner.C + (int)outer.Before;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int SmallResultIntoLocal(byte value)
+    {
+        ByteOuter outer;
+        outer.Before = value;
+        outer.After = value;
+        outer.Inner = Compiled.GetThreeBytes();
+        Use(ref outer);
+        return outer.Before + outer.After + outer.Inner.A + outer.Inner.C;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static ThreeInts ReturnResult(int value)
+    {
+        ThreeInts result = Compiled.GetThreeInts();
+        result.B = value;
+        return result;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void Use<T>(ref T value) => s_calls++;
+
+    [Fact]
+    public static void StructResults()
+    {
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(42, ResultIntoParameter(default, 42));
+            Assert.Equal(87, ResultIntoLocal(42));
+            Assert.Equal(88, SmallResultIntoLocal(42));
+            ThreeInts result = ReturnResult(i);
+            Assert.Equal((1, i, 3), (result.A, result.B, result.C));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Arguments: moves of arguments are combined, and arguments are computed in the slots that the callee reads
+
+    private struct ReferenceAndInts
+    {
+        public object Reference;
+        public int A;
+        public int B;
+    }
+
+    private struct ReferenceAndFloats
+    {
+        public object Reference;
+        public float A;
+        public int B;
+        public float C;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int TakeStructAndAddress(ReferenceAndInts value, out int result, int x, int y)
+    {
+        result = x + value.A + value.B;
+        return y;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int PassStructAndAddress(int x, int y)
+    {
+        int result;
+        return TakeStructAndAddress(default, out result, x, y) + result;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static long TakeStructAndLong(ReferenceAndInts value, long x, int y) => value.A + value.B + x + y;
+
+    [MethodImpl(NoInlining)]
+    private static long PassStructAndLong(int x, long y) => TakeStructAndLong(default, y * 3, x);
+
+    [MethodImpl(NoInlining)]
+    private static double TakeStructAndDouble(ReferenceAndFloats value, double x, int y, float z) =>
+        value.A + value.B + value.C + x + y + z;
+
+    [MethodImpl(NoInlining)]
+    private static double PassStructAndDouble(int x, double y, float z) =>
+        TakeStructAndDouble(new ReferenceAndFloats { A = z, B = x, C = z * 2 }, y * 3, x, z);
+
+    // The slot has an int until the first call returns, and the reference to a string after that
+    [MethodImpl(NoInlining)]
+    private static string CollectAndFormat(int value)
+    {
+        GC.Collect();
+        return value.ToString();
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int TakeReference(object value) => ((string)value).Length;
+
+    [MethodImpl(NoInlining)]
+    private static int PassResult(int value) => TakeReference(CollectAndFormat(value));
+
+    [Fact]
+    public static void Arguments()
+    {
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(100, PassStructAndAddress(40, 60));
+            Assert.Equal(16, PassStructAndLong(1, 5));
+            Assert.Equal(25, PassStructAndDouble(2, 5, 1.5f));
+        }
+        for (int i = 0; i < 50; i++)
+        {
+            Assert.Equal(5, PassResult(12345));
+        }
+    }
+
+    // Native functions can get a buffer for their result, which must not overlap the memory that they read. Windows x64
+    // uses one for structs of 3, 5, 6 and 7 bytes, too.
+
+    private struct Holder
+    {
+        public byte Before;
+        public Bytes3 Bytes3;
+        public byte Between;
+        public Bytes24 Bytes24;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void SetBytes(void* bytes, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            ((byte*)bytes)[i] = (byte)(i + 1);
+        }
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string ToHex(void* bytes, int count) => Convert.ToHexString(new ReadOnlySpan<byte>(bytes, count));
+
+    [MethodImpl(NoInlining)]
+    private static string RotateBytes3()
+    {
+        Bytes3 bytes;
+        SetBytes(&bytes, 3);
+        bytes = Native.RotateBytes3(&bytes);
+        bytes = Native.RotateBytes3(&bytes);
+        return ToHex(&bytes, 3);
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string RotateBytes5()
+    {
+        Bytes5 bytes;
+        SetBytes(&bytes, 5);
+        bytes = Native.RotateBytes5(&bytes);
+        bytes = Native.RotateBytes5(&bytes);
+        return ToHex(&bytes, 5);
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string RotateBytes6()
+    {
+        Bytes6 bytes;
+        SetBytes(&bytes, 6);
+        bytes = Native.RotateBytes6(&bytes);
+        bytes = Native.RotateBytes6(&bytes);
+        return ToHex(&bytes, 6);
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string RotateBytes7()
+    {
+        Bytes7 bytes;
+        SetBytes(&bytes, 7);
+        bytes = Native.RotateBytes7(&bytes);
+        bytes = Native.RotateBytes7(&bytes);
+        return ToHex(&bytes, 7);
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string RotateBytes24()
+    {
+        Bytes24 bytes;
+        SetBytes(&bytes, 24);
+        bytes = Native.RotateBytes24(&bytes);
+        bytes = Native.RotateBytes24(&bytes);
+        return ToHex(&bytes, 24);
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string RotateFields()
+    {
+        Holder holder = default;
+        SetBytes(&holder.Bytes3, 3);
+        SetBytes(&holder.Bytes24, 24);
+        holder.Bytes3 = Native.RotateBytes3(&holder.Bytes3);
+        holder.Bytes24 = Native.RotateBytes24(&holder.Bytes24);
+        return $"{holder.Before} {ToHex(&holder.Bytes3, 3)} {holder.Between} {ToHex(&holder.Bytes24, 24)}";
+    }
+
+    [MethodImpl(NoInlining)]
+    private static string RotateWithPointer()
+    {
+        delegate*<Bytes24*, Bytes24> rotate = &Native.RotateBytes24;
+        Bytes24 bytes;
+        SetBytes(&bytes, 24);
+        bytes = rotate(&bytes);
+        return ToHex(&bytes, 24);
+    }
+
+    [Fact]
+    public static void NativeStructResults()
+    {
+        const string Rotated24 = "02030405060708090A0B0C0D0E0F10111213141516171801";
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal("030102", RotateBytes3());
+            Assert.Equal("0304050102", RotateBytes5());
+            Assert.Equal("030405060102", RotateBytes6());
+            Assert.Equal("03040506070102", RotateBytes7());
+            Assert.Equal("030405060708090A0B0C0D0E0F1011121314151617180102", RotateBytes24());
+            Assert.Equal($"0 020301 0 {Rotated24}", RotateFields());
+            Assert.Equal(Rotated24, RotateWithPointer());
+        }
+    }
+
+    // The GC must know the arguments of a call while the runtime looks up its target
+
+    private abstract class Target
+    {
+        public string Name;
+
+        public abstract bool CallVirtual(string first, object second, string third);
+
+        [MethodImpl(NoInlining)]
+        protected bool Check(string first, object second, string third)
+        {
+            // Overwrites the memory that the objects have been moved away from
+            for (int i = 0; i < 60; i++)
+            {
+                byte[] array = new byte[4000];
+                Array.Fill(array, (byte)0xEE);
+                s_object = array;
+            }
+            GC.Collect(0);
+            return (Name[0] == 't') && (first[0] == 'a') && (((string)second)[0] == 'b') && (third[0] == 'c');
+        }
+    }
+
+    private interface ITarget
+    {
+        bool CallInterface(string first, object second, string third);
+    }
+
+    private sealed class Target<T> : Target, ITarget
+    {
+        public override bool CallVirtual(string first, object second, string third) => Check(first, second, third);
+        public bool CallInterface(string first, object second, string third) => Check(first, second, third);
+    }
+
+    private struct Pair<T, U>
+    {
+    }
+
+    private delegate bool OpenDelegate(Target target, string first, object second, string third);
+
+    private static readonly OpenDelegate s_openDelegate = typeof(Target).GetMethod("CallVirtual").CreateDelegate<OpenDelegate>();
+
+    [MethodImpl(NoInlining)]
+    private static string NewString(char first, int i)
+    {
+        s_object = new byte[200];
+        return first + i.ToString();
+    }
+
+    [MethodImpl(NoInlining)]
+    private static object NewTarget(Type type, int i)
+    {
+        s_object = new byte[300];
+        Target target = (Target)Activator.CreateInstance(type);
+        target.Name = NewString('t', i);
+        return target;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static bool CallVirtual(Type type, int i) =>
+        ((Target)NewTarget(type, i)).CallVirtual(NewString('a', i), NewString('b', i), NewString('c', i));
+
+    [MethodImpl(NoInlining)]
+    private static bool CallInterface(Type type, int i) =>
+        ((ITarget)NewTarget(type, i)).CallInterface(NewString('a', i), NewString('b', i), NewString('c', i));
+
+    [MethodImpl(NoInlining)]
+    private static bool CallOpenDelegate(Type type, int i) =>
+        s_openDelegate((Target)NewTarget(type, i), NewString('a', i), NewString('b', i), NewString('c', i));
+
+    [Fact]
+    public static void ArgumentsDuringLookup()
+    {
+        for (int i = 0; i < 40; i++)
+        {
+            Assert.True(CallVirtual(typeof(Target<int>), i));
+            Assert.True(CallInterface(typeof(Target<int>), i));
+            Assert.True(CallOpenDelegate(typeof(Target<int>), i));
+        }
+
+        bool stop = false;
+        Thread collector = new Thread(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                GC.Collect(0, GCCollectionMode.Forced, blocking: true, compacting: true);
+                Thread.Yield();
+            }
+        });
+        collector.Start();
+        try
+        {
+            // Only the first call of a method looks up its target
+            Type[] types = { typeof(byte), typeof(short), typeof(int), typeof(long), typeof(float), typeof(double), typeof(char) };
+            int i = 0;
+            foreach (Type first in types)
+            {
+                foreach (Type second in types)
+                {
+                    foreach (Type third in types)
+                    {
+                        Type type = typeof(Pair<,>).MakeGenericType(typeof(Pair<,>).MakeGenericType(first, second), third);
+                        type = typeof(Target<>).MakeGenericType(type);
+                        Assert.True((i++ % 3) switch
+                        {
+                            0 => CallVirtual(type, i),
+                            1 => CallInterface(type, i),
+                            _ => CallOpenDelegate(type, i),
+                        });
+                    }
+                }
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            collector.Join();
+        }
+    }
+
+    // Vector<T> can be larger than its two fields
+
+    private struct VectorAndInt<T>
+    {
+        public Vector<T> Vector;
+        public int Int;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void CopyThroughLocals<T>(ref T source, ref T destination)
+    {
+        T first = source;
+        s_calls++;
+        T second = first;
+        s_calls++;
+        destination = second;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static T CopyInCatch<T>(T value, T other)
+    {
+        T local = value;
+        try
+        {
+            GetLength(null);
+        }
+        catch (NullReferenceException)
+        {
+            return local;
+        }
+        return other;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int GetLength(string value) => value.Length;
+
+    [MethodImpl(NoInlining)]
+    private static T PassAndReturn<T>(int before, T value, long after) => value;
+
+    [Fact]
+    public static void VectorCopies()
+    {
+        double[] doubles = new double[Vector<double>.Count];
+        for (int i = 0; i < doubles.Length; i++)
+        {
+            doubles[i] = i + 1.5;
+        }
+        Vector<double> vector = new Vector<double>(doubles);
+        VectorAndInt<double> vectorAndInt = new VectorAndInt<double> { Vector = vector, Int = 42 };
+
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Vector<double> copy = default;
+            CopyThroughLocals(ref vector, ref copy);
+            Assert.Equal(vector, copy);
+            Assert.Equal(vector, PassAndReturn(1, vector, 2));
+
+            VectorAndInt<double> copyWithInt = default;
+            CopyThroughLocals(ref vectorAndInt, ref copyWithInt);
+            Assert.Equal((vector, 42), (copyWithInt.Vector, copyWithInt.Int));
+
+            Vector<float> narrow = Vector.Narrow(vector, vector);
+            for (int j = 0; j < doubles.Length; j++)
+            {
+                Assert.Equal((float)doubles[j], narrow[j]);
+                Assert.Equal((float)doubles[j], narrow[j + doubles.Length]);
+            }
+        }
+        for (int i = 0; i < 20; i++)
+        {
+            Assert.Equal(vector, CopyInCatch(vector, default));
+        }
+    }
+
+    // Members that depend on the hardware have the same result in all methods
+
+    [MethodImpl(NoInlining)]
+    private static string GetHardwareSupport() =>
+        $"{Vector.IsHardwareAccelerated} {Vector128.IsHardwareAccelerated} {X86Base.IsSupported} {ArmBase.IsSupported}";
+
+    [MethodImpl(NoInlining)]
+    private static double MaxNative(double x, double y) => double.MaxNative(x, y);
+
+    [MethodImpl(NoInlining)]
+    private static float MinNative(float x, float y) => float.MinNative(x, y);
+
+    [MethodImpl(NoInlining)]
+    private static int ConvertToInt32Native(double x) => double.ConvertToIntegerNative<int>(x);
+
+    [MethodImpl(NoInlining)]
+    private static float Sum(Vector128<float> x) => Vector128.Sum(x);
+
+    [Fact]
+    public static void HardwareSupport()
+    {
+        Type[] types = { typeof(Vector), typeof(Vector128), typeof(X86Base), typeof(ArmBase) };
+        string expected = string.Join(' ', Array.ConvertAll(types, type =>
+            (type.GetProperty("IsHardwareAccelerated") ?? type.GetProperty("IsSupported")).GetValue(null)));
+        Func<double, double, double> maxNative = typeof(double).GetMethod("MaxNative").CreateDelegate<Func<double, double, double>>();
+        Func<float, float, float> minNative = typeof(float).GetMethod("MinNative").CreateDelegate<Func<float, float, float>>();
+        long max = BitConverter.DoubleToInt64Bits(maxNative(0.0, -0.0));
+        int min = BitConverter.SingleToInt32Bits(minNative(-0.0f, 0.0f));
+        int converted = typeof(double).GetMethod("ConvertToIntegerNative").MakeGenericMethod(typeof(int))
+            .CreateDelegate<Func<double, int>>()(double.NaN);
+        Vector128<float> negativeZeros = Vector128.Create(-0.0f);
+        int sum = BitConverter.SingleToInt32Bits(typeof(Vector128).GetMethod("Sum").MakeGenericMethod(typeof(float))
+            .CreateDelegate<Func<Vector128<float>, float>>()(negativeZeros));
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(expected, GetHardwareSupport());
+            Assert.Equal(max, BitConverter.DoubleToInt64Bits(MaxNative(0.0, -0.0)));
+            Assert.Equal(min, BitConverter.SingleToInt32Bits(MinNative(-0.0f, 0.0f)));
+            Assert.Equal(converted, ConvertToInt32Native(double.NaN));
+            Assert.Equal(sum, BitConverter.SingleToInt32Bits(Sum(negativeZeros)));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Null references. The JIT folds field offsets into the addresses of loads and stores.
+
+    [StructLayout(LayoutKind.Sequential, Size = 4000)]
+    private struct Padding { }
+
+    private class Fields
+    {
+        public long Long;
+        public int Int;
+        public byte Byte;
+        public double Double;
+        public object Object;
+        public string String;
+        public ThreeInts ThreeInts;
+        public (object, long, int) Tuple;
+        public volatile int Volatile;
+        public Padding Padding;
+        public int Far;
+    }
+
+    [MethodImpl(NoInlining)] private static void ClearStruct(Fields f) => f.ThreeInts = default;
+    [MethodImpl(NoInlining)] private static void ClearStructWithReference(Fields f) => f.Tuple = default;
+    [MethodImpl(NoInlining)] private static void CopyStructFrom(Fields f) => new Fields().ThreeInts = f.ThreeInts;
+    [MethodImpl(NoInlining)] private static void CopyStructTo(Fields f) => f.Tuple = (s_object, 1, 2);
+    [MethodImpl(NoInlining)] private static void CallResultTo(Fields f) => f.ThreeInts = Compiled.GetThreeInts();
+    [MethodImpl(NoInlining)] private static int LoadFar(Fields f) => f.Far;
+    [MethodImpl(NoInlining)] private static void StoreFar(Fields f) => f.Far = 1;
+    [MethodImpl(NoInlining)] private static int LoadVolatile(Fields f) => f.Volatile;
+    [MethodImpl(NoInlining)] private static void StoreVolatile(Fields f) => f.Volatile = 1;
+    [MethodImpl(NoInlining)] private static double LoadDouble(Fields f) => f.Double;
+    [MethodImpl(NoInlining)] private static void StoreReference(Fields f) => f.Object = s_object;
+    [MethodImpl(NoInlining)] private static void IncrementInt(Fields f) => Interlocked.Increment(ref f.Int);
+    [MethodImpl(NoInlining)] private static void ExchangeByte(Fields f) => Interlocked.Exchange(ref f.Byte, 1);
+    [MethodImpl(NoInlining)] private static void ExchangeReference(Fields f) => Interlocked.Exchange(ref f.String, "x");
+    [MethodImpl(NoInlining)] private static void CompareExchangeLong(Fields f) => Interlocked.CompareExchange(ref f.Long, 1, 2);
+    [MethodImpl(NoInlining)] private static int VirtualCall(object o) => o.GetHashCode();
+    [MethodImpl(NoInlining)] private static int ArrayElement(int[] a) => a[1];
+    [MethodImpl(NoInlining)] private static int LoadConstantAddress() => *(int*)0;
+    [MethodImpl(NoInlining)] private static void StoreConstantAddress() => *(long*)8 = 1;
+
+    [Fact]
+    public static void NullReferences()
+    {
+        Action<Fields>[] actions =
+        {
+            ClearStruct, ClearStructWithReference, CopyStructFrom, CopyStructTo, CallResultTo, f => LoadFar(f), StoreFar,
+            f => LoadVolatile(f), StoreVolatile, f => LoadDouble(f), StoreReference, IncrementInt, ExchangeByte,
+            ExchangeReference, CompareExchangeLong,
+        };
+        Fields valid = new Fields();
+        for (int i = 0; i < WarmUp; i++)
+        {
+            foreach (Action<Fields> action in actions)
+            {
+                action(valid);
+            }
+        }
+        for (int i = 0; i < 3; i++)
+        {
+            foreach (Action<Fields> action in actions)
+            {
+                Assert.Throws<NullReferenceException>(() => action(null));
+            }
+            Assert.Throws<NullReferenceException>(() => { VirtualCall(null); });
+            Assert.Throws<NullReferenceException>(() => { ArrayElement(null); });
+            Assert.Throws<NullReferenceException>(() => { LoadConstantAddress(); });
+            Assert.Throws<NullReferenceException>(() => { StoreConstantAddress(); });
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Memory order of volatile accesses
+
+    private class Message
+    {
+        public int Data;
+        public volatile int Ready;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void Send(Message message, int value)
+    {
+        message.Data = value;
+        message.Ready = value;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static bool IsStale(Message message)
+    {
+        int ready = message.Ready;
+        return message.Data < ready;
+    }
+
+    [Fact]
+    public static void VolatileAccesses()
+    {
+        const int Count = 200_000;
+        Message message = new Message();
+        bool stale = false;
+        Thread reader = new Thread(() =>
+        {
+            while (message.Ready != Count)
+            {
+                stale |= IsStale(message);
+            }
+        });
+        reader.Start();
+        for (int i = 1; i <= Count; i++)
+        {
+            Send(message, i);
+        }
+        reader.Join();
+        Assert.False(stale);
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Conversions and integer operations. Compiled code provides the expected results.
+
+    [MethodImpl(NoInlining)]
+    private static int SumOfCasts(double d) =>
+        unchecked((sbyte)d * 16777213 + (byte)d * 65521 + (short)d * 251 + (ushort)d);
+
+    [MethodImpl(NoInlining)]
+    private static int SumOfCasts(float f) =>
+        unchecked((sbyte)f * 16777213 + (byte)f * 65521 + (short)f * 251 + (ushort)f);
+
+    [MethodImpl(NoInlining)]
+    private static long SumOfWideCasts(double d) =>
+        unchecked((int)d * 31L + (uint)d * 17L + (long)d * 13L + (long)(ulong)d);
+
+    // The optimizer finds out that the operands are constants after it has expanded the conversions
+    [MethodImpl(NoInlining)]
+    private static long CastsOfConstants(int count)
+    {
+        float f = 300.7f;
+        double d = -200.5;
+        long sum = 0;
+        for (int i = 0; i < count; i++)
+        {
+            sum += unchecked((sbyte)f + (byte)f + (short)f + (ushort)f + (sbyte)d + (byte)d + (short)d + (ushort)d);
+        }
+        return sum + (long)(f + d);
+    }
+
+    [Fact]
+    public static void FloatingPointConversions()
+    {
+        double[] values =
+        {
+            0, -0.0, 1.5, -1.5, 127.9, 128.1, -128.9, 255.5, 256, 300.7, -200.5, 32767.9, 32768.5, -32769, 65535.9, 65536,
+            1e10, -1e10, 4e9, 1e19, 1e30, -1e30, double.NaN, double.PositiveInfinity, double.NegativeInfinity,
+        };
+        for (int i = 0; i < WarmUp; i++)
+        {
+            double d = values[i % values.Length];
+            Assert.Equal(Compiled.SumOfCasts(d), SumOfCasts(d));
+            Assert.Equal(Compiled.SumOfCasts((float)d), SumOfCasts((float)d));
+            Assert.Equal(Compiled.SumOfWideCasts(d), SumOfWideCasts(d));
+            Assert.Equal(Compiled.SumOfAllCasts(300.7f, -200.5) * 3 + 100, CastsOfConstants(3));
+        }
+    }
+
+    [MethodImpl(NoInlining)] private static int PopCount(ulong x) => BitOperations.PopCount(x) * 1000 + BitOperations.PopCount((uint)x);
+    [MethodImpl(NoInlining)] private static int LeadingZeros(ulong x) => BitOperations.LeadingZeroCount(x) * 1000 + BitOperations.LeadingZeroCount((uint)x);
+    [MethodImpl(NoInlining)] private static int TrailingZeros(ulong x) => BitOperations.TrailingZeroCount(x) * 1000 + BitOperations.TrailingZeroCount((uint)x);
+
+    [Fact]
+    public static void BitOperationIntrinsics()
+    {
+        for (int i = 0; i < WarmUp; i++)
+        {
+            ulong x = i == 0 ? 0 : (i % 3 == 0 ? 1UL << (i & 63) : (ulong)i * 0x9E3779B97F4A7C15);
+            int ones = 0, onesLow = 0, leading = 64, leadingLow = 32, trailing = 64, trailingLow = 32;
+            for (int bit = 0; bit < 64; bit++)
+            {
+                if ((x >> bit & 1) == 0)
+                {
+                    continue;
+                }
+                ones++;
+                leading = 63 - bit;
+                trailing = Math.Min(trailing, bit);
+                if (bit < 32)
+                {
+                    onesLow++;
+                    leadingLow = 31 - bit;
+                    trailingLow = Math.Min(trailingLow, bit);
+                }
+            }
+            Assert.Equal(ones * 1000 + onesLow, PopCount(x));
+            Assert.Equal(leading * 1000 + leadingLow, LeadingZeros(x));
+            Assert.Equal(trailing * 1000 + trailingLow, TrailingZeros(x));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Control flow
+
+    [MethodImpl(NoInlining)]
+    private static void Throw(int x)
+    {
+        s_calls++;
+        if (x == 1)
+        {
+            throw new DivideByZeroException();
+        }
+        if (x == 2)
+        {
+            throw new OverflowException();
+        }
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int NestedCatches(int x)
+    {
+        int result = 0;
+        try
+        {
+            Throw(x);
+            try
+            {
+                Throw(x + 1);
+            }
+            catch (DivideByZeroException)
+            {
+                result += 1;
+            }
+        }
+        catch (OverflowException)
+        {
+            result += 10;
+        }
+        return result;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int DeadStructBetweenTries(int x)
+    {
+        try
+        {
+            Throw(0);
+        }
+        catch (Exception)
+        {
+        }
+        (int, long) unused = default;
+        try
+        {
+            Throw(0);
+        }
+        catch (Exception)
+        {
+        }
+        return x + unused.Item1;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int CatchInLoop(int count)
+    {
+        int result = 0;
+        for (int i = 0; i < count; i++)
+        {
+            try
+            {
+                try
+                {
+                    Throw(i % 3);
+                    result += 1;
+                }
+                catch (DivideByZeroException)
+                {
+                    result += 100;
+                }
+                finally
+                {
+                    result += 10000;
+                }
+            }
+            catch (OverflowException)
+            {
+                result += 1000000;
+            }
+        }
+        return result;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int SwitchWithDominantCase(int[] values)
+    {
+        int result = 0;
+        foreach (int value in values)
+        {
+            switch (value)
+            {
+                case 0: result += 1; break;
+                case 1: result += 10; break;
+                case 2: result += 100; break;
+                case 3: result += 1000; break;
+                case 4: result += 10000; break;
+                case 5: result -= 1; break;
+                default: result += 100000; break;
+            }
+        }
+        return result;
+    }
+
+    [Fact]
+    public static void ControlFlow()
+    {
+        int[] values = new int[300];
+        for (int i = 0; i < values.Length; i++)
+        {
+            values[i] = i % 10 == 0 ? i / 10 % 7 : 3;
+        }
+        int expected = 270 * 1000 + 5 * 1 + 5 * 10 + 4 * 100 + 4 * 1000 + 4 * 10000 - 4 + 4 * 100000;
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(1, NestedCatches(0));
+            Assert.Equal(10, NestedCatches(2));
+            Assert.Equal(10, NestedCatches(1 + s_array[0]));
+            Assert.Throws<DivideByZeroException>(() => { NestedCatches(1); });
+            Assert.Equal(5, DeadStructBetweenTries(5));
+            Assert.Equal(3 * (1 + 100 + 30000 + 1000000), CatchInLoop(9));
+            Assert.Equal(expected, SwitchWithDominantCase(values));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // An abort of the thread is raised again where a catch returns to, and must not reach the handlers of the code
+    // that follows
+
+    private static volatile bool s_canAbort;
+    private static string s_trace;
+
+    [MethodImpl(NoInlining)]
+    private static void WaitForAbort(bool wait)
+    {
+        s_canAbort = wait;
+        while (wait)
+        {
+            s_int++;
+        }
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void AbortInLoop(bool wait)
+    {
+        int count = 0;
+        try
+        {
+            while (true)
+            {
+                try
+                {
+                    WaitForAbort(wait);
+                    if (!wait)
+                    {
+                        break;
+                    }
+                }
+                catch (ThreadAbortException)
+                {
+                    s_trace += "inner ";
+                    if (++count == 3)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        catch (ThreadAbortException)
+        {
+            s_trace += "outer ";
+        }
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void AbortBeforeKeepAlive(bool wait, object o)
+    {
+        try
+        {
+            try
+            {
+                WaitForAbort(wait);
+                s_int = 0;
+            }
+            catch (ThreadAbortException)
+            {
+                s_trace += "inner ";
+            }
+            GC.KeepAlive(o); // generates no code
+        }
+        catch (ThreadAbortException)
+        {
+            s_trace += "outer ";
+        }
+    }
+
+    private static string TraceOfAbort(Action action)
+    {
+        s_trace = "";
+        s_canAbort = false;
+        using var source = new CancellationTokenSource();
+        Thread thread = new Thread(() =>
+        {
+            while (!s_canAbort)
+            {
+                Thread.Sleep(1);
+            }
+            source.Cancel();
+        });
+        thread.Start();
+#pragma warning disable SYSLIB0046 // the only way to abort a thread
+        Assert.Throws<OperationCanceledException>(() => ControlledExecution.Run(action, source.Token));
+#pragma warning restore SYSLIB0046
+        thread.Join();
+        return s_trace;
+    }
+
+    [Fact]
+    public static void ThreadAborts()
+    {
+        for (int i = 0; i < WarmUp; i++)
+        {
+            AbortInLoop(false);
+            AbortBeforeKeepAlive(false, null);
+        }
+        Thread.Sleep(200); // the methods are being optimized
+
+        Assert.Equal("inner outer ", TraceOfAbort(() => AbortInLoop(true)));
+        Assert.Equal("inner outer ", TraceOfAbort(() => AbortBeforeKeepAlive(true, "x")));
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Delegates, which the JIT can allocate in the frame
+
+    [MethodImpl(NoInlining)]
+    private static int LocalClosures(int count)
+    {
+        int sum = 0;
+        for (int i = 0; i < count; i++)
+        {
+            int captured = i;
+            Func<int, int> add = x => x + captured;
+            sum += add(i);
+        }
+        return sum;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int EscapingClosure(int value)
+    {
+        Func<int, int> add = x => x + value;
+        GC.Collect(0);
+        return add(1) + Compiled.Call(add, 2);
+    }
+
+    [Fact]
+    public static void Delegates()
+    {
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(90, LocalClosures(10));
+            Assert.Equal(2 * i + 3, EscapingClosure(i));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Native methods without marshalling. A GC does not have to wait for them, whether the bytecode of the caller is
+    // optimized or not, and also if they are called through a pointer. Their stubs are compiled, not interpreted.
+
+    [MethodImpl(NoInlining)]
+    private static void SleepNative(uint milliseconds)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Native.SleepWindows(milliseconds);
+        }
+        else
+        {
+            Native.SleepUnix(milliseconds * 1000);
+        }
+    }
+
+    [MethodImpl(NoInlining | MethodImplOptions.NoOptimization)]
+    private static void SleepNativeNotOptimized(uint milliseconds)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Native.SleepWindows(milliseconds);
+        }
+        else
+        {
+            Native.SleepUnix(milliseconds * 1000);
+        }
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void SleepNativePointer(uint milliseconds)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            delegate*<uint, void> sleep = &Native.SleepWindows;
+            sleep(milliseconds);
+        }
+        else
+        {
+            delegate*<uint, int> sleep = &Native.SleepUnix;
+            sleep(milliseconds * 1000);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public static void NativeMethods(bool usePointer)
+    {
+        for (int i = 0; i < WarmUp; i++)
+        {
+            SleepNative(0);
+            SleepNativePointer(0);
+        }
+        Thread.Sleep(200); // the methods are being optimized
+
+        bool finishedBeforeNative = false;
+        for (int i = 0; (i < 10) && !finishedBeforeNative; i++) // the thread may be late on a busy machine
+        {
+            int state = 0;
+            Thread thread = new Thread(() =>
+            {
+                SleepNativeNotOptimized(0);
+                Volatile.Write(ref state, 1);
+                if (usePointer)
+                {
+                    SleepNativePointer(500);
+                }
+                else
+                {
+                    SleepNative(500);
+                }
+                Volatile.Write(ref state, 2);
+            });
+            thread.Start();
+            while (Volatile.Read(ref state) == 0)
+            {
+                Thread.Sleep(1);
+            }
+            Thread.Sleep(50);
+            GC.Collect();
+            finishedBeforeNative = Volatile.Read(ref state) == 1;
+            thread.Join();
+        }
+        Assert.True(finishedBeforeNative, "A GC had to wait for a native method");
+    }
+
+    // Each instantiation becomes hot on its own
+    [MethodImpl(NoInlining)]
+    private static int BecomesHot<T>() => sizeof(T);
+
+    [MethodImpl(NoInlining)]
+    private static void CallsWithSystemError<T>()
+    {
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Marshal.SetLastSystemError(i + 1);
+            BecomesHot<T>();
+            Assert.Equal(i + 1, Marshal.GetLastSystemError());
+        }
+    }
+
+    [Fact]
+    public static void LastSystemError()
+    {
+        CallsWithSystemError<byte>();
+        CallsWithSystemError<short>();
+        CallsWithSystemError<int>();
+        CallsWithSystemError<long>();
+        CallsWithSystemError<Guid>();
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Stack traces: IL offsets are needed to find source lines
+
+    [MethodImpl(NoInlining)]
+    private static int ThrowInMiddle(int x)
+    {
+        s_int = x;
+        Throw(0);
+        if (x == 1)
+        {
+            throw new InvalidOperationException();
+        }
+        s_int += 2;
+        Throw(x - 1);
+        return s_int;
+    }
+
+    [Fact]
+    public static void StackTraces()
+    {
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(2, ThrowInMiddle(0));
+        }
+        int first = GetILOffset(Assert.Throws<InvalidOperationException>(() => { ThrowInMiddle(1); }));
+        int second = GetILOffset(Assert.Throws<DivideByZeroException>(() => { ThrowInMiddle(2); }));
+        Assert.True(first > 0);
+        Assert.True(second > first);
+    }
+
+    private static int GetILOffset(Exception e)
+    {
+        foreach (StackFrame frame in new StackTrace(e).GetFrames())
+        {
+            if (frame.GetMethod()?.Name == nameof(ThrowInMiddle))
+            {
+                return frame.GetILOffset();
+            }
+        }
+        return -1;
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Garbage collection
+
+    private struct WithReferences
+    {
+        public int[] Array;
+        public int Value;
+        public string String;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static WithReferences Create(int i)
+    {
+        object garbage = new byte[100];
+        if (i % 16 == 0)
+        {
+            GC.Collect(0);
+        }
+        GC.KeepAlive(garbage);
+        return new WithReferences { Array = new[] { i }, Value = i, String = i.ToString() };
+    }
+
+    [MethodImpl(NoInlining)]
+    private static long References(int count)
+    {
+        WithReferences[] all = new WithReferences[8];
+        long sum = 0;
+        for (int i = 0; i < count; i++)
+        {
+            all[i & 7] = Create(i);
+            WithReferences copy = all[i * 3 & 7];
+            ref WithReferences inPlace = ref all[i * 5 & 7];
+            Span<int> span = new int[16];
+            Create(i);
+            span = span.Slice(i & 7);
+            span[0] = i;
+            if (copy.String != null)
+            {
+                sum += copy.Array[0] + copy.Value + copy.String.Length + span[0];
+            }
+            Create(i);
+            inPlace.Value++;
+        }
+        return sum;
+    }
+
+    [Fact]
+    public static void GarbageCollection()
+    {
+        long expected = References(400);
+        for (int i = 0; i < 5; i++)
+        {
+            Assert.Equal(expected, References(400));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Replacing the bytecode while methods run
+
+    [MethodImpl(NoInlining)]
+    private static int Recursive(int n) => n < 2 ? n : Recursive(n - 1) + Recursive(n - 2);
+
+    [MethodImpl(NoInlining)]
+    private static T Generic<T>(T value, int count)
+    {
+        T[] values = new T[count];
+        for (int i = 0; i < count; i++)
+        {
+            values[i] = value;
+        }
+        return values[count - 1];
+    }
+
+    [Fact]
+    public static void ManyThreads()
+    {
+        RunOnThreads(8, id =>
+        {
+            for (int i = 0; i < 50; i++)
+            {
+                Assert.Equal(144, Recursive(12));
+                Assert.Equal(id, Generic(id, 10));
+                Assert.Equal("s" + id, Generic("s" + id, 10));
+                Assert.Equal((id, "t"), Generic((id, "t"), 10));
+            }
+        });
+    }
+
+    // Class constructors that need each other, on several threads. To avoid a deadlock, two threads can then compile the
+    // same method at the same time.
+    private static class First<T>
+    {
+        public static readonly int Value;
+
+        [MethodImpl(NoInlining)]
+        static First() => Value = 1 + Count() + Second<T>.Count();
+
+        [MethodImpl(NoInlining)]
+        public static int Count() => Second<T>.Value > 0 ? 10 : 20;
+    }
+
+    private static class Second<T>
+    {
+        public static readonly int Value;
+
+        [MethodImpl(NoInlining)]
+        static Second() => Value = 1 + Count() + First<T>.Count();
+
+        [MethodImpl(NoInlining)]
+        public static int Count() => First<T>.Value > 0 ? 10 : 20;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void UseClassConstructors<T>(int level, bool swap)
+    {
+        if (level > 0)
+        {
+            UseClassConstructors<(T, byte)>(level - 1, !swap);
+            UseClassConstructors<(T, short)>(level - 1, swap);
+        }
+        int value = swap ? First<T>.Value + Second<T>.Value : Second<T>.Value + First<T>.Value;
+        Assert.InRange(value, 22, 82);
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(20, First<T>.Count() + Second<T>.Count());
+        }
+    }
+
+    [Fact]
+    public static void ClassConstructors()
+    {
+        RunOnThreads(8, id => UseClassConstructors<int>(4, id % 2 == 0));
+    }
+
+    private static int s_synchronizedCalls;
+    private int _synchronizedCalls;
+
+    [MethodImpl(MethodImplOptions.Synchronized | NoInlining)]
+    private static int SynchronizedStatic(int divisor)
+    {
+        int result = ++s_synchronizedCalls;
+        return result + 1 / divisor;
+    }
+
+    [MethodImpl(MethodImplOptions.Synchronized | NoInlining)]
+    private int SynchronizedInstance(int divisor)
+    {
+        int result = ++_synchronizedCalls;
+        return result + 1 / divisor;
+    }
+
+    [Fact]
+    public static void SynchronizedMethods()
+    {
+        const int Threads = 4;
+        const int Calls = 1000;
+        InterpreterOptimizer instance = new();
+        s_synchronizedCalls = 0;
+        RunOnThreads(Threads, id =>
+        {
+            for (int i = 0; i < Calls; i++)
+            {
+                // An exception has to release the lock as well
+                int divisor = (i % 100 == 99) ? 0 : 2;
+                try
+                {
+                    Assert.True(SynchronizedStatic(divisor) > 0);
+                    Assert.True(instance.SynchronizedInstance(divisor) > 0);
+                }
+                catch (DivideByZeroException)
+                {
+                    Assert.Throws<DivideByZeroException>(() => { instance.SynchronizedInstance(divisor); });
+                }
+            }
+        });
+        Assert.Equal(Threads * Calls, s_synchronizedCalls);
+        Assert.Equal(Threads * Calls, instance._synchronizedCalls);
+    }
+
+    private static void RunOnThreads(int count, Action<int> action)
+    {
+        Thread[] threads = new Thread[count];
+        Exception failure = null;
+        using Barrier start = new(count);
+        for (int t = 0; t < count; t++)
+        {
+            int id = t;
+            threads[t] = new Thread(() =>
+            {
+                start.SignalAndWait();
+                try
+                {
+                    action(id);
+                }
+                catch (Exception e)
+                {
+                    failure = e;
+                }
+            });
+            threads[t].Start();
+        }
+        foreach (Thread thread in threads)
+        {
+            thread.Join();
+        }
+        Assert.Null(failure);
+    }
+
+    [MethodImpl(NoInlining)]
+    private static WeakReference RunCollectible(int id)
+    {
+        AssemblyBuilder assembly = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Collectible" + id), AssemblyBuilderAccess.RunAndCollect);
+        // The name of the type matches DOTNET_Interpreter in the project files
+        TypeBuilder type = assembly.DefineDynamicModule("M").DefineType("InterpreterOptimizerCollectible", TypeAttributes.Public);
+        ILGenerator il = type.DefineMethod("Sum", MethodAttributes.Public | MethodAttributes.Static, typeof(int), new[] { typeof(int) }).GetILGenerator();
+        Label loop = il.DefineLabel();
+        il.DeclareLocal(typeof(int));
+        il.MarkLabel(loop);
+        il.Emit(OpCodes.Ldloc_0);
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Add);
+        il.Emit(OpCodes.Stloc_0);
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldc_I4_1);
+        il.Emit(OpCodes.Sub);
+        il.Emit(OpCodes.Starg_S, (byte)0);
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Brtrue, loop);
+        il.Emit(OpCodes.Ldloc_0);
+        il.Emit(OpCodes.Ret);
+        Type created = type.CreateType();
+        Func<int, int> sum = created.GetMethod("Sum").CreateDelegate<Func<int, int>>();
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(55, sum(10));
+        }
+        return new WeakReference(created);
+    }
+
+    [Fact]
+    public static void CollectibleAssemblies()
+    {
+        for (int id = 0; id < 5; id++)
+        {
+            WeakReference type = RunCollectible(id);
+            for (int i = 0; type.IsAlive && (i < 100); i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                Thread.Sleep(i / 10);
+            }
+            Assert.False(type.IsAlive);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Exceptions from a call that is the last instruction of a try region, or directly in front of one
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InvalidLayout
+    {
+        [FieldOffset(0)] public object Reference;
+        [FieldOffset(0)] public int Number;
+    }
+
+    // Can't be compiled: throws a TypeLoadException when it is called
+    [MethodImpl(NoInlining)]
+    private static void UseInvalidLayout()
+    {
+        InvalidLayout value = default;
+        s_int = value.Number;
+    }
+
+    // Keeps a try region that would be removed if nothing in it could throw
+    [MethodImpl(NoInlining)]
+    private static void Count() => s_calls++;
+
+    // Each of these methods has only one call in its outer try region, so that the call is the last instruction of the
+    // region or directly in front of the inner one.
+
+    [MethodImpl(NoInlining)]
+    private static int InvokeAtEndOfTry(Action action)
+    {
+        int result = 3;
+        try
+        {
+            action();
+        }
+        catch (NullReferenceException)
+        {
+            result = 1;
+        }
+        return result;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int CallAtEndOfTry()
+    {
+        int result = 3;
+        try
+        {
+            UseInvalidLayout();
+        }
+        catch (TypeLoadException)
+        {
+            result = 1;
+        }
+        return result;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int InvokeBeforeTry(Action action)
+    {
+        int result = 3;
+        try
+        {
+            action();
+            try
+            {
+                Count();
+            }
+            catch (NullReferenceException)
+            {
+                result = 2;
+            }
+        }
+        catch (NullReferenceException)
+        {
+            result = 1;
+        }
+        return result;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int CallBeforeTry()
+    {
+        int result = 3;
+        try
+        {
+            UseInvalidLayout();
+            try
+            {
+                Count();
+            }
+            catch (TypeLoadException)
+            {
+                result = 2;
+            }
+        }
+        catch (TypeLoadException)
+        {
+            result = 1;
+        }
+        return result;
+    }
+
+    // The second exception is thrown by the first instruction of a try region
+    [MethodImpl(NoInlining)]
+    private static int ThrowAtStartOfTryAfterCall(int[] array)
+    {
+        int result = 0;
+        try
+        {
+            UseInvalidLayout();
+        }
+        catch (TypeLoadException)
+        {
+            result = 1;
+        }
+        try
+        {
+            s_int = array.Length;
+        }
+        catch (NullReferenceException)
+        {
+            result += 2;
+        }
+        return result;
+    }
+
+    [Fact]
+    public static void ExceptionsOfCallsNextToTryRegions()
+    {
+        Action count = Count;
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(3, InvokeAtEndOfTry(count));
+            Assert.Equal(1, InvokeAtEndOfTry(null));
+            Assert.Equal(1, CallAtEndOfTry());
+            Assert.Equal(3, InvokeBeforeTry(count));
+            Assert.Equal(1, InvokeBeforeTry(null));
+            Assert.Equal(1, CallBeforeTry());
+            Assert.Equal(1, ThrowAtStartOfTryAfterCall(s_array));
+            Assert.Equal(3, ThrowAtStartOfTryAfterCall(null));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Handlers that end with a call that doesn't return. An exception from the call replaces the first one.
+
+    [MethodImpl(NoInlining)]
+    private static void ThrowFirst() => throw new InvalidOperationException();
+
+    // Not NoInlining: the JIT finds out that the method doesn't return when it tries to inline it
+    private static void ThrowSecond() => throw new ApplicationException();
+
+    // Ends the process if a handler catches its own exception
+    [MethodImpl(NoInlining)]
+    private static void CountHandler()
+    {
+        if (++s_calls > 10)
+        {
+            Environment.FailFast("The handler runs again and again");
+        }
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void ThrowAtEndOfFinally()
+    {
+        try
+        {
+            ThrowFirst();
+        }
+        finally
+        {
+            CountHandler();
+            ThrowSecond();
+        }
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void ThrowAtEndOfFinallyBeforeTry()
+    {
+        try
+        {
+            ThrowFirst();
+        }
+        finally
+        {
+            CountHandler();
+            ThrowSecond();
+        }
+        try
+        {
+            CountHandler();
+        }
+        finally
+        {
+            CountHandler();
+        }
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void ThrowAtEndOfNestedFinally()
+    {
+        try
+        {
+            try
+            {
+                ThrowFirst();
+            }
+            finally
+            {
+                CountHandler();
+                ThrowSecond();
+            }
+        }
+        finally
+        {
+            CountHandler();
+        }
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void ThrowAtEndOfCatch()
+    {
+        try
+        {
+            ThrowFirst();
+        }
+        catch (Exception)
+        {
+            CountHandler();
+            ThrowSecond();
+        }
+    }
+
+    private struct ThrowingDispose : IDisposable
+    {
+        public void Dispose()
+        {
+            CountHandler();
+            ThrowSecond();
+        }
+    }
+
+    [MethodImpl(NoInlining)]
+    private static void ThrowInDispose()
+    {
+        using (new ThrowingDispose())
+        {
+            ThrowFirst();
+        }
+    }
+
+    [Fact]
+    public static void HandlersThatEndWithThrowingCall()
+    {
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Check(ThrowAtEndOfFinally, 1);
+            Check(ThrowAtEndOfFinallyBeforeTry, 1);
+            Check(ThrowAtEndOfNestedFinally, 2);
+            Check(ThrowAtEndOfCatch, 1);
+            Check(ThrowInDispose, 1);
+        }
+
+        static void Check(Action action, int handlers)
+        {
+            s_calls = 0;
+            Assert.Throws<ApplicationException>(action);
+            Assert.Equal(handlers, s_calls);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Calls with the prefix tail., which the C# compiler doesn't emit
+
+    [Fact]
+    public static void ExplicitTailCalls()
+    {
+        AssemblyBuilder assembly = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("TailCalls"), AssemblyBuilderAccess.Run);
+        // The name of the type matches DOTNET_Interpreter in the project files
+        TypeBuilder type = assembly.DefineDynamicModule("M").DefineType("InterpreterOptimizerTailCalls", TypeAttributes.Public);
+
+        // bool Even(int i) => i == 0 || Odd(i - 1); bool Odd(int i) => i != 0 && Even(i - 1);
+        MethodBuilder[] methods = new MethodBuilder[2];
+        for (int i = 0; i < 2; i++)
+        {
+            methods[i] = type.DefineMethod(i == 0 ? "Even" : "Odd", MethodAttributes.Public | MethodAttributes.Static, typeof(bool), new[] { typeof(int) });
+        }
+        for (int i = 0; i < 2; i++)
+        {
+            ILGenerator il = methods[i].GetILGenerator();
+            Label recurse = il.DefineLabel();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Brtrue, recurse);
+            il.Emit(i == 0 ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ret);
+            il.MarkLabel(recurse);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Sub);
+            il.Emit(OpCodes.Tailcall);
+            il.Emit(OpCodes.Call, methods[1 - i]);
+            il.Emit(OpCodes.Ret);
+        }
+
+        // The called method has more arguments than its caller
+        Type[] parameters = { typeof(int), typeof(double), typeof(object), typeof(long), typeof(int), typeof(double), typeof(long), typeof(int), typeof(int), typeof(int) };
+        MethodBuilder many = type.DefineMethod("Many", MethodAttributes.Public | MethodAttributes.Static, typeof(double), parameters);
+        ILGenerator manyIL = many.GetILGenerator();
+        manyIL.Emit(OpCodes.Ldarg_1);
+        manyIL.Emit(OpCodes.Ldarg_S, (byte)5);
+        manyIL.Emit(OpCodes.Add);
+        manyIL.Emit(OpCodes.Ldarg_S, (byte)9);
+        manyIL.Emit(OpCodes.Conv_R8);
+        manyIL.Emit(OpCodes.Add);
+        manyIL.Emit(OpCodes.Ret);
+        ILGenerator fewIL = type.DefineMethod("Few", MethodAttributes.Public | MethodAttributes.Static, typeof(double), new[] { typeof(int) }).GetILGenerator();
+        fewIL.Emit(OpCodes.Ldc_I4_1);
+        fewIL.Emit(OpCodes.Ldc_R8, 1.5);
+        fewIL.Emit(OpCodes.Ldstr, "x");
+        fewIL.Emit(OpCodes.Ldc_I8, 3L);
+        fewIL.Emit(OpCodes.Ldc_I4_4);
+        fewIL.Emit(OpCodes.Ldc_R8, 2.25);
+        fewIL.Emit(OpCodes.Ldc_I8, 6L);
+        fewIL.Emit(OpCodes.Ldc_I4_7);
+        fewIL.Emit(OpCodes.Ldc_I4_8);
+        fewIL.Emit(OpCodes.Ldarg_0);
+        fewIL.Emit(OpCodes.Tailcall);
+        fewIL.Emit(OpCodes.Call, many);
+        fewIL.Emit(OpCodes.Ret);
+
+        // A virtual call
+        ILGenerator textIL = type.DefineMethod("Text", MethodAttributes.Public | MethodAttributes.Static, typeof(string), new[] { typeof(object) }).GetILGenerator();
+        textIL.Emit(OpCodes.Ldarg_0);
+        textIL.Emit(OpCodes.Tailcall);
+        textIL.Emit(OpCodes.Callvirt, typeof(object).GetMethod("ToString"));
+        textIL.Emit(OpCodes.Ret);
+
+        Type created = type.CreateType();
+        Func<int, bool> even = created.GetMethod("Even").CreateDelegate<Func<int, bool>>();
+        Func<int, double> few = created.GetMethod("Few").CreateDelegate<Func<int, double>>();
+        Func<object, string> text = created.GetMethod("Text").CreateDelegate<Func<object, string>>();
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(i % 2 == 0, even(i));
+            Assert.Equal(3.75 + i, few(i));
+            Assert.Equal("y", text("y"));
+        }
+
+        // The stack overflows if these are not tail calls
+        Assert.False(even(3_000_001));
+    }
+}

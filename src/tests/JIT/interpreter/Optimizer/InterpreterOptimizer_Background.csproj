@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <DisableProjectBuild Condition="'$(TargetArchitecture)' != 'x64' and '$(TargetArchitecture)' != 'arm64'">true</DisableProjectBuild>
+    <!-- One of the tests checks that methods are inlined -->
+    <JitOptimizationSensitive>true</JitOptimizationSensitive>
+    <!-- Precompiled methods are not interpreted -->
+    <CrossGenTest>false</CrossGenTest>
+    <!-- Interpreter is CoreCLR-VM specific -->
+    <NativeAotIncompatible>true</NativeAotIncompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Optimize>true</Optimize>
+    <DebugType>Full</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Interpret this assembly and compile the others. Methods are optimized on a background thread. -->
+    <CLRTestEnvironmentVariable Include="DOTNET_Interpreter" Value="InterpreterOptimizer*:*" />
+    <CLRTestEnvironmentVariable Include="DOTNET_InterpTieredCompilation" Value="1" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="InterpreterOptimizer.cs" />
+    <ProjectReference Include="InterpreterOptimizerLib.csproj" />
+    <NativeProjectReference Include="../CMakeLists.txt" />
+    <ProjectReference Include="$(TestLibraryProjectPath)" />
+  </ItemGroup>
+</Project>
