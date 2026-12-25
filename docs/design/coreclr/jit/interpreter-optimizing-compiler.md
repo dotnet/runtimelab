@@ -160,9 +160,10 @@ much as ten simple instructions, so 40 bytes are added (`DefaultPolicy::Determin
 IL size and the number of basic blocks of a callee are twice as high as for compiled code. Higher limits make the bytecode larger
 and the compilation slower without further benefit.
 
-None of this applies to a callee that has machine code, because the inlined copy is interpreted. The runtime marks these methods
-when interpreted code calls them (`MethodDesc::PoisonInterpreterCode`), and reports them to the optimizer with
-`CORINFO_FLG_COMPILED`.
+None of this applies to a callee that has machine code, because the inlined copy is interpreted. The runtime reports these methods
+to the optimizer with `CORINFO_FLG_COMPILED` (`MethodDesc::IsExpectedToRunMachineCode`). It knows the answer when interpreted code
+has called the method before. Otherwise it looks for the method in the ReadyToRun images. Such code can still be rejected later,
+for example because the processor lacks an instruction set. Then the callee is interpreted and only not inlined as often.
 
 Inlining also stops when the method has about 200 locals, instead of about 900. The memory that the largest compilation needs
 often stays with the process, and a few methods needed five times as much as all others. The limit did not make a simulated

@@ -2034,6 +2034,8 @@ public:
         VolatileStore(&m_interpreterCode, dac_cast<PTR_InterpByteCodeStart>((TADDR)INTERPRETER_CODE_POISON));
     }
 
+    bool IsExpectedToRunMachineCode();
+
     bool IsInterpreterCodePoisoned() const
     {
         LIMITED_METHOD_DAC_CONTRACT;

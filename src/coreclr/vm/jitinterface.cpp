@@ -6512,13 +6512,6 @@ DWORD CEEInfo::getMethodAttribsInternal (CORINFO_METHOD_HANDLE ftn)
         result |= CORINFO_FLG_DELEGATE_INVOKE;
     }
 
-#ifdef FEATURE_INTERPRETER
-    if (pMD->IsInterpreterCodePoisoned())
-    {
-        result |= CORINFO_FLG_COMPILED;
-    }
-#endif // FEATURE_INTERPRETER
-
 #ifdef FEATURE_TIERED_COMPILATION
     if (!g_pConfig->TieredCompilation_QuickJitForLoops())
     {
@@ -11478,6 +11471,44 @@ CorInfoInline CInterpreterJitInfo::canInline(CORINFO_METHOD_HANDLE hCaller, CORI
     }
 
     return CEEInfo::canInline(hCaller, hCallee);
+}
+
+// Returns CORINFO_FLG_COMPILED for a method that has machine code. Only the optimizer needs this.
+uint32_t CInterpreterJitInfo::GetCompiledAttrib(CORINFO_METHOD_HANDLE ftn)
+{
+    STANDARD_VM_CONTRACT;
+
+    uint32_t result = 0;
+
+    JIT_TO_EE_TRANSITION();
+
+    if ((ftn != NULL) && m_jitFlags.IsSet(CORJIT_FLAGS::CORJIT_FLAG_TIER1) && GetMethod(ftn)->IsExpectedToRunMachineCode())
+    {
+        result = CORINFO_FLG_COMPILED;
+    }
+
+    EE_TO_JIT_TRANSITION();
+
+    return result;
+}
+
+uint32_t CInterpreterJitInfo::getMethodAttribs(CORINFO_METHOD_HANDLE ftn)
+{
+    STANDARD_VM_CONTRACT;
+
+    return CEEInfo::getMethodAttribs(ftn) | GetCompiledAttrib(ftn);
+}
+
+void CInterpreterJitInfo::getCallInfo(CORINFO_RESOLVED_TOKEN* pResolvedToken, CORINFO_RESOLVED_TOKEN* pConstrainedResolvedToken, CORINFO_METHOD_HANDLE callerHandle, CORINFO_CALLINFO_FLAGS flags, CORINFO_CALL_INFO* pResult)
+{
+    CONTRACTL {
+        THROWS;
+        GC_TRIGGERS;
+        MODE_PREEMPTIVE;
+    } CONTRACTL_END;
+
+    CEEInfo::getCallInfo(pResolvedToken, pConstrainedResolvedToken, callerHandle, flags, pResult);
+    pResult->methodFlags |= GetCompiledAttrib(pResult->hMethod);
 }
 
 LPVOID CInterpreterJitInfo::GetCookieForInterpreterCalliSig(CORINFO_SIG_INFO* szMetaSig)

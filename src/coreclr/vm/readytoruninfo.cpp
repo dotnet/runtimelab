@@ -1339,6 +1339,48 @@ void ReadyToRunInfo::RegisterResumptionStub(PCODE stubEntryPoint)
 #endif // HAVE_GCCOVER
 }
 
+// Finds the entry point data of a method in the image
+bool ReadyToRunInfo::FindEntryPointOffset(MethodDesc* pMD, uint* pOffset)
+{
+    STANDARD_VM_CONTRACT;
+
+    // Async variants and unboxing stubs are stored in the instance methods table.
+    if (!pMD->HasClassOrMethodInstantiation() && !pMD->IsAsyncVariantMethod() && !pMD->IsUnboxingStub())
+        return m_methodDefEntryPoints.TryGetAt(RidFromToken(pMD->GetMemberDef()) - 1, pOffset);
+
+    if (m_instMethodEntryPoints.IsNull())
+        return false;
+
+    NativeHashtable::Enumerator lookup = m_instMethodEntryPoints.Lookup(GetVersionResilientMethodHashCode(pMD));
+    NativeParser entryParser;
+    while (lookup.GetNext(entryParser))
+    {
+        PCCOR_SIGNATURE pBlob = (PCCOR_SIGNATURE)entryParser.GetBlob();
+        SigPointer sig(pBlob);
+        if (SigMatchesMethodDesc(pMD, sig, m_pModule))
+        {
+            // Get the updated SigPointer location, so we can calculate the size of the blob,
+            // in order to skip the blob and find the entry point data.
+            *pOffset = entryParser.GetOffset() + (uint)(sig.GetPtr() - pBlob);
+            return true;
+        }
+    }
+    return false;
+}
+
+#ifdef FEATURE_INTERPRETER
+// Returns whether the image has code for a method. The code can still be rejected when the method is called for the
+// first time, for example because it needs an instruction set that the processor doesn't have.
+bool ReadyToRunInfo::HasEntryPoint(MethodDesc* pMD)
+{
+    STANDARD_VM_CONTRACT;
+
+    uint offset;
+    return (RidFromToken(pMD->GetMemberDef()) != 0) && !ReadyToRunCodeDisabled() && !pMD->IsReturnDroppingThunk() &&
+           !pMD->IsCovariantForwardingThunk() && FindEntryPointOffset(pMD, &offset);
+}
+#endif // FEATURE_INTERPRETER
+
 PCODE ReadyToRunInfo::GetEntryPoint(MethodDesc * pMD, PrepareCodeConfig* pConfig, BOOL fFixups)
 {
     STANDARD_VM_CONTRACT;
@@ -1373,35 +1415,8 @@ PCODE ReadyToRunInfo::GetEntryPoint(MethodDesc * pMD, PrepareCodeConfig* pConfig
     ETW::MethodLog::GetR2RGetEntryPointStart(pMD);
 
     uint offset;
-    // Async variants and unboxing stubs are stored in the instance methods table.
-    if (pMD->HasClassOrMethodInstantiation()
-        || pMD->IsAsyncVariantMethod()
-        || pMD->IsUnboxingStub())
-    {
+    if (!FindEntryPointOffset(pMD, &offset))
         offset = (uint)-1;
-        if (!m_instMethodEntryPoints.IsNull())
-        {
-            NativeHashtable::Enumerator lookup = m_instMethodEntryPoints.Lookup(GetVersionResilientMethodHashCode(pMD));
-            NativeParser entryParser;
-            while (lookup.GetNext(entryParser))
-            {
-                PCCOR_SIGNATURE pBlob = (PCCOR_SIGNATURE)entryParser.GetBlob();
-                SigPointer sig(pBlob);
-                if (SigMatchesMethodDesc(pMD, sig, m_pModule))
-                {
-                    // Get the updated SigPointer location, so we can calculate the size of the blob,
-                    // in order to skip the blob and find the entry point data.
-                    offset = entryParser.GetOffset() + (uint)(sig.GetPtr() - pBlob);
-                    break;
-                }
-            }
-        }
-    }
-    else
-    {
-        if (!m_methodDefEntryPoints.TryGetAt(rid - 1, &offset))
-            offset = (uint)-1;
-    }
 
 #ifdef FEATURE_READYTORUN_AUXILIARY_MODULES
     if (offset == (uint)-1 && m_pAuxiliaryModuleMetadata != nullptr &&

@@ -308,6 +308,9 @@ public:
     void RegisterResumptionStub(PCODE stubEntryPoint);
 
     PCODE GetEntryPoint(MethodDesc * pMD, PrepareCodeConfig* pConfig, BOOL fFixups);
+#ifdef FEATURE_INTERPRETER
+    bool HasEntryPoint(MethodDesc* pMD);
+#endif // FEATURE_INTERPRETER
 
     PTR_MethodDesc GetMethodDescForEntryPoint(PCODE entryPoint);
     bool GetPgoInstrumentationData(MethodDesc * pMD, BYTE** pAllocatedMemory, ICorJitInfo::PgoInstrumentationSchema**ppSchema, UINT *pcSchema, BYTE** pInstrumentationData);
@@ -512,6 +515,8 @@ public:
 
     BOOL IsImageVersionAtLeast(int majorVersion, int minorVersion);
 private:
+    bool FindEntryPointOffset(MethodDesc* pMD, uint* pOffset);
+
     BOOL GetTypeNameFromToken(IMDInternalImport * pImport, mdToken mdType, LPCUTF8 * ppszName, LPCUTF8 * ppszNameSpace);
     BOOL GetEnclosingToken(IMDInternalImport * pImport, ModuleBase *pModule1, mdToken mdType, mdToken * pEnclosingToken);
     BOOL CompareTypeNameOfTokens(mdToken mdToken1, IMDInternalImport * pImport1, ModuleBase *pModule1, mdToken mdToken2, IMDInternalImport * pImport2, ModuleBase *pModule2);
