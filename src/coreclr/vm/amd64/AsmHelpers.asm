@@ -422,6 +422,8 @@ NoManagedThreadOrCallStub:
         RESTORE_FLOAT_ARGUMENT_REGISTERS __PWTB_FloatArgumentRegisters
 
 HaveInterpThreadContext:
+        ; Keep the InterpThreadContext for ExecuteInterpretedMethod
+        mov             r12, rax
         mov             r10, qword ptr [rax + OFFSETOF__InterpThreadContext__pStackPointer]
         ; Load the InterpMethod pointer from the IR bytecode
         mov             rax, qword ptr [rbx]
@@ -445,6 +447,7 @@ END_PROLOGUE
         mov             rcx, rax ; pTransitionBlock*
         mov             rdx, rbx ; the IR bytecode pointer
         xor             r8, r8
+        mov             r9, r12 ; InterpThreadContext*
         call            ExecuteInterpretedMethod
         add             rsp, 028h
         ret
@@ -456,6 +459,7 @@ END_PROLOGUE
         mov             rcx, rax ; pTransitionBlock*
         mov             rdx, rbx ; the IR bytecode pointer
         xor             r8, r8
+        mov             r9, r12 ; InterpThreadContext*
         call            ExecuteInterpretedMethod
         mov             rax, qword ptr [rax]
         add             rsp, 028h
@@ -468,6 +472,7 @@ END_PROLOGUE
         mov             rcx, rax ; pTransitionBlock*
         mov             rdx, rbx ; the IR bytecode pointer
         xor             r8, r8
+        mov             r9, r12 ; InterpThreadContext*
         call            ExecuteInterpretedMethod
         movsd           xmm0, real8 ptr [rax]
         add             rsp, 028h
@@ -481,6 +486,7 @@ END_PROLOGUE
         mov             rdx, rbx ; the IR bytecode pointer
         ; Load the return buffer address from the original rcx argument register
         mov             r8, qword ptr [rsp + 028h + 8 + __InterpreterStubArgumentRegistersOffset]
+        mov             r9, r12 ; InterpThreadContext*
         call            ExecuteInterpretedMethod
         add             rsp, 028h
         ret
@@ -493,6 +499,7 @@ END_PROLOGUE
         mov             rdx, rbx ; the IR bytecode pointer
         ; Load the return buffer address from the original rxx argument register
         mov             r8, qword ptr [rsp + 028h + 8 + __InterpreterStubArgumentRegistersOffset + 8];
+        mov             r9, r12 ; InterpThreadContext*
         call            ExecuteInterpretedMethod
         add             rsp, 028h
         ret
@@ -742,13 +749,17 @@ LEAF_ENTRY Load_Stack, _TEXT
         push rsi
         push rcx
         mov edi, dword ptr [r11 + 8]  ; SP offset
-        mov ecx, dword ptr [r11 + 12] ; number of stack slots
+        mov ecx, dword ptr [r11 + 12] ; size of the stack slots in bytes
         add edi, 20h ; the 3 pushes above plus return address
         add rdi, rsp
-        mov rsi, r10
-        shr rcx, 3
-        rep movsq
-        mov r10, rsi
+        ; There are usually only a few slots, rep movsq is slower for them
+Load_Stack_Loop:
+        mov rsi, [r10]
+        mov [rdi], rsi
+        add r10, 8
+        add rdi, 8
+        sub ecx, 8
+        jg Load_Stack_Loop
         pop rcx
         pop rsi
         pop rdi

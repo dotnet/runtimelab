@@ -604,6 +604,7 @@ LOCAL_LABEL(HaveInterpThreadContext):
     cbz x9, LOCAL_LABEL(NoManagedThreadOrCallStub)
     mov x23, x9 // Save CallStubHeader* for later use
     add x10, x9, #OFFSETOF__CallStubHeader__Routines
+    mov x20, x11 // Keep the InterpThreadContext for ExecuteInterpretedMethod
     ldr x9, [x11, #OFFSETOF__InterpThreadContext__pStackPointer]
 #ifdef TARGET_APPLE
     // Swift error slot for reverse P/Invoke. Store_SwiftError assigns the SwiftError*
@@ -658,6 +659,7 @@ NESTED_ENTRY InterpreterStubRetVoid, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     EPILOG_RESTORE_REG_PAIR_INDEXED   fp, lr,   16
     EPILOG_RETURN
@@ -669,6 +671,7 @@ NESTED_ENTRY InterpreterStubRetI8, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldr x0, [x0]
     EPILOG_RESTORE_REG_PAIR_INDEXED   fp, lr,   16
@@ -681,6 +684,7 @@ NESTED_ENTRY InterpreterStubRetDouble, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldr d0, [x0]
     EPILOG_RESTORE_REG_PAIR_INDEXED   fp, lr,   16
@@ -694,6 +698,7 @@ NESTED_ENTRY InterpreterStubRetBuff, _TEXT, NoHandler
     mov x1, x19 // the IR bytecode pointer
     // Load the return buffer address
     mov x2, x8
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     EPILOG_RESTORE_REG_PAIR_INDEXED   fp, lr,   16
     EPILOG_RETURN
@@ -705,6 +710,7 @@ NESTED_ENTRY InterpreterStubRet2I8, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldr x1, [x0, #8]
     ldr x0, [x0]
@@ -718,6 +724,7 @@ NESTED_ENTRY InterpreterStubRet2Double, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldp d0, d1, [x0]
     EPILOG_RESTORE_REG_PAIR_INDEXED   fp, lr,   16
@@ -730,6 +737,7 @@ NESTED_ENTRY InterpreterStubRet3Double, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldp d0, d1, [x0]
     ldr d2, [x0, #16]
@@ -743,6 +751,7 @@ NESTED_ENTRY InterpreterStubRet4Double, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldp d0, d1, [x0]
     ldp d2, d3, [x0, #16]
@@ -756,6 +765,7 @@ NESTED_ENTRY InterpreterStubRetFloat, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldr s0, [x0]
     EPILOG_RESTORE_REG_PAIR_INDEXED   fp, lr,   16
@@ -768,6 +778,7 @@ NESTED_ENTRY InterpreterStubRet2Float, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldp s0, s1, [x0]
     EPILOG_RESTORE_REG_PAIR_INDEXED   fp, lr,   16
@@ -780,6 +791,7 @@ NESTED_ENTRY InterpreterStubRet3Float, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldp s0, s1, [x0]
     ldr s2, [x0, #8]
@@ -793,6 +805,7 @@ NESTED_ENTRY InterpreterStubRet4Float, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldp s0, s1, [x0]
     ldp s2, s3, [x0, #8]
@@ -806,6 +819,7 @@ NESTED_ENTRY InterpreterStubRetVector64, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldr d0, [x0]
     EPILOG_RESTORE_REG_PAIR_INDEXED   fp, lr,   16
@@ -818,6 +832,7 @@ NESTED_ENTRY InterpreterStubRet2Vector64, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldr d0, [x0], #8
     ldr d1, [x0]
@@ -831,6 +846,7 @@ NESTED_ENTRY InterpreterStubRet3Vector64, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldr d0, [x0], #8
     ldr d1, [x0], #8
@@ -845,6 +861,7 @@ NESTED_ENTRY InterpreterStubRet4Vector64, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldr d0, [x0], #8
     ldr d1, [x0], #8
@@ -860,6 +877,7 @@ NESTED_ENTRY InterpreterStubRetVector128, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldr q0, [x0]
     EPILOG_RESTORE_REG_PAIR_INDEXED   fp, lr,   16
@@ -872,6 +890,7 @@ NESTED_ENTRY InterpreterStubRet2Vector128, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldr q0, [x0], #16
     ldr q1, [x0]
@@ -885,6 +904,7 @@ NESTED_ENTRY InterpreterStubRet3Vector128, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldr q0, [x0], #16
     ldr q1, [x0], #16
@@ -899,6 +919,7 @@ NESTED_ENTRY InterpreterStubRet4Vector128, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     ldr q0, [x0], #16
     ldr q1, [x0], #16
@@ -917,6 +938,7 @@ NESTED_ENTRY SwiftReverseReturnLoweredHandler, _TEXT, NoHandler
     add x0, sp, #__PWTB_TransitionBlock + 16
     mov x1, x19 // the IR bytecode pointer
     mov x2, xzr
+    mov x3, x20 // InterpThreadContext*
     bl C_FUNC(ExecuteInterpretedMethod)
     mov x9, x0 // x0 is pointer to result struct on interpreter stack
     ldr x10, [sp, #24] // restore x10

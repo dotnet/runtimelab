@@ -660,6 +660,7 @@ OPDEF(INTOP_J_HELPER_2, "j.helper.2", 5, 0, 0, InterpOpInt)
 OPDEF(INTOP_J_HELPER_3, "j.helper.3", 6, 0, 0, InterpOpInt)
 OPDEF(INTOP_J_HELPER_4, "j.helper.4", 7, 0, 0, InterpOpInt)
 OPDEF(INTOP_J_HELPER_5, "j.helper.5", 8, 0, 0, InterpOpInt)
+OPDEF(INTOP_J_RET_4, "j.ret.4", 2, 0, 0, InterpOpNoArgs)
 
 // All instructions after this point are IROPS, instructions that are not emitted/executed
 OPDEF(INTOP_NOP, "nop", 1, 0, 0, InterpOpNoArgs)

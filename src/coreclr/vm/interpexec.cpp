@@ -2139,6 +2139,8 @@ void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFr
     static_assert(sizeof(s_dispatchTable) / sizeof(s_dispatchTable[0]) == INTOP_LAST, "Dispatch table size mismatch");
 #endif // USE_COMPUTED_GOTO
 
+    MAKE_CURRENT_THREAD_AVAILABLE_EX(pThreadContext->pThread);
+
     TADDR resumeSP = 0;
     TADDR resumeIP = 0;
 
@@ -2306,6 +2308,11 @@ SWITCH_OPCODE:
                 INTOP_CASE(INTOP_RET)
                     // Return stack slot sized value
                     *(int64_t*)pFrame->pRetVal = LOCAL_VAR(ip[1], int64_t);
+                    INTOP_EXIT_FRAME_NO_LOCALLOC;
+                INTOP_CASE(INTOP_J_RET_4)
+                    // Like INTOP_RET. The value was often just written: reading 8 bytes of which only 4 are still on the
+                    // way to the cache makes the CPU wait for the write.
+                    *(int64_t*)pFrame->pRetVal = LOCAL_VAR(ip[1], uint32_t);
                     INTOP_EXIT_FRAME_NO_LOCALLOC;
                 INTOP_CASE(INTOP_RET_I1)
                     // Return int8 value
@@ -5757,6 +5764,8 @@ void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFr
         MODE_COOPERATIVE;
     }
     CONTRACTL_END;
+
+    MAKE_CURRENT_THREAD_AVAILABLE_EX(pThreadContext->pThread);
 
     TADDR resumeSP = 0;
     TADDR resumeIP = 0;

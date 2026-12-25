@@ -2658,7 +2658,14 @@ void InterpCodeGen::EmitReturn(GenTree* node)
             EmitReturnStruct(src, comp->info.compCompHnd->getClassSize(comp->info.compMethodInfo->args.retTypeClass));
             break;
         default:
-            Emit(comp->compLocallocUsed ? INTOP_RET_LOCALLOC : INTOP_RET, src);
+            if (comp->compLocallocUsed)
+            {
+                Emit(INTOP_RET_LOCALLOC, src);
+            }
+            else
+            {
+                Emit((genTypeSize(comp->info.compRetType) == 4) ? INTOP_J_RET_4 : INTOP_RET, src);
+            }
             break;
     }
 }

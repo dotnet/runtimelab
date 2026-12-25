@@ -364,6 +364,8 @@ LOCAL_LABEL(NoManagedThreadOrCallStub):
         call            C_FUNC(GetInterpThreadContextWithPossiblyMissingThreadOrCallStub)
 
 LOCAL_LABEL(HaveInterpThreadContext):
+        // Keep the InterpThreadContext for ExecuteInterpretedMethod
+        mov             r12, rax
         mov             r10, qword ptr [rax + OFFSETOF__InterpThreadContext__pStackPointer]
         // Load the InterpMethod pointer from the IR bytecode
         mov             rax, qword ptr [rbx]
@@ -402,6 +404,7 @@ NESTED_ENTRY InterpreterStubRetVoid, _TEXT, NoHandler
 END_PROLOGUE
         mov             rdi, rax // pTransitionBlock*
         mov             rsi, rbx // the IR bytecode pointer
+        mov             rcx, r12 // InterpThreadContext*
         xor             rdx, rdx
         call            C_FUNC(ExecuteInterpretedMethod)
         pop_register    rcx
@@ -413,6 +416,7 @@ NESTED_ENTRY InterpreterStubRetI8, _TEXT, NoHandler
 END_PROLOGUE
         mov             rdi, rax // pTransitionBlock*
         mov             rsi, rbx // the IR bytecode pointer
+        mov             rcx, r12 // InterpThreadContext*
         xor             rdx, rdx
         call            C_FUNC(ExecuteInterpretedMethod)
         mov             rax, qword ptr [rax]
@@ -425,6 +429,7 @@ NESTED_ENTRY InterpreterStubRetDouble, _TEXT, NoHandler
 END_PROLOGUE
         mov             rdi, rax // pTransitionBlock*
         mov             rsi, rbx // the IR bytecode pointer
+        mov             rcx, r12 // InterpThreadContext*
         xor             rdx, rdx
         call            C_FUNC(ExecuteInterpretedMethod)
         movsd           xmm0, real8 ptr [rax]
@@ -437,6 +442,7 @@ NESTED_ENTRY InterpreterStubRetI8I8, _TEXT, NoHandler
 END_PROLOGUE
         mov             rdi, rax // pTransitionBlock*
         mov             rsi, rbx // the IR bytecode pointer
+        mov             rcx, r12 // InterpThreadContext*
         xor             rdx, rdx
         call            C_FUNC(ExecuteInterpretedMethod)
         mov             rdx, qword ptr [rax + 8]
@@ -450,6 +456,7 @@ NESTED_ENTRY InterpreterStubRetDoubleDouble, _TEXT, NoHandler
 END_PROLOGUE
         mov             rdi, rax // pTransitionBlock*
         mov             rsi, rbx // the IR bytecode pointer
+        mov             rcx, r12 // InterpThreadContext*
         xor             rdx, rdx
         call            C_FUNC(ExecuteInterpretedMethod)
         movsd           xmm0, real8 ptr [rax]
@@ -463,6 +470,7 @@ NESTED_ENTRY InterpreterStubRetI8Double, _TEXT, NoHandler
 END_PROLOGUE
         mov             rdi, rax // pTransitionBlock*
         mov             rsi, rbx // the IR bytecode pointer
+        mov             rcx, r12 // InterpThreadContext*
         xor             rdx, rdx
         call            C_FUNC(ExecuteInterpretedMethod)
         movsd           xmm0, real8 ptr [rax + 8]
@@ -476,6 +484,7 @@ NESTED_ENTRY InterpreterStubRetDoubleI8, _TEXT, NoHandler
 END_PROLOGUE
         mov             rdi, rax // pTransitionBlock*
         mov             rsi, rbx // the IR bytecode pointer
+        mov             rcx, r12 // InterpThreadContext*
         xor             rdx, rdx
         call            C_FUNC(ExecuteInterpretedMethod)
         movsd           xmm0, real8 ptr [rax]
@@ -489,6 +498,7 @@ NESTED_ENTRY InterpreterStubRetBuffRDI, _TEXT, NoHandler
 END_PROLOGUE
         mov             rdi, rax // pTransitionBlock*
         mov             rsi, rbx // the IR bytecode pointer
+        mov             rcx, r12 // InterpThreadContext*
         // Load the return buffer address
         // The 8 + 8 is for the push and the return address slot
         mov             rdx, qword ptr [rsp + 8 + 8 + __InterpreterStubArgumentRegistersOffset]
@@ -503,6 +513,7 @@ NESTED_ENTRY InterpreterStubRetBuffRSI, _TEXT, NoHandler
 END_PROLOGUE
         mov             rdi, rax // pTransitionBlock*
         mov             rsi, rbx // the IR bytecode pointer
+        mov             rcx, r12 // InterpThreadContext*
         // Load the return buffer address
         // The 8 + 8 is for the push and the return address slot
         mov             rdx, qword ptr [rsp + 8 + 8 + __InterpreterStubArgumentRegistersOffset + 8]
@@ -1088,13 +1099,17 @@ LEAF_ENTRY Load_Stack, _TEXT
         push rsi
         push rcx
         mov edi, dword ptr [r11 + 8]  // SP offset
-        mov ecx, dword ptr [r11 + 12] // number of stack slots
+        mov ecx, dword ptr [r11 + 12] // size of the stack slots in bytes
         add edi, 0x20 // the 3 pushes above plus return address
         add rdi, rsp
-        mov rsi, r10
-        shr rcx, 3
-        rep movsq
-        mov r10, rsi
+        // There are usually only a few slots, rep movsq is slower for them
+LOCAL_LABEL(Load_Stack_Loop):
+        mov rsi, [r10]
+        mov [rdi], rsi
+        add r10, 8
+        add rdi, 8
+        sub ecx, 8
+        jg LOCAL_LABEL(Load_Stack_Loop)
         pop rcx
         pop rsi
         pop rdi
