@@ -182,6 +182,10 @@ int32_t InterpEncodeOpcode(InterpOpcode opcode);
 // Encodes the opcodes of bytecode that is about to be published
 void InterpEncodeOpcodes(InterpByteCodeStart* pCode);
 
+// Undoes the combination of instructions in published bytecode, so that every instruction can have a breakpoint. Other
+// threads can run the method meanwhile. Has to be called before the method has a breakpoint, and not on two threads at once.
+void InterpSeparateInstructions(InterpByteCodeStart* pCode);
+
 void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFrame *pFrame, InterpThreadContext *pThreadContext, ExceptionClauseArgs *pExceptionClauseArgs = NULL);
 EXTERN_C FCDECL2(ContinuationObject*, AsyncHelpers_ResumeInterpreterContinuation, ContinuationObject* cont, uint8_t* resultStorage);
 

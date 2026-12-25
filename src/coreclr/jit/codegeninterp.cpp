@@ -3312,8 +3312,8 @@ void InterpCodeGen::EmitNode(int32_t index)
 
         case GT_STOREIND:
         {
-            GenTreeStoreInd* store   = node->AsStoreInd();
-            int32_t          src     = UseAs(store->TypeGet(), store->Data());
+            GenTreeStoreInd* store = node->AsStoreInd();
+            int32_t          src   = UseAs(store->TypeGet(), store->Data());
             if (store->Addr()->OperIs(GT_INDEX_ADDR) && Info(store->Addr()).contained)
             {
                 GenTreeIndexAddr* addr  = store->Addr()->AsIndexAddr();
@@ -3322,7 +3322,7 @@ void InterpCodeGen::EmitNode(int32_t index)
                 Emit(ElementOp(store), array, index, src);
                 break;
             }
-            bool             barrier = store->TypeIs(TYP_REF) &&
+            bool barrier = store->TypeIs(TYP_REF) &&
                            (m_compiler->codeGen->gcInfo.gcIsWriteBarrierCandidate(store) != GCInfo::WBF_NoBarrier);
             EmitStore(store->TypeGet(), GetAddr(store->Addr()), src, barrier);
             break;
@@ -4893,6 +4893,223 @@ void InterpCodeGen::PatchBranches()
     }
 }
 
+static constexpr struct
+{
+    uint8_t length;
+    bool    hasResult;
+} s_instrInfo[] = {
+#define OPDEF(name, str, len, dvars, svars, argType) {(len), (dvars) == 1},
+#include "intops.def"
+#undef OPDEF
+};
+
+// An opcode that does the work of two instructions
+struct InterpCombination
+{
+    uint16_t opcode;
+    uint16_t first;
+    uint16_t second;
+    uint8_t  link;
+};
+
+static constexpr InterpCombination s_combinations[] = {
+#define INTERP_COMBINATION(length, first, link, second)                                                                \
+    {INTOP_C_##first##_##link##_##second, INTOP_##first, INTOP_##second, INTERP_LINK_##link},
+#include "interpcombinations.def"
+#undef INTERP_COMBINATION
+};
+
+// For each opcode, the position of the first combination in s_combinations that starts with it or with a later opcode
+struct InterpCombinationIndex
+{
+    uint16_t first[INTOP_LAST + 1];
+
+    constexpr InterpCombinationIndex()
+        : first()
+    {
+        size_t combination = 0;
+        for (int op = 0; op <= INTOP_LAST; op++)
+        {
+            while ((combination < ArrLen(s_combinations)) && (s_combinations[combination].first < op))
+            {
+                combination++;
+            }
+            first[op] = (uint16_t)combination;
+        }
+    }
+};
+static constexpr InterpCombinationIndex s_combinationIndex;
+
+//------------------------------------------------------------------------
+// CombineInstructions: Replace opcodes with ones that also do the work of the next instruction.
+//
+// Notes:
+//    Only the first opcode of a pair changes, see interpexecinstructions.h. The second instruction stays valid, so it
+//    can be in the next block: a jump to that block runs it alone.
+//
+//    A combination that does not store the result of an instruction needs a temp that only the next instruction reads.
+//    Temps are not used across blocks.
+//
+void InterpCodeGen::CombineInstructions()
+{
+    assert(m_final);
+
+    struct Instr
+    {
+        int32_t      start;
+        InterpOpcode opcode; // the new one
+        int32_t      gain;   // of the best pairs from here on
+        bool         startsBlock;
+        bool         onlyNextUsesResult;
+    };
+    CompAllocator         alloc = m_compiler->getAllocator(CMK_Codegen);
+    jitstd::vector<Instr> instrs(alloc);
+    const int32_t* const  code     = m_code.data();
+    const int32_t         codeSize = (int32_t)m_code.size();
+    const BasicBlock*     block    = m_compiler->fgFirstBB;
+    for (int32_t start = 0; start < codeSize;)
+    {
+        while ((block != nullptr) && (m_blockOffset[block->bbNum] < start))
+        {
+            block = block->Next();
+        }
+        Instr instr;
+        instr.start              = start;
+        instr.opcode             = (InterpOpcode)code[start];
+        instr.gain               = 0;
+        instr.startsBlock        = (block != nullptr) && (m_blockOffset[block->bbNum] == start);
+        instr.onlyNextUsesResult = false;
+        instrs.push_back(instr);
+        start += (instr.opcode == INTOP_SWITCH) ? 3 + code[start + 2] : s_instrInfo[instr.opcode].length;
+    }
+
+    const int32_t tempCount = (m_localsEnd - m_tempBase[0]) / 8;
+    bool* const   isLive    = new (alloc) bool[tempCount + 1];
+    memset(isLive, 0, tempCount * sizeof(bool));
+    auto tempIndex = [=](int32_t operand) {
+        return ((operand >= m_tempBase[0]) && (operand < m_localsEnd)) ? (operand - m_tempBase[0]) / 8 : -1;
+    };
+    auto resultTemp = [=](const Instr& instr) {
+        return s_instrInfo[code[instr.start]].hasResult ? tempIndex(code[instr.start + 1]) : -1;
+    };
+
+    // The number of slots that an operand can have
+    auto readSlotCount = [=](int32_t opcode) {
+        switch (opcode)
+        {
+            case INTOP_J_STIND_I4_X2:
+            case INTOP_J_STIND_12:
+            case INTOP_J_STIND_16:
+            case INTOP_J_MOV_12:
+            case INTOP_J_MOV_16:
+                return 2;
+            case INTOP_J_STIND_I4_X3:
+            case INTOP_J_MOV_24:
+                return 3;
+            case INTOP_J_STIND_I4_X4:
+            case INTOP_J_MOV_32:
+                return 4;
+            case INTOP_MOV_VT:
+            case INTOP_STIND_VT:
+            case INTOP_STIND_VT_NOREF:
+            case INTOP_STELEM_VT:
+            case INTOP_STELEM_VT_NOREF:
+            case INTOP_RET_VT:
+            case INTOP_RET_VT_LOCALLOC:
+                return tempCount;
+            default:
+                return 1;
+        }
+    };
+
+    // The gain is the estimated number of machine instructions
+    constexpr int32_t DispatchGain = 3;
+    constexpr int32_t AccessGain   = 2;
+
+    for (int32_t i = (int32_t)instrs.size() - 1; i >= 0; i--)
+    {
+        Instr&        instr  = instrs[i];
+        const int32_t opcode = code[instr.start];
+        const int32_t end    = (i + 1 < (int32_t)instrs.size()) ? instrs[i + 1].start : codeSize;
+        const int32_t result = resultTemp(instr);
+
+        // An immediate operand can look like the offset of a temp. That only prevents a combination.
+        const int32_t firstOperand = instr.start + (s_instrInfo[opcode].hasResult ? 2 : 1);
+        if ((i > 0) && !instr.startsBlock)
+        {
+            const int32_t previousResult = resultTemp(instrs[i - 1]);
+            if ((previousResult >= 0) && (!isLive[previousResult] || (previousResult == result)))
+            {
+                int uses = 0;
+                for (int32_t operand = firstOperand; operand < end; operand++)
+                {
+                    uses += (tempIndex(code[operand]) == previousResult) ? 1 : 0;
+                }
+                instrs[i - 1].onlyNextUsesResult = (uses == 1);
+            }
+        }
+        if (result >= 0)
+        {
+            isLive[result] = false;
+        }
+        for (int32_t operand = firstOperand; operand < end; operand++)
+        {
+            const int32_t temp = tempIndex(code[operand]);
+            if (temp >= 0)
+            {
+                const int32_t liveEnd = min(temp + readSlotCount(opcode), tempCount);
+                for (int32_t live = temp; live < liveEnd; live++)
+                {
+                    isLive[live] = true;
+                }
+            }
+        }
+
+        auto gainFrom = [&](int32_t index) {
+            return (index < (int32_t)instrs.size()) ? instrs[index].gain : 0;
+        };
+        instr.gain = gainFrom(i + 1);
+        if (i + 1 == (int32_t)instrs.size())
+        {
+            continue;
+        }
+
+        const int32_t next = instrs[i + 1].start;
+        for (unsigned n = s_combinationIndex.first[opcode]; n < s_combinationIndex.first[opcode + 1]; n++)
+        {
+            const InterpCombination& combination = s_combinations[n];
+            if (code[next] != combination.second)
+            {
+                continue;
+            }
+
+            int32_t gain = DispatchGain + gainFrom(i + 2);
+            if (combination.link != INTERP_LINK_N)
+            {
+                assert(s_instrInfo[opcode].hasResult);
+                const bool keep = (combination.link & INTERP_LINK_KEEP) != 0;
+                if ((code[instr.start + 1] != code[next + (combination.link & INTERP_LINK_OPERAND_MASK)]) ||
+                    (!keep && !instr.onlyNextUsesResult))
+                {
+                    continue;
+                }
+                gain += keep ? AccessGain : 2 * AccessGain;
+            }
+            if (gain > instr.gain)
+            {
+                instr.gain   = gain;
+                instr.opcode = (InterpOpcode)combination.opcode;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < instrs.size(); i++)
+    {
+        m_hasCombinedInstructions |= (m_code[instrs[i].start] != (int32_t)instrs[i].opcode);
+        m_code[instrs[i].start] = (int32_t)instrs[i].opcode;
+    }
+}
+
 //------------------------------------------------------------------------
 // BuildOutput: Package the bytecode into the interpreter method-data format:
 // header, bytecode, InterpMethod, data items.
@@ -4928,12 +5145,13 @@ void InterpCodeGen::BuildOutput(void** methodCodePtr, uint32_t* methodCodeSize)
         memcpy(base + dataItemsOffset, m_dataItems.data(), m_dataItems.size() * sizeof(void*));
     }
 
-    new (base + interpMethodOffset)
+    InterpMethod* const method = new (base + interpMethodOffset)
         InterpMethod(comp->info.compMethodHnd, m_argsSize, allocaSize, (void**)(exec + dataItemsOffset),
                      /* initLocals */ comp->info.compInitMem, /* unmanagedCallersOnly */ false,
                      /* publishSecretStubParam */ false, /* isOptimized */ true, (int32_t)m_code.size(),
                      /* tierCounter */ 0);
-    *(InterpMethod**)base = (InterpMethod*)(exec + interpMethodOffset);
+    method->hasCombinedInstructions = m_hasCombinedInstructions;
+    *(InterpMethod**)base           = (InterpMethod*)(exec + interpMethodOffset);
 
     *methodCodePtr  = codeChunk.block;
     *methodCodeSize = totalSize;
@@ -5211,6 +5429,10 @@ void InterpCodeGen::CompileMethod(void** methodCodePtr, uint32_t* methodCodeSize
     }
     Layout();
     EmitAll();
+    if (comp->opts.OptimizationEnabled() INDEBUG(&&(JitConfig.JitInterpCombine() != 0)))
+    {
+        CombineInstructions();
+    }
 
 #ifdef DEBUG
     if (comp->verbose || comp->opts.disAsm)

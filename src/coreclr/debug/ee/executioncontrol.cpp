@@ -40,6 +40,9 @@ bool InterpreterExecutionControl::ApplyPatch(DebuggerControllerPatch* patch)
     LOG((LF_CORDB, LL_INFO10000, "InterpreterEC::ApplyPatch %p at bytecode addr %p\n",
         patch, patch->address));
 
+    // The patch can be in the middle of combined instructions
+    InterpSeparateInstructions(dac_cast<PTR_InterpByteCodeStart>(EECodeInfo((PCODE)patch->address).GetStartAddress()));
+
     // Check if there is already a breakpoint patch at this address
     uint32_t currentOpcode = *(uint32_t*)patch->address;
     if (InterpGetOpcode(currentOpcode) == INTOP_BREAKPOINT)

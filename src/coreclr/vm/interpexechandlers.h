@@ -226,8 +226,4 @@ static NOINLINE HANDLER_FUNCTION PollThread(HANDLER_PARAMETERS)
     JUMP_TO_HANDLER((Handler*)(firstHandler + ((uint32_t)words1 >> INTERP_OPCODE_BITS)));
 }
 
-// INTOP_CASE starts with the end of the previous function
-static void BeforeFirstHandler()
-{
-
 #endif // _INTERPEXECHANDLERS_H_

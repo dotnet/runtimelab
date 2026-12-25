@@ -147,7 +147,8 @@ class InterpCodeGen
     };
 
     Compiler* m_compiler;
-    bool      m_final = false; // second pass
+    bool      m_final                   = false; // second pass
+    bool      m_hasCombinedInstructions = false;
 
     // Frame layout
     int32_t*     m_lclOffset = nullptr;
@@ -296,6 +297,7 @@ class InterpCodeGen
     void     Layout();
     void     EmitAll();
     void     PatchBranches();
+    void     CombineInstructions();
     void     BuildOutput(void** methodCodePtr, uint32_t* methodCodeSize);
     void     BuildEHInfo();
     void     AddILMapping(IPmappingDscKind kind, const DebugInfo& di);

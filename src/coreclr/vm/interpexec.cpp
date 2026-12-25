@@ -1301,16 +1301,13 @@ template <typename THelper> static THelper GetPossiblyIndirectHelper(const Inter
 }
 
 // Floating-point to integer conversions saturate at the destination type's range. NaN maps to 0.
-template <typename TResult, typename TIntermediate, typename TSource> static void ConvFpHelper(int8_t *stack, const int32_t *ip)
+template <typename TResult, typename TIntermediate> static FORCEINLINE TResult ConvertFloatingPoint(double src)
 {
-    static_assert(!std::numeric_limits<TSource>::is_integer, "ConvFpHelper is only for use on floats and doubles");
     static_assert(sizeof(TIntermediate) >= sizeof(TResult), "Intermediate type must not be smaller than result type");
-    static_assert(std::numeric_limits<TResult>::is_integer, "ConvFpHelper is only for use on floats and doubles to be converted to integers");
+    static_assert(std::numeric_limits<TResult>::is_integer, "ConvertFloatingPoint is only for conversions to integers");
 
-    // First, promote the source value to double. The bounds are derived from TResult so that
-    // out-of-range values saturate at the destination type's range.
-    double src = LOCAL_VAR(ip[2], TSource),
-        minValue = (double)std::numeric_limits<TResult>::lowest(),
+    // The bounds are derived from TResult so that out-of-range values saturate at the destination type's range.
+    double minValue = (double)std::numeric_limits<TResult>::lowest(),
         maxValue = (double)std::numeric_limits<TResult>::max();
 
     // (src != src) checks for NaN, then we check whether the min and max values (as represented by their closest double)
@@ -1327,6 +1324,14 @@ template <typename TResult, typename TIntermediate, typename TSource> static voi
         result = std::numeric_limits<TResult>::lowest();
     else
         result = (TResult)(TIntermediate)src;
+    return result;
+}
+
+template <typename TResult, typename TIntermediate, typename TSource> static void ConvFpHelper(int8_t *stack, const int32_t *ip)
+{
+    static_assert(!std::numeric_limits<TSource>::is_integer, "ConvFpHelper is only for use on floats and doubles");
+
+    TResult result = ConvertFloatingPoint<TResult, TIntermediate>((double)LOCAL_VAR(ip[2], TSource));
 
     // According to spec, for result types smaller than int32, we store them on the stack as int32
     if (sizeof(TResult) >= 4)
@@ -1895,6 +1900,12 @@ static MethodDesc* TryGetUnboxedTarget(MethodDesc* pMD, UnboxedThis* pUnboxedThi
     return pTarget;
 }
 
+static constexpr int s_instructionLengths[] = {
+#define OPDEF(a, b, c, d, e, f) c,
+#include "intops.def"
+#undef OPDEF
+};
+
 #if USE_HANDLER_FUNCTIONS
 static const char* s_firstHandler; // the one with the lowest address
 static int32_t s_opcodeSlots[INTOP_LAST];
@@ -1930,12 +1941,6 @@ void InterpEncodeOpcodes(InterpByteCodeStart* pCode)
     LIMITED_METHOD_CONTRACT;
 
 #if USE_HANDLER_FUNCTIONS || defined(_DEBUG)
-    static const uint8_t s_instructionLengths[] = {
-        #define OPDEF(a,b,c,d,e,f) c,
-        #include "intops.def"
-        #undef OPDEF
-    };
-
     int32_t* ip = const_cast<int32_t*>(pCode->GetByteCodes());
     const int32_t* end = ip + pCode->Method->codeSize;
     while (ip < end)
@@ -1947,6 +1952,50 @@ void InterpEncodeOpcodes(InterpByteCodeStart* pCode)
     }
     _ASSERTE(ip == end);
 #endif // USE_HANDLER_FUNCTIONS || _DEBUG
+}
+
+static InterpOpcode GetFirstInstruction(InterpOpcode opcode)
+{
+    LIMITED_METHOD_CONTRACT;
+
+    switch (opcode)
+    {
+#define INTERP_COMBINATION(length, first, link, second) \
+        case INTOP_C_ ## first ## _ ## link ## _ ## second: \
+            return INTOP_ ## first;
+#include "interpcombinations.def"
+#undef INTERP_COMBINATION
+        default:
+            return opcode;
+    }
+}
+
+void InterpSeparateInstructions(InterpByteCodeStart* pCode)
+{
+    LIMITED_METHOD_CONTRACT;
+
+    if (!pCode->Method->hasCombinedInstructions)
+    {
+        return;
+    }
+
+    // Only the first opcode of a combination differs from the separate instructions, and both ways do the same. So it
+    // doesn't matter which of them a thread sees.
+    int32_t* ip = const_cast<int32_t*>(pCode->GetByteCodes());
+    const int32_t* end = ip + pCode->Method->codeSize;
+    while (ip < end)
+    {
+        InterpOpcode opcode = InterpGetOpcode(*ip);
+        _ASSERTE(opcode != INTOP_BREAKPOINT);
+        InterpOpcode first = GetFirstInstruction(opcode);
+        if (first != opcode)
+        {
+            VolatileStoreWithoutBarrier(ip, InterpEncodeOpcode(first));
+        }
+        ip += (opcode == INTOP_SWITCH) ? 3 + ip[2] : s_instructionLengths[opcode];
+    }
+    _ASSERTE(ip == end);
+    pCode->Method->hasCombinedInstructions = false;
 }
 
 static void AddFrame(InterpreterFrame* pInterpreterFrame, InterpThreadContext* pThreadContext, InterpMethodContextFrame* pLastFrame, InterpMethodContextFrame* pNewFrame)
@@ -2120,7 +2169,14 @@ static const int32_t* StartFirstFrame(InterpreterFrame* pInterpreterFrame, Inter
 
 #if USE_HANDLER_FUNCTIONS
 #include "interpexechandlers.h"
+#include "interpexecinstructions.h"
+
+// INTOP_CASE starts with the end of the previous function
+static void BeforeFirstHandler()
+{
 #else
+#include "interpexecinstructions.h"
+
 void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFrame *pFrame, InterpThreadContext *pThreadContext, ExceptionClauseArgs *pExceptionClauseArgs)
 {
     CONTRACTL
@@ -2269,22 +2325,6 @@ SWITCH_OPCODE:
                     INTOP_NEXT;
                 }
 #endif // !FEATURE_PORTABLE_ENTRYPOINTS
-                INTOP_CASE(INTOP_LDC_I4)
-                    LOCAL_VAR(ip[1], int32_t) = ip[2];
-                    ip += 3;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_LDC_I4_0)
-                    LOCAL_VAR(ip[1], int32_t) = 0;
-                    ip += 2;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_LDC_I8_0)
-                    LOCAL_VAR(ip[1], int64_t) = 0;
-                    ip += 2;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_LDC_I8)
-                    LOCAL_VAR(ip[1], int64_t) = (int64_t)(uint32_t)ip[2] + ((int64_t)ip[3] << 32);
-                    ip += 4;
-                    INTOP_NEXT;
                 INTOP_CASE(INTOP_LDC_R4)
                     LOCAL_VAR(ip[1], int32_t) = ip[2];
                     ip += 3;
@@ -2305,15 +2345,6 @@ SWITCH_OPCODE:
                     NULL_CHECK(LOCAL_VAR(ip[1], void*));
                     ip += 2;
                     INTOP_NEXT;
-                INTOP_CASE(INTOP_RET)
-                    // Return stack slot sized value
-                    *(int64_t*)pFrame->pRetVal = LOCAL_VAR(ip[1], int64_t);
-                    INTOP_EXIT_FRAME_NO_LOCALLOC;
-                INTOP_CASE(INTOP_J_RET_4)
-                    // Like INTOP_RET. The value was often just written: reading 8 bytes of which only 4 are still on the
-                    // way to the cache makes the CPU wait for the write.
-                    *(int64_t*)pFrame->pRetVal = LOCAL_VAR(ip[1], uint32_t);
-                    INTOP_EXIT_FRAME_NO_LOCALLOC;
                 INTOP_CASE(INTOP_RET_I1)
                     // Return int8 value
                     *(int64_t*)pFrame->pRetVal = (int8_t)LOCAL_VAR(ip[1], int32_t);
@@ -2333,8 +2364,6 @@ SWITCH_OPCODE:
                 INTOP_CASE(INTOP_RET_VT)
                     memmove(pFrame->pRetVal, LOCAL_VAR_ADDR(ip[1], void), ip[2]);
                     INTOP_EXIT_FRAME_NO_LOCALLOC;
-                INTOP_CASE(INTOP_RET_VOID)
-                    INTOP_EXIT_FRAME_NO_LOCALLOC;
                 INTOP_CASE(INTOP_RET_LOCALLOC)
                     *(int64_t*)pFrame->pRetVal = LOCAL_VAR(ip[1], int64_t);
                     INTOP_EXIT_FRAME;
@@ -2344,31 +2373,11 @@ SWITCH_OPCODE:
                     memmove(pFrame->pRetVal, LOCAL_VAR_ADDR(ip[1], void), ip[2]);
                     INTOP_EXIT_FRAME;
 
-                INTOP_CASE(INTOP_LDLOCA)
-                    LOCAL_VAR(ip[1], void*) = LOCAL_VAR_ADDR(ip[2], void);
-                    ip += 3;
-                    INTOP_NEXT;
                 INTOP_CASE(INTOP_LOAD_FRAMEVAR)
                     _ASSERTE((pExceptionClauseArgs != NULL) && (pExceptionClauseArgs->isFilter));
                     LOCAL_VAR(ip[1], void*) = pExceptionClauseArgs->pFrame->pStack;
                     ip += 2;
                     INTOP_NEXT;
-
-#define MOV(argtype1,argtype2) \
-    LOCAL_VAR(ip [1], argtype1) = LOCAL_VAR(ip [2], argtype2); \
-    ip += 3;
-                // When loading from a local, we might need to sign / zero extend to 4 bytes
-                // which is our minimum "register" size in interp. They are only needed when
-                // the address of the local is taken and we should try to optimize them out
-                // because the local can't be propagated.
-                INTOP_CASE(INTOP_MOV_I4_I1) MOV(int32_t, int8_t); INTOP_NEXT;
-                INTOP_CASE(INTOP_MOV_I4_U1) MOV(int32_t, uint8_t); INTOP_NEXT;
-                INTOP_CASE(INTOP_MOV_I4_I2) MOV(int32_t, int16_t); INTOP_NEXT;
-                INTOP_CASE(INTOP_MOV_I4_U2) MOV(int32_t, uint16_t); INTOP_NEXT;
-                // Normal moves between vars
-                INTOP_CASE(INTOP_MOV_4) MOV(int32_t, int32_t); INTOP_NEXT;
-                INTOP_CASE(INTOP_MOV_8) MOV(int64_t, int64_t); INTOP_NEXT;
-#undef MOV
 
                 INTOP_CASE(INTOP_MOV_VT)
                     memmove(LOCAL_VAR_ADDR(ip[1], void), LOCAL_VAR_ADDR(ip[2], void), ip[3]);
@@ -2400,10 +2409,6 @@ SWITCH_OPCODE:
                     LOCAL_VAR(ip[1], float) = (float)LOCAL_VAR(ip[2], uint64_t);
                     ip += 3;
                     INTOP_NEXT;
-                INTOP_CASE(INTOP_CONV_I1_I4)
-                    LOCAL_VAR(ip[1], int32_t) = (int8_t)LOCAL_VAR(ip[2], int32_t);
-                    ip += 3;
-                    INTOP_NEXT;
                 INTOP_CASE(INTOP_CONV_I1_I8)
                     LOCAL_VAR(ip[1], int32_t) = (int8_t)LOCAL_VAR(ip[2], int64_t);
                     ip += 3;
@@ -2414,10 +2419,6 @@ SWITCH_OPCODE:
                     INTOP_NEXT;
                 INTOP_CASE(INTOP_CONV_I1_R8)
                     ConvFpHelper<int8_t, int32_t, double>(stack, ip);
-                    ip += 3;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CONV_U1_I4)
-                    LOCAL_VAR(ip[1], int32_t) = (uint8_t)LOCAL_VAR(ip[2], int32_t);
                     ip += 3;
                     INTOP_NEXT;
                 INTOP_CASE(INTOP_CONV_U1_I8)
@@ -2432,10 +2433,6 @@ SWITCH_OPCODE:
                     ConvFpHelper<uint8_t, int32_t, double>(stack, ip);
                     ip += 3;
                     INTOP_NEXT;
-                INTOP_CASE(INTOP_CONV_I2_I4)
-                    LOCAL_VAR(ip[1], int32_t) = (int16_t)LOCAL_VAR(ip[2], int32_t);
-                    ip += 3;
-                    INTOP_NEXT;
                 INTOP_CASE(INTOP_CONV_I2_I8)
                     LOCAL_VAR(ip[1], int32_t) = (int16_t)LOCAL_VAR(ip[2], int64_t);
                     ip += 3;
@@ -2446,10 +2443,6 @@ SWITCH_OPCODE:
                     INTOP_NEXT;
                 INTOP_CASE(INTOP_CONV_I2_R8)
                     ConvFpHelper<int16_t, int32_t, double>(stack, ip);
-                    ip += 3;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CONV_U2_I4)
-                    LOCAL_VAR(ip[1], int32_t) = (uint16_t)LOCAL_VAR(ip[2], int32_t);
                     ip += 3;
                     INTOP_NEXT;
                 INTOP_CASE(INTOP_CONV_U2_I8)
@@ -2464,28 +2457,12 @@ SWITCH_OPCODE:
                     ConvFpHelper<uint16_t, int32_t, double>(stack, ip);
                     ip += 3;
                     INTOP_NEXT;
-                INTOP_CASE(INTOP_CONV_I4_R4)
-                    ConvFpHelper<int32_t, int32_t, float>(stack, ip);
-                    ip += 3;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CONV_I4_R8)
-                    ConvFpHelper<int32_t, int32_t, double>(stack, ip);
-                    ip += 3;
-                    INTOP_NEXT;
                 INTOP_CASE(INTOP_CONV_U4_R4)
                     ConvFpHelper<uint32_t, uint32_t, float>(stack, ip);
                     ip += 3;
                     INTOP_NEXT;
                 INTOP_CASE(INTOP_CONV_U4_R8)
                     ConvFpHelper<uint32_t, uint32_t, double>(stack, ip);
-                    ip += 3;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CONV_I8_I4)
-                    LOCAL_VAR(ip[1], int64_t) = LOCAL_VAR(ip[2], int32_t);
-                    ip += 3;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CONV_I8_U4)
-                    LOCAL_VAR(ip[1], int64_t) = (uint32_t)LOCAL_VAR(ip[2], int32_t);
                     ip += 3;
                     INTOP_NEXT;
                 INTOP_CASE(INTOP_CONV_I8_R4)
@@ -2496,28 +2473,12 @@ SWITCH_OPCODE:
                     ConvFpHelper<int64_t, int64_t, double>(stack, ip);
                     ip += 3;
                     INTOP_NEXT;
-                INTOP_CASE(INTOP_CONV_R4_I4)
-                    LOCAL_VAR(ip[1], float) = (float)LOCAL_VAR(ip[2], int32_t);
-                    ip += 3;
-                    INTOP_NEXT;
                 INTOP_CASE(INTOP_CONV_R4_I8)
                     LOCAL_VAR(ip[1], float) = (float)LOCAL_VAR(ip[2], int64_t);
                     ip += 3;
                     INTOP_NEXT;
-                INTOP_CASE(INTOP_CONV_R4_R8)
-                    LOCAL_VAR(ip[1], float) = (float)LOCAL_VAR(ip[2], double);
-                    ip += 3;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CONV_R8_I4)
-                    LOCAL_VAR(ip[1], double) = (double)LOCAL_VAR(ip[2], int32_t);
-                    ip += 3;
-                    INTOP_NEXT;
                 INTOP_CASE(INTOP_CONV_R8_I8)
                     LOCAL_VAR(ip[1], double) = (double)LOCAL_VAR(ip[2], int64_t);
-                    ip += 3;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CONV_R8_R4)
-                    LOCAL_VAR(ip[1], double) = (double)LOCAL_VAR(ip[2], float);
                     ip += 3;
                     INTOP_NEXT;
                 INTOP_CASE(INTOP_CONV_U8_U4)
@@ -2720,23 +2681,6 @@ SWITCH_OPCODE:
                     ip += 3;
                     INTOP_NEXT;
                 }
-                INTOP_CASE(INTOP_SWITCH)
-                {
-                    uint32_t val = LOCAL_VAR(ip[1], uint32_t);
-                    uint32_t n = ip[2];
-                    ip += 3;
-                    if (val < n)
-                    {
-                        ip += val;
-                        ip += *ip;
-                    }
-                    else
-                    {
-                        ip += n;
-                    }
-                    INTOP_NEXT;
-                }
-
 #ifdef FEATURE_READYTORUN_AUXILIARY_MODULES
                 INTOP_CASE(INTOP_SAFEPOINT_TRY_ACTIVATE)
                 {
@@ -2792,264 +2736,6 @@ SWITCH_OPCODE:
                     ip += 2;
                     INTOP_NEXT;
 
-                INTOP_CASE(INTOP_BR)
-                    ip += ip[1];
-                    INTOP_NEXT;
-
-#define BR_UNOP(datatype, op)           \
-    if (LOCAL_VAR(ip[1], datatype) op)  \
-        INTOP_JUMP(ip[2]);              \
-    ip += 3;
-
-                INTOP_CASE(INTOP_BRFALSE_I4)
-                    BR_UNOP(int32_t, == 0);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BRFALSE_I8)
-                    BR_UNOP(int64_t, == 0);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BRTRUE_I4)
-                    BR_UNOP(int32_t, != 0);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BRTRUE_I8)
-                    BR_UNOP(int64_t, != 0);
-                    INTOP_NEXT;
-#undef BR_UNOP
-
-#define BR_BINOP_COND(cond) \
-    if (cond)               \
-        INTOP_JUMP(ip[3]);  \
-    ip += 4;
-
-#define BR_BINOP(datatype, op) \
-    BR_BINOP_COND(LOCAL_VAR(ip[1], datatype) op LOCAL_VAR(ip[2], datatype))
-
-                INTOP_CASE(INTOP_BEQ_I4)
-                    BR_BINOP(int32_t, ==);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BEQ_I8)
-                    BR_BINOP(int64_t, ==);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BEQ_R4)
-                {
-                    float f1 = LOCAL_VAR(ip[1], float);
-                    float f2 = LOCAL_VAR(ip[2], float);
-                    BR_BINOP_COND(!isunordered(f1, f2) && f1 == f2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BEQ_R8)
-                {
-                    double d1 = LOCAL_VAR(ip[1], double);
-                    double d2 = LOCAL_VAR(ip[2], double);
-                    BR_BINOP_COND(!isunordered(d1, d2) && d1 == d2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BGE_I4)
-                    BR_BINOP(int32_t, >=);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BGE_I8)
-                    BR_BINOP(int64_t, >=);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BGE_R4)
-                {
-                    float f1 = LOCAL_VAR(ip[1], float);
-                    float f2 = LOCAL_VAR(ip[2], float);
-                    BR_BINOP_COND(!isunordered(f1, f2) && f1 >= f2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BGE_R8)
-                {
-                    double d1 = LOCAL_VAR(ip[1], double);
-                    double d2 = LOCAL_VAR(ip[2], double);
-                    BR_BINOP_COND(!isunordered(d1, d2) && d1 >= d2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BGT_I4)
-                    BR_BINOP(int32_t, >);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BGT_I8)
-                    BR_BINOP(int64_t, >);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BGT_R4)
-                {
-                    float f1 = LOCAL_VAR(ip[1], float);
-                    float f2 = LOCAL_VAR(ip[2], float);
-                    BR_BINOP_COND(!isunordered(f1, f2) && f1 > f2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BGT_R8)
-                {
-                    double d1 = LOCAL_VAR(ip[1], double);
-                    double d2 = LOCAL_VAR(ip[2], double);
-                    BR_BINOP_COND(!isunordered(d1, d2) && d1 > d2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BLT_I4)
-                    BR_BINOP(int32_t, <);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BLT_I8)
-                    BR_BINOP(int64_t, <);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BLT_R4)
-                {
-                    float f1 = LOCAL_VAR(ip[1], float);
-                    float f2 = LOCAL_VAR(ip[2], float);
-                    BR_BINOP_COND(!isunordered(f1, f2) && f1 < f2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BLT_R8)
-                {
-                    double d1 = LOCAL_VAR(ip[1], double);
-                    double d2 = LOCAL_VAR(ip[2], double);
-                    BR_BINOP_COND(!isunordered(d1, d2) && d1 < d2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BLE_I4)
-                    BR_BINOP(int32_t, <=);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BLE_I8)
-                    BR_BINOP(int64_t, <=);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BLE_R4)
-                {
-                    float f1 = LOCAL_VAR(ip[1], float);
-                    float f2 = LOCAL_VAR(ip[2], float);
-                    BR_BINOP_COND(!isunordered(f1, f2) && f1 <= f2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BLE_R8)
-                {
-                    double d1 = LOCAL_VAR(ip[1], double);
-                    double d2 = LOCAL_VAR(ip[2], double);
-                    BR_BINOP_COND(!isunordered(d1, d2) && d1 <= d2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BNE_UN_I4)
-                    BR_BINOP(uint32_t, !=);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BNE_UN_I8)
-                    BR_BINOP(uint64_t, !=);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BNE_UN_R4)
-                {
-                    float f1 = LOCAL_VAR(ip[1], float);
-                    float f2 = LOCAL_VAR(ip[2], float);
-                    BR_BINOP_COND(isunordered(f1, f2) || f1 != f2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BNE_UN_R8)
-                {
-                    double d1 = LOCAL_VAR(ip[1], double);
-                    double d2 = LOCAL_VAR(ip[2], double);
-                    BR_BINOP_COND(isunordered(d1, d2) || d1 != d2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BGE_UN_I4)
-                    BR_BINOP(uint32_t, >=);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BGE_UN_I8)
-                    BR_BINOP(uint64_t, >=);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BGE_UN_R4)
-                {
-                    float f1 = LOCAL_VAR(ip[1], float);
-                    float f2 = LOCAL_VAR(ip[2], float);
-                    BR_BINOP_COND(isunordered(f1, f2) || f1 >= f2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BGE_UN_R8)
-                {
-                    double d1 = LOCAL_VAR(ip[1], double);
-                    double d2 = LOCAL_VAR(ip[2], double);
-                    BR_BINOP_COND(isunordered(d1, d2) || d1 >= d2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BGT_UN_I4)
-                    BR_BINOP(uint32_t, >);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BGT_UN_I8)
-                    BR_BINOP(uint64_t, >);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BGT_UN_R4)
-                {
-                    float f1 = LOCAL_VAR(ip[1], float);
-                    float f2 = LOCAL_VAR(ip[2], float);
-                    BR_BINOP_COND(isunordered(f1, f2) || f1 > f2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BGT_UN_R8)
-                {
-                    double d1 = LOCAL_VAR(ip[1], double);
-                    double d2 = LOCAL_VAR(ip[2], double);
-                    BR_BINOP_COND(isunordered(d1, d2) || d1 > d2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BLE_UN_I4)
-                    BR_BINOP(uint32_t, <=);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BLE_UN_I8)
-                    BR_BINOP(uint64_t, <=);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BLE_UN_R4)
-                {
-                    float f1 = LOCAL_VAR(ip[1], float);
-                    float f2 = LOCAL_VAR(ip[2], float);
-                    BR_BINOP_COND(isunordered(f1, f2) || f1 <= f2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BLE_UN_R8)
-                {
-                    double d1 = LOCAL_VAR(ip[1], double);
-                    double d2 = LOCAL_VAR(ip[2], double);
-                    BR_BINOP_COND(isunordered(d1, d2) || d1 <= d2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BLT_UN_I4)
-                    BR_BINOP(uint32_t, <);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BLT_UN_I8)
-                    BR_BINOP(uint64_t, <);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_BLT_UN_R4)
-                {
-                    float f1 = LOCAL_VAR(ip[1], float);
-                    float f2 = LOCAL_VAR(ip[2], float);
-                    BR_BINOP_COND(isunordered(f1, f2) || f1 < f2);
-                    INTOP_NEXT;
-                }
-                INTOP_CASE(INTOP_BLT_UN_R8)
-                {
-                    double d1 = LOCAL_VAR(ip[1], double);
-                    double d2 = LOCAL_VAR(ip[2], double);
-                    BR_BINOP_COND(isunordered(d1, d2) || d1 < d2);
-                    INTOP_NEXT;
-                }
-#undef BR_BINOP_COND
-#undef BR_BINOP
-
-                INTOP_CASE(INTOP_ADD_I4)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) + LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_ADD_I8)
-                    LOCAL_VAR(ip[1], int64_t) = LOCAL_VAR(ip[2], int64_t) + LOCAL_VAR(ip[3], int64_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_ADD_R4)
-                    LOCAL_VAR(ip[1], float) = LOCAL_VAR(ip[2], float) + LOCAL_VAR(ip[3], float);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_ADD_R8)
-                    LOCAL_VAR(ip[1], double) = LOCAL_VAR(ip[2], double) + LOCAL_VAR(ip[3], double);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_ADD_I4_IMM)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) + ip[3];
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_ADD_I8_IMM)
-                    LOCAL_VAR(ip[1], int64_t) = LOCAL_VAR(ip[2], int64_t) + ip[3];
-                    ip += 4;
-                    INTOP_NEXT;
                 INTOP_CASE(INTOP_ADD_OVF_I4)
                 {
                     int32_t i1 = LOCAL_VAR(ip[2], int32_t);
@@ -3094,23 +2780,6 @@ SWITCH_OPCODE:
                     ip += 4;
                     INTOP_NEXT;
                 }
-                INTOP_CASE(INTOP_SUB_I4)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) - LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_SUB_I8)
-                    LOCAL_VAR(ip[1], int64_t) = LOCAL_VAR(ip[2], int64_t) - LOCAL_VAR(ip[3], int64_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_SUB_R4)
-                    LOCAL_VAR(ip[1], float) = LOCAL_VAR(ip[2], float) - LOCAL_VAR(ip[3], float);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_SUB_R8)
-                    LOCAL_VAR(ip[1], double) = LOCAL_VAR(ip[2], double) - LOCAL_VAR(ip[3], double);
-                    ip += 4;
-                    INTOP_NEXT;
-
                 INTOP_CASE(INTOP_SUB_OVF_I4)
                 {
                     int32_t i1 = LOCAL_VAR(ip[2], int32_t);
@@ -3156,22 +2825,6 @@ SWITCH_OPCODE:
                     INTOP_NEXT;
                 }
 
-                INTOP_CASE(INTOP_MUL_I4)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) * LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_MUL_I8)
-                    LOCAL_VAR(ip[1], int64_t) = LOCAL_VAR(ip[2], int64_t) * LOCAL_VAR(ip[3], int64_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_MUL_R4)
-                    LOCAL_VAR(ip[1], float) = LOCAL_VAR(ip[2], float) * LOCAL_VAR(ip[3], float);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_MUL_R8)
-                    LOCAL_VAR(ip[1], double) = LOCAL_VAR(ip[2], double) * LOCAL_VAR(ip[3], double);
-                    ip += 4;
-                    INTOP_NEXT;
                 INTOP_CASE(INTOP_MUL_OVF_I4)
                 {
                     int32_t i1 = LOCAL_VAR(ip[2], int32_t);
@@ -3243,14 +2896,6 @@ SWITCH_OPCODE:
                     ip += 4;
                     INTOP_NEXT;
                 }
-                INTOP_CASE(INTOP_DIV_R4)
-                    LOCAL_VAR(ip[1], float) = LOCAL_VAR(ip[2], float) / LOCAL_VAR(ip[3], float);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_DIV_R8)
-                    LOCAL_VAR(ip[1], double) = LOCAL_VAR(ip[2], double) / LOCAL_VAR(ip[3], double);
-                    ip += 4;
-                    INTOP_NEXT;
                 INTOP_CASE(INTOP_DIV_UN_I4)
                 {
                     uint32_t i2 = LOCAL_VAR(ip[3], uint32_t);
@@ -3321,205 +2966,10 @@ SWITCH_OPCODE:
                     INTOP_NEXT;
                 }
 
-                INTOP_CASE(INTOP_SHL_I4)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) << LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_SHL_I8)
-                    LOCAL_VAR(ip[1], int64_t) = LOCAL_VAR(ip[2], int64_t) << LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_SHR_I4)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) >> LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_SHR_I8)
-                    LOCAL_VAR(ip[1], int64_t) = LOCAL_VAR(ip[2], int64_t) >> LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_SHR_UN_I4)
-                    LOCAL_VAR(ip[1], uint32_t) = LOCAL_VAR(ip[2], uint32_t) >> LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_SHR_UN_I8)
-                    LOCAL_VAR(ip[1], uint64_t) = LOCAL_VAR(ip[2], uint64_t) >> LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-
-                INTOP_CASE(INTOP_NEG_I4)
-                    LOCAL_VAR(ip[1], int32_t) = - LOCAL_VAR(ip[2], int32_t);
-                    ip += 3;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_NEG_I8)
-                    LOCAL_VAR(ip[1], int64_t) = - LOCAL_VAR(ip[2], int64_t);
-                    ip += 3;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_NEG_R4)
-                    LOCAL_VAR(ip[1], float) = - LOCAL_VAR(ip[2], float);
-                    ip += 3;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_NEG_R8)
-                    LOCAL_VAR(ip[1], double) = - LOCAL_VAR(ip[2], double);
-                    ip += 3;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_NOT_I4)
-                    LOCAL_VAR(ip[1], int32_t) = ~ LOCAL_VAR(ip[2], int32_t);
-                    ip += 3;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_NOT_I8)
-                    LOCAL_VAR(ip[1], int64_t) = ~ LOCAL_VAR(ip[2], int64_t);
-                    ip += 3;
-                    INTOP_NEXT;
-
-                INTOP_CASE(INTOP_AND_I4)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) & LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_AND_I8)
-                    LOCAL_VAR(ip[1], int64_t) = LOCAL_VAR(ip[2], int64_t) & LOCAL_VAR(ip[3], int64_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_OR_I4)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) | LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_OR_I8)
-                    LOCAL_VAR(ip[1], int64_t) = LOCAL_VAR(ip[2], int64_t) | LOCAL_VAR(ip[3], int64_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_XOR_I4)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) ^ LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_XOR_I8)
-                    LOCAL_VAR(ip[1], int64_t) = LOCAL_VAR(ip[2], int64_t) ^ LOCAL_VAR(ip[3], int64_t);
-                    ip += 4;
-                    INTOP_NEXT;
-
-#define CMP_BINOP_FP(datatype, op, noOrderVal)      \
-    do {                                            \
-        datatype f1 = LOCAL_VAR(ip[2], datatype);   \
-        datatype f2 = LOCAL_VAR(ip[3], datatype);   \
-        if (isunordered(f1, f2))                    \
-            LOCAL_VAR(ip[1], int32_t) = noOrderVal; \
-        else                                        \
-            LOCAL_VAR(ip[1], int32_t) = f1 op f2;   \
-        ip += 4;                                    \
-    } while (0)
-
                 INTOP_CASE(INTOP_CZERO_I)
                     LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], intptr_t) != 0;
                     ip += 4;
                     INTOP_NEXT;
-                INTOP_CASE(INTOP_CEQ_I4)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) == LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CEQ_I8)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int64_t) == LOCAL_VAR(ip[3], int64_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CEQ_R4)
-                    CMP_BINOP_FP(float, ==, 0);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CEQ_R8)
-                    CMP_BINOP_FP(double, ==, 0);
-                    INTOP_NEXT;
-
-                INTOP_CASE(INTOP_CGT_I4)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) > LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CGT_I8)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int64_t) > LOCAL_VAR(ip[3], int64_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CGT_R4)
-                    CMP_BINOP_FP(float, >, 0);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CGT_R8)
-                    CMP_BINOP_FP(double, >, 0);
-                    INTOP_NEXT;
-
-                INTOP_CASE(INTOP_CGT_UN_I4)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], uint32_t) > LOCAL_VAR(ip[3], uint32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CGT_UN_I8)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], uint64_t) > LOCAL_VAR(ip[3], uint64_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CGT_UN_R4)
-                    CMP_BINOP_FP(float, >, 1);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CGT_UN_R8)
-                    CMP_BINOP_FP(double, >, 1);
-                    INTOP_NEXT;
-
-                INTOP_CASE(INTOP_CLT_I4)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int32_t) < LOCAL_VAR(ip[3], int32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CLT_I8)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], int64_t) < LOCAL_VAR(ip[3], int64_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CLT_R4)
-                    CMP_BINOP_FP(float, <, 0);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CLT_R8)
-                    CMP_BINOP_FP(double, <, 0);
-                    INTOP_NEXT;
-
-                INTOP_CASE(INTOP_CLT_UN_I4)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], uint32_t) < LOCAL_VAR(ip[3], uint32_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CLT_UN_I8)
-                    LOCAL_VAR(ip[1], int32_t) = LOCAL_VAR(ip[2], uint64_t) < LOCAL_VAR(ip[3], uint64_t);
-                    ip += 4;
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CLT_UN_R4)
-                    CMP_BINOP_FP(float, <, 1);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_CLT_UN_R8)
-                    CMP_BINOP_FP(double, <, 1);
-                    INTOP_NEXT;
-#undef CMP_BINOP_FP
-
-#define LDIND(dtype, ftype)                                 \
-    do {                                                    \
-        char *src = LOCAL_VAR(ip[2], char*);                \
-        NULL_CHECK_SMALL(src);                              \
-        LOCAL_VAR(ip[1], dtype) = *(ftype*)(src + ip[3]);   \
-        ip += 4;                                            \
-    } while (0)
-
-                INTOP_CASE(INTOP_LDIND_I1)
-                    LDIND(int32_t, int8_t);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_LDIND_U1)
-                    LDIND(int32_t, uint8_t);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_LDIND_I2)
-                    LDIND(int32_t, int16_t);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_LDIND_U2)
-                    LDIND(int32_t, uint16_t);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_LDIND_I4)
-                    LDIND(int32_t, int32_t);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_LDIND_I8)
-                    LDIND(int64_t, int64_t);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_LDIND_R4)
-                    LDIND(float, float);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_LDIND_R8)
-                    LDIND(double, double);
-                    INTOP_NEXT;
-#undef LDIND
                 INTOP_CASE(INTOP_LDIND_VT)
                 {
                     char *src = LOCAL_VAR(ip[2], char*);
@@ -3529,49 +2979,6 @@ SWITCH_OPCODE:
                     INTOP_NEXT;
                 }
 
-#define STIND(dtype, ftype)                                         \
-    do                                                              \
-    {                                                               \
-        char *dst = LOCAL_VAR(ip[1], char*);                        \
-        NULL_CHECK_SMALL(dst);                                      \
-        *(ftype*)(dst + ip[3]) = (ftype)(LOCAL_VAR(ip[2], dtype));  \
-        ip += 4;                                                    \
-    } while (0)
-
-                INTOP_CASE(INTOP_STIND_I1)
-                    STIND(int32_t, int8_t);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_STIND_U1)
-                    STIND(int32_t, uint8_t);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_STIND_I2)
-                    STIND(int32_t, int16_t);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_STIND_U2)
-                    STIND(int32_t, uint16_t);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_STIND_I4)
-                    STIND(int32_t, int32_t);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_STIND_I8)
-                    STIND(int64_t, int64_t);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_STIND_R4)
-                    STIND(float, float);
-                    INTOP_NEXT;
-                INTOP_CASE(INTOP_STIND_R8)
-                    STIND(double, double);
-                    INTOP_NEXT;
-#undef STIND
-                INTOP_CASE(INTOP_STIND_O)
-                {
-                    char *dst = LOCAL_VAR(ip[1], char*);
-                    OBJECTREF storeObj = LOCAL_VAR_OBJREF(ip[2]);
-                    NULL_CHECK_SMALL(dst);
-                    SetObjectReferenceUnchecked((OBJECTREF*)(dst + ip[3]), storeObj);
-                    ip += 4;
-                    INTOP_NEXT;
-                }
                 INTOP_CASE(INTOP_STIND_VT_NOREF)
                 {
                     char *dest = LOCAL_VAR(ip[1], char*);
@@ -5279,22 +4686,6 @@ do                                                                      \
                     INTOP_NEXT;
                 }
 
-                INTOP_CASE(INTOP_SQRT_R4)
-                {
-                    float value = LOCAL_VAR(ip[2], float);
-                    LOCAL_VAR(ip[1], float) = sqrtf(value);
-                    ip += 3;
-                    INTOP_NEXT;
-                }
-
-                INTOP_CASE(INTOP_SQRT_R8)
-                {
-                    double value = LOCAL_VAR(ip[2], double);
-                    LOCAL_VAR(ip[1], double) = sqrt(value);
-                    ip += 3;
-                    INTOP_NEXT;
-                }
-
                 // Native min/max permits hardware-dependent NaN and signed-zero results, so these
                 // operations make no effort to match the JIT's target-specific result.
                 INTOP_CASE(INTOP_MAX_NATIVE_R4)
@@ -5709,6 +5100,51 @@ INTOP_LABEL(HANDLE_CONTINUATION)
 
                 // Opcodes that only the optimizing compiler emits
 #include "interpexecjops.inl"
+
+                // Runs one or two instructions of interpexecinstructions.h
+#define RUN_INSTRUCTIONS(opcode, ...) \
+                INTOP_CASE(opcode) \
+                { \
+                    typedef __VA_ARGS__ Instructions; \
+                    static_assert(s_instructionLengths[opcode] == Instructions::First::Length, "The length of a combination is the one of its first instruction"); \
+                    if constexpr (Instructions::Last::Kind == InstructionKind::Loop) \
+                    { \
+                        INTOP_POLL(); \
+                    } \
+                    InstructionEnd end = Instructions::Run(ip, stack, pFrame); \
+                    if (UNLIKELY(end.exception != kNoException)) \
+                    { \
+                        ip += end.next; \
+                        INTERP_THROW(end.exception); \
+                    } \
+                    if (end.taken) \
+                    { \
+                        int32_t offset = Instructions::LastPosition + ip[Instructions::LastPosition + Instructions::Last::Length - 1]; \
+                        if constexpr (Instructions::Last::Kind == InstructionKind::Loop) \
+                        { \
+                            INTOP_LOOP(offset); \
+                        } \
+                        else \
+                        { \
+                            INTOP_JUMP(offset); \
+                        } \
+                    } \
+                    if constexpr (Instructions::Last::Kind == InstructionKind::Return) \
+                    { \
+                        INTOP_EXIT_FRAME_NO_LOCALLOC; \
+                    } \
+                    ip += end.next; \
+                    INTOP_NEXT; \
+                }
+#define INTERP_INSTRUCTION(name) RUN_INSTRUCTIONS(INTOP_ ## name, SingleInstruction<Instruction_ ## name>)
+#include "interpinstructions.def"
+#undef INTERP_INSTRUCTION
+#define INTERP_COMBINATION(length, first, link, second) \
+                RUN_INSTRUCTIONS(INTOP_C_ ## first ## _ ## link ## _ ## second, \
+                    CombinedInstructions<Instruction_ ## first, INTERP_LINK_ ## link, Instruction_ ## second>)
+#include "interpcombinations.def"
+#undef INTERP_COMBINATION
+#undef RUN_INSTRUCTIONS
 
 #if USE_COMPUTED_GOTO || USE_HANDLER_FUNCTIONS
                 // IR-only opcodes that are never emitted. The dispatch table needs handlers for all enum values.

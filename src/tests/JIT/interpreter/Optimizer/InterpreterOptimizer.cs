@@ -2161,11 +2161,11 @@ public unsafe class InterpreterOptimizer
         Assert.True(second > first);
     }
 
-    private static int GetILOffset(Exception e)
+    private static int GetILOffset(Exception e, string method = nameof(ThrowInMiddle))
     {
         foreach (StackFrame frame in new StackTrace(e).GetFrames())
         {
-            if (frame.GetMethod()?.Name == nameof(ThrowInMiddle))
+            if (frame.GetMethod()?.Name == method)
             {
                 return frame.GetILOffset();
             }
@@ -3724,6 +3724,199 @@ public unsafe class InterpreterOptimizer
             long twoFields = 0; // on the same stack as the pointer, so the upper halves of their addresses are equal
             PointerToItself((int)(long)&twoFields, i);
             Assert.Equal(i, ((int*)&twoFields)[1]);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Combined instructions: one handler runs several instructions that follow each other
+
+    private class Node
+    {
+        public int A;
+        public int B;
+        public Node Next;
+        public int[] Values;
+        public float X;
+    }
+
+    // Every line can throw. What runs before that has to be visible.
+    [MethodImpl(NoInlining)]
+    private static void StoresBeforeException(Node a, Node b, Node c, int i)
+    {
+        a.A = i + 1;
+        b.A = a.A * 2;
+        c.A = b.A + a.A;
+        a.B = c.A - 1;
+        a.Values[i] = b.Next.A;
+        b.B = a.Values[i] + c.Next.Next.A;
+        c.B = 7;
+    }
+
+    // The locals are read after the exception
+    [MethodImpl(NoInlining)]
+    private static string LocalsBeforeException(Node node, int[] values, int i)
+    {
+        int first = 0, second = 0, sum = 0;
+        try
+        {
+            first = values[i];
+            sum += first;
+            second = values[i + 1];
+            sum += second;
+            node = node.Next;
+            sum += node.A;
+            values[i] = sum;
+        }
+        catch (Exception e)
+        {
+            return $"{e.GetType().Name} {first} {second} {sum} {node == null}";
+        }
+        return $"{first} {second} {sum}";
+    }
+
+    // Branches to instructions that can be in the middle of a combination
+    [MethodImpl(NoInlining)]
+    private static int JumpIntoTheMiddle(Node node, int[] values, int i, int kind, int count)
+    {
+        int a = 100, b = 10;
+        switch (kind)
+        {
+            case 0: goto Load;
+            case 1: goto Add;
+            case 2: goto Store;
+            case 3: goto Loop;
+        }
+        a = values[i] + 5;
+        b = a;
+    Load:
+        a = node.A;
+    Add:
+        b = a + b;
+    Store:
+        node.B = b;
+        a = node.B & 31;
+    Loop:
+        b -= 7;
+        if (--count > 0)
+        {
+            goto Add;
+        }
+        return a * 1000 + b;
+    }
+
+    // Results of 4 and 1 bytes that are used as such, and extended ones
+    [MethodImpl(NoInlining)]
+    private static long SmallResults(int[] values, long[] longs, byte[] bytes, int i)
+    {
+        long sum = 0;
+        for (int k = 0; k < values.Length; k++)
+        {
+            int value = values[k];
+            sum += (uint)value;
+            sum ^= longs[value & i];
+            byte small = (byte)value;
+            bytes[k] = small;
+            sum += small + (sbyte)value + (short)(value >> 3);
+            int next = (int)longs[k] + value;
+            longs[k] = next;
+            sum -= (uint)next > (uint)value ? next : -value;
+        }
+        return sum;
+    }
+
+    // A collection moves the nodes while the loop runs
+    [MethodImpl(NoInlining)]
+    private static int WalkList(int count, StrongBox<bool> stop)
+    {
+        Node first = null;
+        for (int i = 0; i < count; i++)
+        {
+            first = new Node { A = i, Next = first, Values = new[] { i } };
+        }
+        int sum = 0;
+        do
+        {
+            sum = 0;
+            for (Node node = first; node != null; node = node.Next)
+            {
+                sum += node.A;
+                node.B = sum;
+                node.X += node.Values[0] * 0.5f;
+            }
+        }
+        while (!Volatile.Read(ref stop.Value));
+        return sum;
+    }
+
+    [Fact]
+    public static void CombinedInstructions()
+    {
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Node Create(bool full) => new Node { Values = new int[3], Next = full ? new Node { A = 5, Next = new Node { A = 6 } } : null };
+
+            Node a = Create(true), b = Create(true), c = Create(true);
+            StoresBeforeException(a, b, c, 1);
+            Assert.Equal((2, 4, 6, 5, 5, 11, 7), (a.A, b.A, c.A, a.B, a.Values[1], b.B, c.B));
+
+            c = Create(true);
+            Exception e = Assert.Throws<NullReferenceException>(() => StoresBeforeException(a, null, c, 0));
+            int secondLine = GetILOffset(e, nameof(StoresBeforeException));
+            Assert.Equal((1, 0, 5), (a.A, c.A, a.B));
+            e = Assert.Throws<NullReferenceException>(() => StoresBeforeException(a, b, null, 2));
+            int thirdLine = GetILOffset(e, nameof(StoresBeforeException));
+            Assert.Equal((3, 6, 5), (a.A, b.A, a.B));
+            e = Assert.Throws<IndexOutOfRangeException>(() => StoresBeforeException(a, b, c, 3));
+            int fifthLine = GetILOffset(e, nameof(StoresBeforeException));
+            Assert.Equal((4, 8, 12, 11, 11), (a.A, b.A, c.A, a.B, b.B));
+            b = Create(false);
+            e = Assert.Throws<NullReferenceException>(() => StoresBeforeException(a, b, c, 0));
+            Assert.Equal((1, 2, 3, 2, 0), (a.A, b.A, c.A, a.B, a.Values[0]));
+            b = Create(true);
+            c = Create(false);
+            e = Assert.Throws<NullReferenceException>(() => StoresBeforeException(a, b, c, 0));
+            int sixthLine = GetILOffset(e, nameof(StoresBeforeException));
+            Assert.Equal((1, 2, 3, 2, 5, 0), (a.A, b.A, c.A, a.B, a.Values[0], b.B));
+            if (HasOptimizer()) // compiled code can share the throw
+            {
+                Assert.True((0 < secondLine) && (secondLine < thirdLine) && (thirdLine < fifthLine) && (fifthLine <= sixthLine));
+            }
+
+            Assert.Equal("1 2 8", LocalsBeforeException(Create(true), new[] { 1, 2 }, 0));
+            Assert.Equal("IndexOutOfRangeException 2 0 2 False", LocalsBeforeException(Create(true), new[] { 1, 2 }, 1));
+            Assert.Equal("IndexOutOfRangeException 0 0 0 False", LocalsBeforeException(Create(true), new[] { 1, 2 }, 2));
+            Assert.Equal("NullReferenceException 1 2 3 True", LocalsBeforeException(Create(false), new[] { 1, 2 }, 0));
+            Assert.Equal("NullReferenceException 1 2 3 True", LocalsBeforeException(null, new[] { 1, 2 }, 0));
+
+            Node node = new Node { A = 60 };
+            Assert.Equal((3060, 67), (JumpIntoTheMiddle(node, new[] { 1, 40 }, 1, 0, 3), node.B));
+            Assert.Equal((3124, 131), (JumpIntoTheMiddle(node, new[] { 1, 40 }, 1, 1, 3), node.B));
+            Assert.Equal((19012, 19), (JumpIntoTheMiddle(node, new[] { 1, 40 }, 1, 2, 3), node.B));
+            Assert.Equal((7096, 103), (JumpIntoTheMiddle(node, new[] { 1, 40 }, 1, 3, 3), node.B));
+            Assert.Equal((15104, 111), (JumpIntoTheMiddle(node, new[] { 1, 40 }, 1, 4, 3), node.B));
+
+            byte[] bytes = new byte[4];
+            long[] longs = { 1, -2, long.MaxValue, 1L << 40 };
+            Assert.Equal(1108712372653, SmallResults(new[] { 5, -1, 0x12345678, int.MinValue }, longs, bytes, 3));
+            Assert.Equal("5 255 120 0", string.Join(' ', bytes));
+            Assert.Equal("6 -3 305419895 -2147483648", string.Join(' ', longs));
+        }
+
+        var stop = new StrongBox<bool>();
+        Task<int>[] walks = new Task<int>[2];
+        for (int i = 0; i < walks.Length; i++)
+        {
+            walks[i] = Task.Run(() => WalkList(1000, stop));
+        }
+        for (int i = 0; i < 100; i++)
+        {
+            GC.Collect(i % 3);
+            Thread.Sleep(1);
+        }
+        stop.Value = true;
+        foreach (Task<int> walk in walks)
+        {
+            Assert.Equal(499500, walk.Result);
         }
     }
 

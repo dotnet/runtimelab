@@ -35,7 +35,7 @@ executable.
 | --- | --- | --- |
 | Interpreter compiler (tier 0) | `interpreter/compiler.cpp` | Existing. Compiles every method on its first call. Emits counters if tiering is on. |
 | Optimizer (tier 1) | `jit/*interp.cpp`, `jit/targetinterp.h` | RyuJIT with `TARGET_INTERP`, built as `clrjit_universal_interp_<arch>`. |
-| Execution loop | `vm/interpexec.cpp`, `vm/interpexecjops.inl` | Existing. Has additional opcodes for the optimizer. |
+| Execution loop | `vm/interpexec*` | Existing. Has additional opcodes for the optimizer, see [Execution](#execution). |
 | Tiering | `vm/interptiering.cpp` | New. Decides which methods are compiled again. |
 
 ### Configuration
@@ -64,9 +64,7 @@ The optimizer is not loaded, no counters are emitted and no thread is created. S
   Before, only address zero did, and other small addresses ended the process.
 - Indirect calls and delegate calls remember the methods of the entry points that they have called.
 - On 64-bit platforms, the interpreter stack of a thread can grow to 8 MB, see [Frame](#frame).
-
-The handlers of the additional opcodes are at the end of the execution loop, so that those of the existing opcodes stay close
-together.
+- Each instruction has its own function on arm64, see [Execution](#execution).
 
 ## Two-step compilation
 
@@ -182,9 +180,10 @@ Slots have eight bytes, and structs take as many as they need. Fields of promote
 parent if the promotion is dependent. Temporaries are assigned while code is generated, but the layout needs to know their number.
 The code is therefore generated twice: the first pass counts, and the second pass uses the final offsets.
 
-The locals of inlined methods have their own slots too, so frames are larger than in tier 0. In one test, each level of a recursion
-took 96 bytes in tier 0 and 1,152 bytes when the method was optimized. A recursion that fits into the interpreter stack must not
-overflow it when the method becomes hot. On 64-bit platforms, a thread therefore reserves 8 MB instead of 1 MB. On Windows, it
+Locals share a slot if they are not live at the same time and are of the same kind for the GC (`InterpCodeGen::ComputeLiveRanges`).
+Frames can still be larger than in tier 0, because they contain the locals of inlined methods. A recursion that fits into the
+interpreter stack must not overflow it when the method becomes hot. On 64-bit platforms, a thread therefore reserves 8 MB instead of
+1 MB. On Windows, it
 commits 1 MB at first and more when a frame does not fit. Each interpreted call also takes 48 bytes of the native stack, which can
 now be used up first. The interpreter checks both. These 48 bytes are only given back when `InterpExecMethod` returns, so when they
 add up to 64 KB, the next call starts another one.
@@ -204,7 +203,7 @@ generated. The `INTOP_J_*` opcodes cover
 - the addition of a value to a field,
 - the load of a field through another field,
 - the increment, compare and branch at the end of counted loops,
-- block and struct copies, and calls whose result goes directly to a local.
+- copies of neighbouring fields, blocks and structs, and calls whose result goes directly to a local.
 
 A node is contained only if nothing between it and its user can change its value or observe that its side effects have moved.
 Some pairs, such as the load of an operand from a field, are only visible while the code is generated. An instruction is then
@@ -298,6 +297,47 @@ of its method. Values are not contained there, because the instructions with loc
 - Crash reports tell for each interpreted method whether the initial or the optimized bytecode ran.
 - Profilers and event listeners see the second compilation in the same way as any other compilation of a method.
 
+## Execution
+
+### One function per instruction
+
+A compiler sees the execution loop as one function with hundreds of cases. It has to keep `ip`, the stack and the frame in the same
+registers in all of them, and saves registers that only a few cases need. On arm64, if the C++ compiler supports the attributes
+`preserve_none` and `musttail`, each instruction is a function instead, and ends with a jump to the function of the next one. The
+state of the interpreter is in the argument registers. The next 16 bytes of bytecode are in registers too, so most operands need no
+load. A function that makes a rare call, for example to throw an exception, jumps to another function for it and needs no frame of
+its own.
+
+The opcodes in published bytecode contain the distance of the function from the first one, so that a dispatch does not read a
+table: `InterpEncodeOpcodes` adds it, and `InterpGetOpcode` removes it.
+
+The source of the instructions is the same for both forms. Macros such as `INTOP_CASE` and `INTOP_NEXT` make it a case of the loop
+or a function, see `interpexechandlers.h`. All other platforms use the loop.
+
+### Two instructions with one dispatch
+
+`interpcombinations.def` lists pairs of instructions that often follow each other. Each of them has an opcode that runs both
+instructions. If only the second instruction uses the result of the first one, it gets it in a register and the result is not
+stored.
+
+After the bytecode of a method is complete, the optimizer replaces the opcodes of such pairs (`InterpCodeGen::CombineInstructions`).
+Nothing else changes: the operands stay where they are, and the second instruction keeps its opcode. This has several advantages:
+
+- A branch can go to the second instruction.
+- An exception has the address of the instruction that causes it, so the EH and debug information stay correct.
+- The debugger can put the original opcodes back before it sets the first breakpoint in a method (`InterpSeparateInstructions`),
+  while other threads run it.
+- Any pair can be added to the list or removed from it without other changes.
+
+A pair does not poll for a suspension between its instructions. If the second one is the branch of a loop, the poll comes first.
+
+Instructions that only access locals and memory are defined once, in `interpexecinstructions.h`. Their own handlers and those of the
+pairs are generated from this definition. The compiler checks that the types of a result and of its use fit together.
+
+The pairs were chosen from the executed instructions of about 120 programs. The number of times that a pair is executed in one
+program counts only up to a limit, so a pair has to be useful in several programs. Sequences of three or four instructions saved
+more in the programs that they were chosen from, but less than pairs in all other programs.
+
 ## Fallback
 
 The optimizer finds out whether it supports a method before it allocates memory for the result. It returns `CORJIT_SKIPPED` for
@@ -305,8 +345,7 @@ The optimizer finds out whether it supports a method before it allocates memory 
 - runtime async methods,
 - explicit tail calls that would need a helper, because the helpers identify the caller by its native return address, and `jmp`,
 - `varargs` methods and methods with `UnmanagedCallersOnlyAttribute`,
-- LIR nodes without an implementation. One of them is the address of an array element. It only remains in methods that are so large
-  that the JIT does not optimize them, with more than 60,000 bytes of IL for example.
+- LIR nodes without an implementation.
 
 The caller then uses the interpreter's compiler. This keeps the optimizer simple: a gap costs performance, not correctness.
 
@@ -363,7 +402,6 @@ This was tested on macOS arm64 with `FEATURE_DYNAMIC_CODE_COMPILED=0`, which is 
 
 ## Open points
 
-- **Frame size.** Locals that are not live at the same time could share a slot, if they are of the same kind for the GC.
 - **On-stack replacement.** The mechanism of the JIT fits: the optimized version can use the same frame base, find the locals of
   tier 0 at their old offsets and place its own slots behind them. `INTOP_TIER_COUNT` in loops would be the patchpoint.
 - **Profile data.** Tier 0 could collect block counts and class profiles for the optimizer.

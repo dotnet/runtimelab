@@ -937,6 +937,8 @@ CONFIG_STRING(JitWasmNewRegAllocRange, "JitWasmNewRegAllocRange")
 #if defined(TARGET_INTERP)
 // Methods to compile to interpreter bytecode. This is the same opt-in list the interpreter library reads.
 RELEASE_CONFIG_METHODSET(Interpreter, "Interpreter")
+// Use the instructions in interpcombinations.def
+CONFIG_INTEGER(JitInterpCombine, "JitInterpCombine", 1)
 #endif // defined(TARGET_INTERP)
 
 // Allow to enregister locals with struct type.
