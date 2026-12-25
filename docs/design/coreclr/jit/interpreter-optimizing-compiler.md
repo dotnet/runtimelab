@@ -1,0 +1,335 @@
+# An optimizing compiler for the CoreCLR interpreter
+
+Status: prototype, off by default. It builds on [dotnet/runtime#135775](https://github.com/dotnet/runtime/pull/135775) and
+[dotnet/runtime#132139](https://github.com/dotnet/runtime/pull/132139).
+
+## Overview
+
+CoreCLR's interpreter (`src/coreclr/interpreter` and `vm/interpexec.cpp`) compiles IL to bytecode and runs it. Its compiler is
+simple and fast: apart from a few peephole optimizations, one IL instruction becomes one bytecode instruction, and only a small
+set of intrinsics is expanded. That is the right trade-off for code that runs a few times. On platforms that do not allow new
+machine code at run time, however, the same bytecode is all that a hot method ever gets.
+
+This document describes a second compiler for hot methods. It is RyuJIT with a new target, `TARGET_INTERP`, that generates
+bytecode for the existing interpreter. Everything up to rationalized LIR is shared with the other targets, so the bytecode
+benefits from inlining, devirtualization, constant propagation, common subexpression elimination, loop optimizations, range check
+elimination, escape analysis and struct promotion. The output is data. No machine code is generated, and no memory has to become
+executable.
+
+### Goals
+
+- Higher throughput of interpreted code that runs often, without a change in behavior.
+- No measurable cost when it is not enabled, see [When the feature is off](#when-the-feature-is-off).
+- One interpreter: one bytecode format, one execution loop, one frame layout, one model for GC and exception handling.
+- Nothing to maintain twice. The optimizer has no IL importer and no optimizations of its own.
+
+### Not goals
+
+- Replacing the JIT where the JIT can be used.
+- Supporting every method. Methods that need something rare keep the bytecode of the interpreter's own compiler.
+
+## Components
+
+| Part | Location | Role |
+| --- | --- | --- |
+| Interpreter compiler (tier 0) | `interpreter/compiler.cpp` | Existing. Compiles every method on its first call. Emits counters if tiering is on. |
+| Optimizer (tier 1) | `jit/*interp.cpp`, `jit/targetinterp.h` | RyuJIT with `TARGET_INTERP`, built as `clrjit_universal_interp_<arch>`. |
+| Execution loop | `vm/interpexec.cpp`, `vm/interpexecjops.inl` | Existing. Has additional opcodes for the optimizer. |
+| Tiering | `vm/interptiering.cpp` | New. Decides which methods are compiled again. |
+
+### Configuration
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `DOTNET_InterpTieredCompilation` | 0 | 0: off. 1: compile hot methods again on a background thread. 2: compile them on the thread that runs them, for tests and for runtimes without threads. |
+| `DOTNET_InterpTieringThreshold` | 1000 (`3E8`) | How hot a method has to be. A call counts 32, a loop iteration counts 1. |
+| `DOTNET_InterpOptimizerName` | `clrjit_universal_interp_<arch>` | File name of the optimizer. It is loaded from the directory of the runtime. |
+
+As for all `DOTNET_` settings, numbers are hexadecimal.
+
+The optimizer is not part of the default build. The subset `clr.interpjit` builds it. If it is missing or cannot be loaded, or on
+an architecture other than x64 and arm64, a message is logged and the feature is off. Interpreted methods run as they do without
+the setting.
+
+### When the feature is off
+
+The optimizer is not loaded, no counters are emitted and no thread is created. Two changes to the interpreter apply in any case,
+because the opcodes are shared:
+
+- Loads and stores through a pointer with an address below 64 KB throw `NullReferenceException`, see [Null checks](#null-checks).
+  Before, only address zero did, and other small addresses ended the process.
+- Indirect calls and delegate calls remember the methods of the entry points that they have called.
+
+The handlers of the additional opcodes are at the end of the execution loop, so that those of the existing opcodes stay close
+together.
+
+## Two-step compilation
+
+1. `UnsafeJitFunction` compiles an interpreted method with the interpreter's compiler. If
+   `InterpreterTieringManager::IsEligible` agrees, it passes `CORJIT_FLAG_TIER0`, and the compiler emits `INTOP_TIER_COUNT` at the
+   entry of the method and in its loops. This instruction decrements `InterpMethod::tierCounter`.
+2. When the counter reaches zero, the execution loop calls `InterpreterTieringManager::OnMethodHot`, once per method. It appends
+   the method to a list and makes sure that a background worker runs.
+3. The worker calls `MethodDesc::JitCompileCode` with a `PrepareCodeConfig` for tier 1. This is the path that all compilations
+   take: it acquires the lock of the method, raises the events for profilers, EventPipe and perf map, and ends in
+   `UnsafeJitFunction`, now with `CORJIT_FLAG_TIER1`. `invokeCompileMethod` tries the optimizer first. If that returns
+   `CORJIT_SKIPPED`, the interpreter's compiler produces bytecode without counters.
+4. The new bytecode replaces the old one behind the existing entry point, see [Publishing](#publishing).
+
+The counter is not atomic. Threads that run a method at the same time may lose decrements, which delays the second compilation a
+little. An interlocked operation in every call would cost more.
+
+`TieredCompilationManager` is not involved, and stays disabled when methods are interpreted. Its background worker cannot be shared
+as it is, for these reasons:
+
+- It does not exist in runtimes without `FEATURE_TIERED_COMPILATION`, which requires `FEATURE_DYNAMIC_CODE_COMPILED`. These are the
+  runtimes that need the interpreter most.
+- It works on native code versions. It activates a new version by changing the entry point of the method, for which it needs call
+  counting stubs and entry points that can be backpatched. Here, the entry point and the code version stay the same.
+- Its timer delays the second compilation until no new methods have been called for a while, so that it does not compete with
+  startup. The first compilation of the interpreter is cheap, and its bytecode is slow, so waiting costs more here.
+
+If tiering for interpreted methods becomes permanent, the two workers could share the thread and the queue.
+
+### Methods that are not compiled again
+
+- Dynamic methods and IL stubs. They are often short-lived, and their resolvers keep track of one block of code only.
+- Code versions other than the default one, that is, methods that a profiler has rewritten (ReJIT).
+- Methods of modules with Edit and Continue enabled, and methods with optimizations disabled.
+- All methods, if a profiler has disabled tiered compilation.
+- Methods that become hot while a debugger is attached. Breakpoints are patched into the bytecode.
+
+### Frames that already run
+
+A frame keeps the bytecode that it was started with. Only calls that start after the replacement run the optimized version, so a
+method that is called once and then loops for a long time stays in tier 0. See [Open points](#open-points).
+
+## Publishing
+
+There are two ways to the bytecode of a method: its entry point (an `InterpreterPrecode` or a portable entry point), and
+`MethodDesc::m_interpreterCode`, which the execution loop uses for direct calls.
+
+- The entry point never changes. Its pointer to the bytecode is replaced with a store-release, so that a thread that reads the new
+  pointer also sees the contents of the new bytecode.
+- `m_interpreterCode` is then replaced with a compare-exchange against the old bytecode.
+- Between the two stores, some calls run the old bytecode and others the new one. Both are correct, and nothing requires that all
+  threads switch at the same moment.
+- `MethodDesc::JitCompileCode` serializes compilations of a method, so the second one normally starts after the first one has
+  published its entry point. The lock is skipped when it would cause a deadlock between class constructors, so two threads can do
+  the first compilation. The first entry point to be published wins, and the other thread then sets `m_interpreterCode` to the
+  bytecode that this entry point has by now (`SetInterpreterCodeFromEntryPoint` in `prestub.cpp`).
+
+## Memory and lifetime
+
+Both versions of the bytecode, with their GC, exception and debug information, are allocated from the code heap of the method's
+`LoaderAllocator` and are freed with it. The old version is not freed earlier, because frames may still run it. The tier-0 code of
+the JIT is treated in the same way.
+
+Waiting for the second compilation does not keep a collectible assembly alive. The list holds a short weak handle to the managed
+object of the `LoaderAllocator`. The worker turns it into a strong reference while it compiles, and drops the method if the object
+is gone.
+
+The worker thread exits when it has had nothing to do for four seconds. If the thread cannot be created or if memory runs out,
+the affected method keeps its bytecode, and the program does not notice.
+
+## The optimizer
+
+### Compilation phases
+
+The phases up to rationalization are those of the other targets. Lowering, register allocation and the native emitter do not run.
+`InterpCodeGen` in `codegeninterp.cpp` generates bytecode from LIR.
+
+`TARGET_INTERP` has 64-bit little-endian target properties. All parameters are passed on the interpreter stack, in IL order.
+
+### Inlining
+
+Inlining is the most important optimization here. RyuJIT weighs the size of the callee against the size of the call, multiplied by
+the expected benefit. For compiled code a call without arguments counts as 5.5 bytes. For the interpreter, a call costs about as
+much as ten simple instructions, so 40 bytes are added (`DefaultPolicy::DetermineCallsiteNativeSizeEstimate`). The limits for the
+IL size and the number of basic blocks of a callee are twice as high as for compiled code. Higher limits make the bytecode larger
+and the compilation slower without further benefit.
+
+None of this applies to a callee that has machine code, because the inlined copy is interpreted. The runtime marks these methods
+when interpreted code calls them (`MethodDesc::PoisonInterpreterCode`), and reports them to the optimizer with
+`CORINFO_FLG_COMPILED`.
+
+Inlining also stops when the method has about 200 locals, instead of about 900. The memory that the largest compilation needs
+often stays with the process, and a few methods needed five times as much as all others. The limit does not make the code
+measurably slower.
+
+Methods that would need a GS cookie, for example because of a small `localloc`, are not inlined, because the caller could not be
+optimized then. Every `async` method calls such methods.
+
+### Frame
+
+Every value has a slot in the interpreter frame:
+
+```text
+parameters | constants | locals | locals to zero | GC locals | GC temporaries | other temporaries | outgoing arguments
+```
+
+Slots have eight bytes, and structs take as many as they need. Fields of promoted structs have their own slots, or stay in the
+parent if the promotion is dependent. Temporaries are assigned while code is generated, but the layout needs to know their number.
+The code is therefore generated twice: the first pass counts, and the second pass uses the final offsets.
+
+### Instruction selection
+
+Dispatch is the main cost of an interpreter, so the number of executed instructions matters more than what each of them does. A
+node is *contained* in its user when there is an opcode for the combination. Each block is analyzed for this before its code is
+generated. The `INTOP_J_*` opcodes cover
+
+- compare and branch, also with an immediate operand,
+- arithmetic with an immediate operand, or with a field as the second operand, and common pairs of operations,
+- loads and stores with an offset or a scaled index, and of array elements with a range check,
+- the addition of a value to a field,
+- the load of a field through another field, and two moves in a row,
+- the increment, compare and branch at the end of counted loops,
+- block and struct copies, and calls whose result goes directly to a local.
+
+A node is contained only if nothing between it and its user can change its value or observe that its side effects have moved.
+Some pairs, such as two moves, are only visible while the code is generated. An instruction is then combined with the previous one,
+unless a branch can go in between.
+
+An opcode has to earn its place. Each group of opcodes was left out in turn, and the groups without a measurable effect were
+removed again, for example branches that compare a field with a constant, conditional selection and the address of an array
+element.
+
+### Calls
+
+The optimizer uses the call opcodes of the interpreter's compiler, and its conventions. Arguments are written to the outgoing
+area, which becomes the parameter area of the callee. Results are written in units of eight bytes. A struct result therefore goes
+directly to its destination only if it fills complete slots, and through a temporary otherwise (`InterpCodeGen::FillsSlots`).
+
+Native functions can write a struct result while they still read the memory that their arguments point to, for example in
+`x = Native(&x)`. These results always go through a temporary (`InterpCodeGen::IsNativeStructCall`).
+
+P/Invoke methods without marshalling are called with `INTOP_CALL_PINVOKE`, and all others through their IL stub. The two compilers
+have to make the same choice, because the call stub of a method remembers its target.
+
+### Null checks
+
+RyuJIT folds field offsets into addresses, so an access through a null reference has a small address that is not always zero. The
+load and store opcodes treat every address in the null area as a null reference. The limit is 64 KB (1 KB on wasm), as for access
+violations in compiled code. RyuJIT emits explicit null checks for larger offsets.
+
+### Hardware-dependent members
+
+A result must not change when a method is optimized. Tier 0 calls members such as `Vector128.IsHardwareAccelerated`,
+`double.MaxNative` and `Vector128.Sum`, whose precompiled versions use the instructions of the hardware. The optimizer calls them
+too. It neither knows their value nor inlines their IL, which can have other results. Therefore it cannot remove the code for
+hardware that does not support an instruction. Only the payload and the sign of a NaN can change.
+
+### Memory model
+
+A barrier follows volatile loads and precedes volatile stores. `Interlocked` methods use the existing opcodes.
+
+### GC information
+
+The information uses the existing encoder and decoder, with offsets relative to the frame.
+
+- Locals and temporaries with references are *untracked*: they are zeroed on entry and reported for the whole method. References,
+  byrefs and other values use different temporaries, so that a slot never changes its kind.
+- Outgoing arguments are reported as pinned interior pointers during the call instruction, also while the runtime looks up the
+  target, because the callee can report them as well.
+
+An object can stay alive until the method that used it returns, also if the method that used it was inlined. That is allowed, and
+the JIT does the same without optimizations. Two tests expect exact lifetimes and fail: `JIT/Methodical/Arrays/misc/arrres_il_r`
+and `JIT/Directed/lifetime/lifetime1`.
+
+The JIT already computes the lifetimes, and reporting them would also save zeroing the slots. The difficulty is that an interpreter
+frame that waits for a callee has the same code offset as the instruction after the call. The destination of the call has no valid
+value at the first time, and must be reported at the second. The stack walk would have to tell the two apart.
+
+### Exceptions
+
+Clauses are reported in bytecode offsets. As in tier 0, handlers run in the frame of their method and are not separate funclets.
+Values that are live into handlers need no special treatment, because every value is in memory.
+
+The optimizer leaves out branches to the next instruction, so a call can be the last instruction of a try region. While a call is in
+progress, the IP of the frame is the return address, which is then outside the region. The runtime therefore has to attribute
+exceptions from preparing the target to the call, as it does for exceptions from the called method.
+
+### Debugging and profiling
+
+- IL offsets follow the rules of the native targets. Code of an inlined method belongs to the call. Stack traces show line numbers.
+- Breakpoints and steps work as in the bytecode of tier 0. The debugger has to know the branches in order to step over them, see
+  `InterpOpIsCondBranch` in `intops.h`.
+- If a debugger attaches later, a method can have two versions, and frames from before the replacement still run the old one.
+  `InterpMethod::pReplacedCode` leads to it, so that breakpoints are set in both versions, and addresses in the old one belong to
+  the right debug information.
+- Locations of variables are not reported.
+- Profilers and event listeners see the second compilation in the same way as any other compilation of a method.
+
+## Fallback
+
+The optimizer finds out whether it supports a method before it allocates memory for the result. It returns `CORJIT_SKIPPED` for
+
+- exception filters,
+- runtime async methods,
+- explicit tail calls that would need a helper, because the helpers identify the caller by its native return address, and `jmp`,
+- `varargs` methods and methods with `UnmanagedCallersOnlyAttribute`,
+- `localloc`, unless it is small and has a constant size,
+- parameters and arguments that need an alignment of more than eight bytes,
+- methods that need a GS cookie,
+- LIR nodes without an implementation.
+
+The caller then uses the interpreter's compiler. This keeps the optimizer simple: a gap costs performance, not correctness.
+
+## Relation to the interpreter's compiler
+
+There are three ways to combine the two compilers.
+
+1. **Two libraries** (this prototype). It is the easiest to evaluate. The cost is a second library of about 1.9 MB on arm64 (0.8 MB
+   with gzip, 0.6 MB with xz).
+2. **One library, two importers.** The interpreter's compiler is linked with the optimizer. This removes duplicated infrastructure,
+   such as the GC information encoder and the host interface, but not the second IL importer.
+3. **One library, one importer.** RyuJIT with `TARGET_INTERP` and minimal optimizations also compiles the first version, and the
+   existing compiler is removed.
+
+The third way is the cleanest and could be the end state. It has two conditions: the optimizer has to support every method, and its
+throughput without optimizations has to be close to that of the existing compiler. The tiering part does not depend on the choice,
+because it only uses `ICorJitCompiler`.
+
+Configurations where size matters most can leave out the optimizer and its opcodes. Nothing else depends on them.
+
+## Static linking
+
+Runtimes without `FEATURE_DYNAMIC_CODE_COMPILED` contain the interpreter's compiler instead of loading it. This applies to iOS,
+tvOS, Mac Catalyst and wasm. On x64 and arm64, these runtimes can contain the optimizer as well, if they are built with
+`/p:FeatureStaticInterpreterOptimizer=true` (`FEATURE_STATIC_INTERPRETER_OPTIMIZER` in CMake). It is off by default because of the
+size. Without it, `DOTNET_InterpTieredCompilation` has no effect there.
+
+- The two compilers and the runtime are linked together, but the optimizer is built for another target. Functions and classes that
+  exist twice, such as `getJit` and the encoder of the GC information, have other names in the optimizer
+  (`jit/static/CMakeLists.txt`).
+- `FEATURE_INTERPRETER_DIRECT_CALLS` is off in these builds. It removes the virtual functions of `ICorJitInfo`, and the optimizer
+  calls the runtime through them.
+- The optimizer needs no executable memory, and no code is loaded or generated at run time.
+- The library `coreclr` grows by 1.9 MB on arm64, or 0.6 MB compressed.
+
+This was tested on macOS arm64 with `FEATURE_DYNAMIC_CODE_COMPILED=0`, which is the configuration of iOS, also with
+`DOTNET_ReadyToRun=0` in a process that could not get any executable memory.
+
+## Testing
+
+- `src/tests/JIT/interpreter/Optimizer` contains a test for each problem that was found so far. It runs in both modes. One test
+  checks that methods are really optimized. It does nothing if the build does not contain the optimizer, so CI needs a leg that
+  builds `clr.interpjit`.
+- With `DOTNET_InterpMode=1`, `DOTNET_InterpTieredCompilation=2` and `DOTNET_InterpTieringThreshold=1`, every eligible method is
+  compiled by the optimizer when it is first called, including those of the libraries. The test scenario `interpmode1_optimized`
+  runs the existing tests with these settings. The IL tests under `src/tests/JIT` are especially useful, because the optimizer
+  has to handle IL that no C# compiler generates.
+- `DOTNET_InterpTieredCompilation=1` tests the replacement of bytecode while methods run, and methods that are called by both kinds
+  of bytecode. The test scenario is `interpmode1_tiering`.
+- Checked builds validate the IR after each phase, as for other targets. `DOTNET_JitDump` works and ends with the bytecode.
+  In these builds, `DOTNET_JitDisasm` prints the bytecode of a method, and the dump of a method that was skipped contains the reason.
+  `DOTNET_JitDisasmSummary` lists the methods that the optimizer has compiled. It works in release builds too.
+
+## Open points
+
+- **On-stack replacement.** The mechanism of the JIT fits: the optimized version can use the same frame base, find the locals of
+  tier 0 at their old offsets and place its own slots behind them. `INTOP_TIER_COUNT` in loops would be the patchpoint.
+- **Profile data.** Tier 0 could collect block counts and class profiles for the optimizer.
+- **32-bit targets.** The code generator assumes that a pointer fills a slot.
+- **Dynamic methods.** Freeing two versions needs a change in their resolvers.
+- **Variable locations** for debuggers.
