@@ -137,6 +137,26 @@ public unsafe class InterpreterOptimizer
         }
     }
 
+    [MethodImpl(NoInlining)]
+    private static string CallExcluded() =>
+        InterpreterOptimizerInlinee.Inlinee() + InterpreterOptimizerExcluded.NotInlined() + InterpreterOptimizerExcluded.NotInlinedGeneric<Outer>();
+
+    [Fact]
+    public static void ExcludedAssembliesAreNotOptimized()
+    {
+        if (HasOptimizer())
+        {
+            for (int i = 0; i < WarmUp; i++)
+            {
+                Assert.Equal("Inlinee!!", InterpreterOptimizerExcluded.CallInlinee());
+            }
+
+            // Methods are optimized in the order in which they get hot. When this one is done, the other would be as well.
+            CheckOptimized(CallExcluded, "CallExcluded!NotInlined!NotInlinedGeneric!");
+            Assert.Equal("Inlinee!!", InterpreterOptimizerExcluded.CallInlinee());
+        }
+    }
+
     // ------------------------------------------------------------------------------------------------------------
     // Struct results of calls. The interpreter writes results in units of eight bytes.
 

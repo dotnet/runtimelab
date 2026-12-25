@@ -38,6 +38,14 @@ public:
         s_mode = Mode::Disabled;
     }
 
+    // Whether DOTNET_InterpTieringExcludeAssemblies lists the assembly of the method. Its methods keep the bytecode of the
+    // interpreter's own compiler, and they are not inlined into optimized methods.
+    static bool IsExcluded(MethodDesc* pMD)
+    {
+        WRAPPER_NO_CONTRACT;
+        return (s_pExcludedAssemblies != NULL) && s_pExcludedAssemblies->IsInList(pMD->GetModule()->GetAssembly()->GetSimpleName());
+    }
+
     // Whether the first compilation of the code version should count calls and loop iterations
     static bool IsEligible(NativeCodeVersion codeVersion);
 
@@ -61,6 +69,7 @@ private:
     static void Optimize(MethodDesc* pMD);
 
     static Mode s_mode;
+    static AssemblyNamesList* s_pExcludedAssemblies; // NULL if there are none
     static CrstStatic s_lock; // protects the fields below
     static CLREventStatic s_workAvailableEvent;
     static WorkItem* s_pFirst;

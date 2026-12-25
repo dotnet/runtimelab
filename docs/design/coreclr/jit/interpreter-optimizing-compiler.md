@@ -44,6 +44,7 @@ executable.
 | --- | --- | --- |
 | `DOTNET_InterpTieredCompilation` | 0 | 0: off. 1: compile hot methods again on a background thread. 2: compile them on the thread that runs them, for tests and for runtimes without threads. |
 | `DOTNET_InterpTieringThreshold` | 1000 (`3E8`) | How hot a method has to be. A call counts 32, a loop iteration counts 1. |
+| `DOTNET_InterpTieringExcludeAssemblies` | none | Simple names of assemblies, separated by semicolons or white space. Case does not matter. Their methods are not optimized. |
 | `DOTNET_InterpOptimizerName` | `clrjit_universal_interp_<arch>` | File name of the optimizer. It is loaded from the directory of the runtime. |
 
 As for all `DOTNET_` settings, numbers are hexadecimal.
@@ -97,6 +98,9 @@ If tiering for interpreted methods becomes permanent, the two workers could shar
 - Dynamic methods and IL stubs. They are often short-lived, and their resolvers keep track of one block of code only.
 - Code versions other than the default one, that is, methods that a profiler has rewritten (ReJIT).
 - Methods of modules with Edit and Continue enabled, and methods with optimizations disabled.
+- Methods of the assemblies that `DOTNET_InterpTieringExcludeAssemblies` lists, for example because the optimizer has a problem
+  with one of them. They are not inlined into optimized methods either. What counts is the assembly that contains the IL: generic
+  methods of other assemblies are optimized, even if they are instantiated over types of a listed one.
 - All methods, if a profiler has disabled tiered compilation.
 - Methods that become hot while a debugger is attached. Breakpoints are patched into the bytecode.
 

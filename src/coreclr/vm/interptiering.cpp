@@ -9,6 +9,7 @@
 #include "interptiering.h"
 
 InterpreterTieringManager::Mode InterpreterTieringManager::s_mode = Mode::Disabled;
+AssemblyNamesList* InterpreterTieringManager::s_pExcludedAssemblies = NULL;
 CrstStatic InterpreterTieringManager::s_lock;
 CLREventStatic InterpreterTieringManager::s_workAvailableEvent;
 InterpreterTieringManager::WorkItem* InterpreterTieringManager::s_pFirst = NULL;
@@ -83,6 +84,14 @@ void InterpreterTieringManager::StaticInitialize()
 #endif
             break;
     }
+
+    NewArrayHolder<WCHAR> wszExcludedAssemblies;
+    IfFailThrow(CLRConfig::GetConfigValue(CLRConfig::EXTERNAL_InterpTieringExcludeAssemblies, &wszExcludedAssemblies));
+    if ((wszExcludedAssemblies != NULL) && (wszExcludedAssemblies[0] != W('\0')))
+    {
+        s_pExcludedAssemblies = new AssemblyNamesList(wszExcludedAssemblies);
+    }
+
     s_lock.Init(CrstLeafLock);
     s_workAvailableEvent.CreateAutoEvent(false);
 }
@@ -106,6 +115,7 @@ bool InterpreterTieringManager::IsEligible(NativeCodeVersion codeVersion)
         codeVersion.IsDefaultVersion() &&
 
         !pMD->IsJitOptimizationDisabled() &&
+        !IsExcluded(pMD) &&
 #ifdef FEATURE_METADATA_UPDATER
         !pMD->GetModule()->IsEditAndContinueEnabled() &&
 #endif

@@ -16,11 +16,13 @@
   <ItemGroup>
     <!-- Interpret this assembly and compile the others. Methods are optimized on a background thread. -->
     <CLRTestEnvironmentVariable Include="DOTNET_Interpreter" Value="InterpreterOptimizer*:*" />
+    <CLRTestEnvironmentVariable Include="DOTNET_InterpTieringExcludeAssemblies" Value="InterpreterOptimizerExcludedLib" />
     <CLRTestEnvironmentVariable Include="DOTNET_InterpTieredCompilation" Value="1" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="InterpreterOptimizer.cs" />
     <ProjectReference Include="InterpreterOptimizerLib.csproj" />
+    <ProjectReference Include="InterpreterOptimizerExcludedLib.csproj" />
     <NativeProjectReference Include="../CMakeLists.txt" />
     <ProjectReference Include="$(TestLibraryProjectPath)" />
   </ItemGroup>

@@ -11462,6 +11462,24 @@ LPVOID CEEInfo::GetCookieForInterpreterCalliSig(CORINFO_SIG_INFO* szMetaSig)
 // Forward declare the function for mapping MetaSig to a cookie.
 InterpreterCalliCookie GetCookieForCalliSig(MetaSig metaSig, MethodDesc *pContextMD);
 
+CorInfoInline CInterpreterJitInfo::canInline(CORINFO_METHOD_HANDLE hCaller, CORINFO_METHOD_HANDLE hCallee)
+{
+    CONTRACTL {
+        THROWS;
+        GC_TRIGGERS;
+        MODE_PREEMPTIVE;
+    } CONTRACTL_END;
+
+    if (InterpreterTieringManager::IsExcluded(GetMethod(hCallee)))
+    {
+        // Not INLINE_NEVER, which would also keep the JIT from inlining the method
+        reportInliningDecision(hCaller, hCallee, INLINE_FAIL, "Inlinee is in an assembly that is excluded from interpreter tiering");
+        return INLINE_FAIL;
+    }
+
+    return CEEInfo::canInline(hCaller, hCallee);
+}
+
 LPVOID CInterpreterJitInfo::GetCookieForInterpreterCalliSig(CORINFO_SIG_INFO* szMetaSig)
 {
     InterpreterCalliCookie result = NULL;

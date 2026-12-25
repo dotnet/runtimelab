@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
 // The methods of this assembly are compiled by the JIT while the test is interpreted, so they provide the expected
@@ -16,6 +17,17 @@ public struct ThreeBytes
 {
     public byte A, B, C;
     public ThreeBytes(byte a, byte b, byte c) { A = a; B = b; C = c; }
+}
+
+// Interpreted because of its name
+public static class InterpreterOptimizerInlinee
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static string NameOfCaller() => new StackFrame(1).GetMethod().Name;
+
+    // Returns the name of its caller if it is inlined, otherwise its own name
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static string Inlinee() => NameOfCaller() + "!";
 }
 
 public static class Compiled
