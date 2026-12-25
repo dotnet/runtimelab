@@ -2304,6 +2304,9 @@ public:
         m_pTopInterpMethodContextFrame = pTopInterpMethodContextFrame;
     }
 
+    // Make the frame that the execution resumes in after a catch the topmost one. The frames that it called are gone.
+    void SetResumeAfterCatchFrame(InterpMethodContextFrame* pResumeFrame, const int32_t* resumeIP);
+
 #endif // DACCESS_COMPILE
 
     BOOL NeedsUpdateRegDisplay_Impl()

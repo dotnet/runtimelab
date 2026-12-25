@@ -2025,6 +2025,15 @@ void InterpreterCodeManager::ResumeAfterCatch(CONTEXT *pContext, size_t targetSS
 {
     TADDR resumeSP = GetSP(pContext);
     TADDR resumeIP = GetIP(pContext);
+
+    // The C++ exception thrown below unwinds the native frames up to the InterpExecMethod that runs the target frame. Holders
+    // in these frames can switch the GC mode, so a GC can run before the InterpExecMethod gets the exception. The frames of the
+    // interpreted methods called by the target frame are dead and the catch funclet has reused their part of the interpreter
+    // stack, so they must not be reported any more. Make the target frame the topmost one, at the address where it resumes.
+    Frame *pFrame = GetThread()->GetFrame();
+    _ASSERTE((pFrame != FRAME_TOP) && (pFrame->GetFrameIdentifier() == FrameIdentifier::InterpreterFrame));
+    ((InterpreterFrame*)pFrame)->SetResumeAfterCatchFrame((InterpMethodContextFrame*)resumeSP, (const int32_t*)resumeIP);
+
     ThrowResumeAfterCatchException(resumeSP, resumeIP);
 }
 

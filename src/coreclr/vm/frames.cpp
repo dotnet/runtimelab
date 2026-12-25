@@ -1829,6 +1829,35 @@ PTR_InterpMethodContextFrame InterpreterFrame::GetTopInterpMethodContextFrame()
     return pFrame;
 }
 
+#ifndef DACCESS_COMPILE
+void InterpreterFrame::SetResumeAfterCatchFrame(InterpMethodContextFrame* pResumeFrame, const int32_t* resumeIP)
+{
+    CONTRACTL
+    {
+        NOTHROW;
+        GC_NOTRIGGER;
+        MODE_COOPERATIVE;
+        PRECONDITION(CheckPointer(pResumeFrame));
+        PRECONDITION(CheckPointer(resumeIP));
+    }
+    CONTRACTL_END;
+
+    InterpMethodContextFrame* pFrame = GetTopInterpMethodContextFrame();
+    while (pFrame != pResumeFrame)
+    {
+        // The resume frame has to belong to this InterpreterFrame
+        _ASSERTE(pFrame != NULL);
+        pFrame->ip = NULL;
+        pFrame = pFrame->pParent;
+    }
+
+    pResumeFrame->ip = resumeIP;
+    m_pTopInterpMethodContextFrame = pResumeFrame;
+    m_isFaulting = false;
+    m_isPreparingCall = false;
+}
+#endif // DACCESS_COMPILE
+
 void InterpreterFrame::SetContextToInterpMethodContextFrame(T_CONTEXT * pContext)
 {
     PTR_InterpMethodContextFrame pFrame = GetTopInterpMethodContextFrame();
