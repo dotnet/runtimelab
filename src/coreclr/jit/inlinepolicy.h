@@ -116,6 +116,7 @@ public:
         , m_InsideThrowBlock(false)
         , m_IsIntrinsicType(false)
         , m_MayReturnSmallArray(false)
+        , m_HasCompiledCode(false)
     {
         // empty
     }
@@ -194,6 +195,7 @@ protected:
     bool                    m_InsideThrowBlock           : 1;
     bool                    m_IsIntrinsicType            : 1;
     bool                    m_MayReturnSmallArray        : 1;
+    bool                    m_HasCompiledCode            : 1;
 };
 
 // ExtendedDefaultPolicy is a slightly more aggressive variant of

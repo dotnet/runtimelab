@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 using System;
 using System.Threading;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.IO;
 using System.Security;
@@ -408,6 +409,7 @@ exit:
     }
     
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Scenario9HelperInner()
     {
         try
@@ -421,6 +423,7 @@ exit:
         }
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Scenario9Helper()
     {
         try

@@ -11259,6 +11259,11 @@ void Compiler::impCheckCanInline(GenTreeCall*           call,
 
         bool const forceInline = (pParam->methAttr & CORINFO_FLG_FORCEINLINE) != 0;
 
+#ifdef TARGET_INTERP
+        inlineResult->NoteBool(InlineObservation::CALLEE_HAS_COMPILED_CODE,
+                               (pParam->methAttr & CORINFO_FLG_COMPILED) != 0);
+#endif // TARGET_INTERP
+
         compiler->impCanInlineIL(ftn, &methInfo, forceInline, inlineResult);
 
         if (inlineResult->IsFailure())

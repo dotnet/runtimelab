@@ -6756,7 +6756,7 @@ int Compiler::compCompileHelper(CORINFO_MODULE_HANDLE classPtr,
 #ifdef DEBUG
         unsigned methAttr_Old  = impInlineInfo->inlineCandidateInfo->methAttr;
         unsigned methAttr_New  = info.compCompHnd->getMethodAttribs(info.compMethodHnd);
-        unsigned flagsToIgnore = CORINFO_FLG_DONT_INLINE | CORINFO_FLG_FORCEINLINE;
+        unsigned flagsToIgnore = CORINFO_FLG_DONT_INLINE | CORINFO_FLG_FORCEINLINE | CORINFO_FLG_COMPILED;
         assert((methAttr_Old & (~flagsToIgnore)) == (methAttr_New & (~flagsToIgnore)));
 #endif
 
