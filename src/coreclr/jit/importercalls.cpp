@@ -5889,9 +5889,10 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
 #endif // FEATURE_HW_INTRINSICS
 
 #ifdef TARGET_INTERP
-                if (!isMagnitude && !isNumber)
+                if (!isMagnitude && !isNative && !isNumber)
                 {
                     // j.max and j.min return a NaN argument and order the two zeros, like Math.Max and Math.Min.
+                    // MaxNative and MinNative don't on x64.
                     GenTree* op2 = impImplicitR4orR8Cast(impPopStack().val, callType);
                     GenTree* op1 = impImplicitR4orR8Cast(impPopStack().val, callType);
 
