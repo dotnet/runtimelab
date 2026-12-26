@@ -1376,6 +1376,85 @@ public unsafe class InterpreterOptimizer
     }
 
     // ------------------------------------------------------------------------------------------------------------
+    // The size of the frame has a limit, because it contains the locals of inlined methods that are never called
+
+    [InlineArray(10_000)]
+    private struct LargeStruct
+    {
+        public byte First;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int ReadLargeStruct(ref LargeStruct s) => s.First;
+
+    [MethodImpl(AggressiveInlining)]
+    private static int UseLargeStruct(int value)
+    {
+        LargeStruct s = default;
+        s.First = (byte)value;
+        return ReadLargeStruct(ref s);
+    }
+
+    [MethodImpl(NoInlining)]
+    private static int CountRecursively(int count) => (count > 0) ? 1 + CountRecursively(count - 1) : (count == 0) ? 0 : UseLargeStruct(count);
+
+    [Fact]
+    public static void RecursionWithLargeStructs()
+    {
+        for (int i = 0; i < 20; i++)
+        {
+            Assert.Equal(2000, CountRecursively(2000));
+        }
+        Thread.Sleep(100); // for a compilation in the background
+        Assert.Equal(2000, CountRecursively(2000));
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 60_000_000)]
+    private struct HugeStruct
+    {
+        [FieldOffset(0)]
+        public long Value;
+    }
+
+    [MethodImpl(NoInlining)]
+    private static long ReadHugeStruct(ref HugeStruct s) => s.Value;
+
+    [MethodImpl(AggressiveInlining)]
+    private static long UseHugeStructs(long value)
+    {
+        Unsafe.SkipInit(out HugeStruct a);
+        Unsafe.SkipInit(out HugeStruct b);
+        Unsafe.SkipInit(out HugeStruct c);
+        Unsafe.SkipInit(out HugeStruct d);
+        Unsafe.SkipInit(out HugeStruct e);
+        a.Value = b.Value = c.Value = d.Value = e.Value = value;
+        return ReadHugeStruct(ref a) + ReadHugeStruct(ref b) + ReadHugeStruct(ref c) + ReadHugeStruct(ref d) + ReadHugeStruct(ref e);
+    }
+
+    // The second call would overflow the stack, but it never happens. A frame that contains the locals of that method
+    // would be too large as well, so this method must stay as it is.
+    [MethodImpl(NoInlining)]
+    private static long NeverUseHugeStructs(long value) => (value >= 0) ? value * 3 : UseHugeStructs(value);
+
+    [Fact]
+    public static void HugeFrames()
+    {
+        if (!HasOptimizer())
+        {
+            return; // the JIT has no such limit
+        }
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(i * 3L, NeverUseHugeStructs(i));
+        }
+        Thread.Sleep(100); // for a compilation in the background
+        for (int i = 0; i < WarmUp; i++)
+        {
+            Assert.Equal(i * 3L, NeverUseHugeStructs(i));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
     // Memory order of volatile accesses
 
     private class Message

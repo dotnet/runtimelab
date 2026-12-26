@@ -206,6 +206,10 @@ commits 1 MB at first and more when a frame does not fit. Each interpreted call 
 now be used up first. The interpreter checks both. These 48 bytes are only given back when `InterpExecMethod` returns, so when they
 add up to 64 KB, the next call starts another one.
 
+Inlining a method with large structs could still make a recursion overflow, even if the inlined method is never called. A method
+therefore stays in tier 0 if its frame would be larger than 2 KB and more than eight times as large as its own locals and
+evaluation stack, or larger than 1 MB.
+
 Memory for `localloc` comes from the allocator that the interpreter's compiler uses as well, and is freed when the method returns.
 There is no GS cookie, as in tier 0. Return addresses are not stored in the interpreter frame, so an overflow cannot change them.
 

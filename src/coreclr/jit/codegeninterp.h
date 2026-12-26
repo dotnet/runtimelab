@@ -286,6 +286,8 @@ class InterpCodeGen
     void    EmitCall(GenTreeCall* call, int32_t dst);
     bool    TryEmitHelper(GenTreeCall* call, int32_t dst);
     void    EmitArg(int32_t dst, CallArg& arg);
+    void    CheckFrameSize(int32_t size);
+    void    CheckFrameGrowth();
     int32_t PlaceArg(int32_t* next, ClassLayout* structLayout);
     int32_t ArgumentSlot(int32_t index);
 

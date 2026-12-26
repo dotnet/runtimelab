@@ -2449,12 +2449,49 @@ void InterpCodeGen::EmitArg(int32_t dst, CallArg& arg)
     ReleaseConsumed(mark);
 }
 
+//------------------------------------------------------------------------
+// CheckFrameSize: Give up on a method that needs too large a frame. The limit is far below the size of the interpreter
+// stack, and keeps all offsets in the range that EncodeRelease can store.
+//
+void InterpCodeGen::CheckFrameSize(int32_t size)
+{
+    const int32_t MaxFrameSize = 1024 * 1024;
+    if (size > MaxFrameSize)
+    {
+        Bailout("frame size");
+    }
+}
+
+//------------------------------------------------------------------------
+// CheckFrameGrowth: Give up on a method if inlining has made its frame much larger, because a recursion could overflow
+// the stack then. The frame contains the locals of all inlined methods, also of the ones that are never called.
+// The stack is eight times as large as an interpreter without inlining needs (INTERP_STACK_SIZE), so the frame may be
+// eight times as large as what the method itself needs for its locals and its evaluation stack.
+//
+void InterpCodeGen::CheckFrameGrowth()
+{
+    const size_t MaxGrowth = 8;
+    const size_t AnySize   = 2048; // Small frames don't matter
+
+    size_t size = m_compiler->info.compMaxStack * (size_t)8;
+    for (unsigned lclNum = 0; lclNum < m_compiler->info.compLocalsCount; lclNum++)
+    {
+        LclVarDsc* varDsc = m_compiler->lvaGetDesc(lclNum);
+        size += varTypeIsStruct(varDsc) ? roundUp(varDsc->GetLayout()->GetSize(), 8u) : 8;
+    }
+    if ((size_t)(m_callArgs + m_maxCallArgs) > max(size * MaxGrowth, AnySize))
+    {
+        Bailout("frame growth");
+    }
+}
+
 // PlaceArg: Get the frame offset of the next argument or parameter, see InterpClassifier::PlaceArg.
 int32_t InterpCodeGen::PlaceArg(int32_t* next, ClassLayout* structLayout)
 {
     unsigned nextOffset = (unsigned)*next;
     int32_t  offset     = (int32_t)InterpClassifier::PlaceArg(m_compiler, &nextOffset, structLayout);
     *next               = (int32_t)nextOffset;
+    CheckFrameSize(*next);
     return offset;
 }
 
@@ -4713,6 +4750,7 @@ void InterpCodeGen::Layout()
         PlacedLocal local;
         local.lclNum    = lclNum;
         local.slotCount = varTypeIsStruct(varDsc) ? roundUp(varDsc->GetLayout()->GetSize(), 8u) / 8 : 1;
+        CheckFrameSize((int32_t)local.slotCount * 8);
         local.first     = 0;
         local.last      = INT32_MAX;
         local.zeroed    = !isRetBuf && varDsc->HasGCPtr();
@@ -4748,6 +4786,7 @@ void InterpCodeGen::Layout()
             if (slot == BAD_VAR_NUM)
             {
                 m_lclOffset[local.lclNum] = (int32_t)PlaceLocal(local, plainSlots, /* canGrow */ true) * 8;
+                CheckFrameSize((int32_t)plainSlots.size() * 8);
                 continue;
             }
             local.zeroed = true;
@@ -4755,6 +4794,7 @@ void InterpCodeGen::Layout()
         else
         {
             slot = PlaceLocal(local, m_zeroedSlots, /* canGrow */ true);
+            CheckFrameSize((int32_t)m_zeroedSlots.size() * 8);
         }
         m_lclOffset[local.lclNum] = (int32_t)slot * 8;
     }
@@ -4765,6 +4805,7 @@ void InterpCodeGen::Layout()
         {
             m_retHome = next;
             next += (int32_t)roundUp(m_retLayout->GetSize(), 8u);
+            CheckFrameSize(next);
         }
         for (size_t i = 0; i < m_structTemps.size(); i++)
         {
@@ -4772,6 +4813,7 @@ void InterpCodeGen::Layout()
             {
                 m_structTemps[i].offset = next;
                 next += (int32_t)roundUp(m_structTemps[i].layout->GetSize(), 8u);
+                CheckFrameSize(next);
             }
         }
     };
@@ -5446,6 +5488,8 @@ void InterpCodeGen::CompileMethod(void** methodCodePtr, uint32_t* methodCodeSize
     }
     Layout();
     EmitAll();
+    CheckFrameSize(m_callArgs + m_maxCallArgs);
+    CheckFrameGrowth();
 #if INTERP_USE_HANDLER_FUNCTIONS
     if (comp->opts.OptimizationEnabled() INDEBUG(&&(JitConfig.JitInterpCombine() != 0)))
     {
