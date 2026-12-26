@@ -271,7 +271,7 @@ Known so far:
 - `GC/API/GC/Finalize`, `GC/API/GC/GetGenerationWR` and `GC/API/GC/KeepAliveNull`
 - `GC/API/GCHandle/HandleCopy` and `GC/API/GCHandle/Weak`
 - `GC/API/WeakReference/Finalize`
-- `GC/Features/KeepAlive/keepaliveother/keepalivescope`
+- `GC/Features/Finalizer/finalizeio/finalizeio` and `GC/Features/KeepAlive/keepaliveother/keepalivescope`
 - `GC/Scenarios/DoublinkList/doublinknoleak`, `GC/Scenarios/Dynamo/dynamo` and `GC/Scenarios/Samples/gc`
 
 All except `arrres_il_r` pass without inlining (`DOTNET_JitNoInline=1` in checked builds).
