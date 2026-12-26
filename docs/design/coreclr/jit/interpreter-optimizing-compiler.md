@@ -163,6 +163,10 @@ to the optimizer with `CORINFO_FLG_COMPILED` (`MethodDesc::IsExpectedToRunMachin
 has called the method before. Otherwise it looks for the method in the ReadyToRun images. Such code can still be rejected later,
 for example because the processor lacks an instruction set. Then the callee is interpreted and only not inlined as often.
 
+A callee with machine code is not inlined if it calls one of the [hardware-dependent members](#hardware-dependent-members). The
+machine code contains the instructions of the hardware, but the inlined copy would call each of these members. Rotating a vector by
+a quaternion took more than ten times as long with inlining.
+
 Inlining also stops when the method has about 200 locals, instead of about 900. The memory that the largest compilation needs
 often stays with the process, and a few methods needed five times as much as all others. The limit did not make a simulated
 application slower. A very large method with hundreds of small calls can take two to three times as long as without it. That is

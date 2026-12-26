@@ -1111,6 +1111,17 @@ void Compiler::fgFindJumpTargets(const BYTE* codeAddr, IL_OFFSET codeSize, Fixed
 
                 if (isIntrinsic)
                 {
+#ifdef TARGET_INTERP
+                    // Interpreted code calls these members, see impMarkInlineCandidateHelper. The machine code of the
+                    // inlinee contains the instructions instead, so one call of the inlinee is cheaper.
+                    if (isInlining && ((impInlineInfo->inlineCandidateInfo->methAttr & CORINFO_FLG_COMPILED) != 0) &&
+                        impDependsOnHardware(lookupNamedIntrinsic(methodHnd)))
+                    {
+                        compInlineResult->NoteFatal(InlineObservation::CALLSITE_USES_HARDWARE_INTRINSICS);
+                        return;
+                    }
+#endif // TARGET_INTERP
+
                     ni = resolveNamedIntrinsic(methodHnd, lookupNamedIntrinsic(methodHnd));
 
                     if (((ni == NI_System_Numerics_Intrinsic) || (ni == NI_System_Runtime_Intrinsics_Intrinsic)) &&
