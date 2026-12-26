@@ -5093,7 +5093,7 @@ void Compiler::compCompile(void** methodCodePtr, uint32_t* methodCodeSize, JitFl
 
 #ifdef TARGET_INTERP
     // Interpreter bytecode is generated from rationalized LIR. The native backend phases
-    // (lowering, register allocation, block layout and codegen) do not run for this target yet.
+    // (lowering, register allocation, block layout and codegen) do not run for this target.
     activePhaseChecks = PhaseChecks::CHECK_NONE;
     activePhaseDumps  = PhaseDumps::DUMP_NONE;
 

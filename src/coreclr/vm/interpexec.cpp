@@ -5387,7 +5387,7 @@ RESUME_AFTER_CATCH:
 #if !USE_HANDLER_FUNCTIONS
 EXIT_FRAME:
     // Exit the outermost frame of this InterpExecMethod; returns to parent interpreter frames are handled
-    // in the dispatch loop (EXIT_FRAME_IN_LOOP). MAKE CERTAIN not to trigger any GC between here and the return.
+    // in the dispatch loop (INTOP_EXIT_FRAME_NO_LOCALLOC). MAKE CERTAIN not to trigger any GC between here and the return.
     pThreadContext->pStackPointer = pFrame->pStack;
     return;
 #endif // !USE_HANDLER_FUNCTIONS

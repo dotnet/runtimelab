@@ -767,8 +767,8 @@ if (CLR_CMAKE_TARGET_ARCH_WASMARCH)
   create_standalone_jit(TARGET clrjit_universal_${ARCH_TARGET_NAME}_${ARCH_HOST_NAME} OS universal ARCH ${ARCH_TARGET_NAME})
 endif (CLR_CMAKE_TARGET_ARCH_WASMARCH)
 
-# Mirrors the architectures that enable FEATURE_INTERPRETER in clrfeatures.cmake.
-if (NOT CLR_CMAKE_TARGET_ANDROID AND (CLR_CMAKE_TARGET_ARCH_AMD64 OR CLR_CMAKE_TARGET_ARCH_ARM64 OR CLR_CMAKE_TARGET_ARCH_ARM OR CLR_CMAKE_TARGET_ARCH_RISCV64 OR CLR_CMAKE_TARGET_ARCH_LOONGARCH64))
+# The optimizing compiler for interpreted code supports only x64 and arm64. Other architectures use the interpreter without it.
+if (NOT CLR_CMAKE_TARGET_ANDROID AND (CLR_CMAKE_TARGET_ARCH_AMD64 OR CLR_CMAKE_TARGET_ARCH_ARM64))
   create_standalone_jit(TARGET clrjit_universal_interp_${ARCH_HOST_NAME} OS universal ARCH interp)
 endif()
 

@@ -6,10 +6,9 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 XX                                                                           XX
 XX                     Lowering for the interpreter target                   XX
 XX                                                                           XX
-XX  Interpreter instructions operate on stack slots and have no addressing   XX
-XX  modes or immediate forms to contain into, so these hooks leave the IR    XX
-XX  unchanged. Bytecode is currently generated straight from rationalized    XX
-XX  LIR (see codegeninterp.cpp), so the lowering phase does not run yet.     XX
+XX  The lowering phase does not run for this target. codegeninterp.cpp       XX
+XX  selects address modes and immediate forms. These hooks only satisfy the  XX
+XX  linker.                                                                  XX
 XX                                                                           XX
 XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
