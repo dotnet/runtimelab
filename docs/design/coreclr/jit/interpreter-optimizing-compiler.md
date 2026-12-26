@@ -61,6 +61,9 @@ everything: `./build.sh clr+libs -rc Release -clrinterpreter` (`build.cmd` on Wi
 an existing Release build. Otherwise the trimmer removes a method that interpreted runtime async methods need from
 `System.Private.CoreLib`.
 
+The runtime and the optimizer must have the same configuration. A Checked optimizer in a Release runtime ends in a crash or an
+endless loop without a message, because `InterpMethod` and the numbers of the opcodes differ.
+
 ### When the feature is off
 
 The optimizer is not loaded, no counters are emitted and no thread is created. Some changes to the interpreter apply in any case:
@@ -200,15 +203,14 @@ The code is therefore generated twice: the first pass counts, and the second pas
 
 Locals share a slot if they are not live at the same time and are of the same kind for the GC (`InterpCodeGen::ComputeLiveRanges`).
 Frames can still be larger than in tier 0, because they contain the locals of inlined methods. A recursion that fits into the
-interpreter stack must not overflow it when the method becomes hot. On 64-bit platforms, a thread therefore reserves 8 MB instead of
-1 MB. On Windows, it
-commits 1 MB at first and more when a frame does not fit. Each interpreted call also takes 48 bytes of the native stack, which can
-now be used up first. The interpreter checks both. These 48 bytes are only given back when `InterpExecMethod` returns, so when they
-add up to 64 KB, the next call starts another one.
+interpreter stack should not overflow it when the method becomes hot. On 64-bit platforms, a thread therefore reserves 8 MB instead
+of 1 MB. On Windows, it commits 1 MB at first and more when a frame does not fit. Each interpreted call also takes 48 bytes of the
+native stack, which can now be used up first. The interpreter checks both. These 48 bytes are only given back when
+`InterpExecMethod` returns, so when they add up to 64 KB, the next call starts another one.
 
 Inlining a method with large structs could still make a recursion overflow, even if the inlined method is never called. A method
-therefore stays in tier 0 if its frame would be larger than 2 KB and more than eight times as large as its own locals and
-evaluation stack, or larger than 1 MB.
+therefore stays in tier 0 if its frame would be more than eight times as large as its own locals and evaluation stack, or larger
+than 1 MB. Frames up to 2 KB are always allowed; about 4,000 nested calls of that size fit.
 
 Memory for `localloc` comes from the allocator that the interpreter's compiler uses as well, and is freed when the method returns.
 There is no GS cookie, as in tier 0. Return addresses are not stored in the interpreter frame, so an overflow cannot change them.
@@ -531,6 +533,9 @@ This was tested on macOS arm64 with `FEATURE_DYNAMIC_CODE_COMPILED=0`, which is 
 - Checked builds validate the IR after each phase, as for other targets. `DOTNET_JitDump` works and ends with the bytecode.
   In these builds, `DOTNET_JitDisasm` prints the bytecode of a method, and the dump of a method that was skipped contains the reason.
   `DOTNET_JitDisasmSummary` lists the methods that the optimizer has compiled. It works in release builds too.
+- The optimizer generates code without optimization only for methods that are more than five times as large as the limits of the JIT
+  (`LARGE_METHOD_LIMIT_FACTOR`). `DOTNET_JITMinOptsName=*` tests this for all methods in checked builds. `DOTNET_JITMinOpts=1` does
+  not, because the runtime then uses only tier 0.
 
 ## Open points
 

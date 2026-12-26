@@ -1401,6 +1401,10 @@ public unsafe class InterpreterOptimizer
     [Fact]
     public static void RecursionWithLargeStructs()
     {
+        if (!HasOptimizer())
+        {
+            return; // the JIT has no such limit
+        }
         for (int i = 0; i < 20; i++)
         {
             Assert.Equal(2000, CountRecursively(2000));
