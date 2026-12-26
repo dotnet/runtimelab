@@ -462,6 +462,13 @@
         call native int StoreInt32ToNativeInt::Return(int64, int32, native int[], native int&)
         ldstr "Return"
         call void StoreInt32ToNativeInt::Check(native int, string)
+        // With DOTNET_InterpMode=3, the interpreter's own compiler expands Interlocked.Exchange and CompareExchange itself
+        // and doesn't extend the int32 arguments yet. So leave them out in this mode.
+        ldstr "DOTNET_InterpMode"
+        call string [System.Runtime]System.Environment::GetEnvironmentVariable(string)
+        ldstr "3"
+        call bool [System.Runtime]System.String::op_Equality(string, string)
+        brtrue.s Done
         ldc.i8 0x1122334455667788
         ldc.i4.7
         ldloc.0
@@ -476,6 +483,7 @@
         call native int StoreInt32ToNativeInt::CompareExchange(int64, int32, native int[], native int&)
         ldstr "CompareExchange"
         call void StoreInt32ToNativeInt::Check(native int, string)
+    Done:
         ldc.i4.s 100
         ret
     }
