@@ -195,8 +195,10 @@ struct InterpDispatchCache
             if (pEntry == nullptr)
                 continue;
 
+            // The assemblies are already deleted. For a generic method, MethodDesc::GetLoaderAllocator looks at the assemblies of
+            // the type arguments in Debug and Checked builds, to verify the stored module. So read the stored module directly.
             if (pEntry->pMT->GetLoaderAllocator() == pLoaderAllocator ||
-                (pEntry->pTargetMD != NULL && pEntry->pTargetMD->GetLoaderAllocator() == pLoaderAllocator))
+                (pEntry->pTargetMD != NULL && pEntry->pTargetMD->GetMethodDescChunk()->GetLoaderModule()->GetLoaderAllocator() == pLoaderAllocator))
             {
                 VolatileStoreWithoutBarrier(&m_cache[i], (InterpDispatchCacheEntry*)nullptr);
                 // Given the EE is suspended, we can free the entry without worrying about races
