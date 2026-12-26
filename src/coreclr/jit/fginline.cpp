@@ -1278,7 +1278,8 @@ void Compiler::fgMorphCallInlineHelper(GenTreeCall* call, InlineResult* result, 
 #ifdef TARGET_INTERP
     // The limits for full optimization are checked before inlining. Thousands of calls to small methods can make a
     // method much larger than that.
-    if (fgBBcount > (opts.compLargeMethod ? LARGE_METHOD_LIMIT_FACTOR : 1) * DEFAULT_MIN_OPTS_BB_COUNT)
+    const unsigned maxBlocks = (opts.compLargeMethod ? LARGE_METHOD_LIMIT_FACTOR : 1) * DEFAULT_MIN_OPTS_BB_COUNT;
+    if (fgBBcount > maxBlocks)
     {
         result->NoteFatal(InlineObservation::CALLSITE_TOO_MANY_BASIC_BLOCKS);
         return;
