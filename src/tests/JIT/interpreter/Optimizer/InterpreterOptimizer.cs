@@ -1311,6 +1311,70 @@ public unsafe class InterpreterOptimizer
         }
     }
 
+    // ref start + baseOffset + (index * 8 + indexOffset) + offsets[0] + offsets[1] + ...
+    // The many locals make the method too large for any optimization, so the constants are not folded.
+    private delegate long ReadElement(ref long start, uint index);
+
+    private static ReadElement CreateUnfoldedAddress(long baseOffset, long indexOffset, params long[] offsets)
+    {
+        AssemblyBuilder assembly = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("UnfoldedAddress"), AssemblyBuilderAccess.Run);
+        // The name of the type matches DOTNET_Interpreter in the project files
+        TypeBuilder type = assembly.DefineDynamicModule("M").DefineType("InterpreterOptimizerUnfoldedAddress", TypeAttributes.Public);
+        ILGenerator il = type.DefineMethod("Read", MethodAttributes.Public | MethodAttributes.Static, typeof(long), new[] { typeof(long).MakeByRefType(), typeof(uint) }).GetILGenerator();
+        for (int i = 0; i < 10001; i++)
+        {
+            il.DeclareLocal(typeof(int));
+        }
+
+        void AddOffset(long offset)
+        {
+            il.Emit(OpCodes.Ldc_I8, offset);
+            il.Emit(OpCodes.Conv_I);
+            il.Emit(OpCodes.Add);
+        }
+
+        il.Emit(OpCodes.Ldarg_0);
+        AddOffset(baseOffset);
+        il.Emit(OpCodes.Ldarg_1);
+        il.Emit(OpCodes.Conv_U8);
+        il.Emit(OpCodes.Ldc_I4_3);
+        il.Emit(OpCodes.Shl);
+        il.Emit(OpCodes.Ldc_I8, indexOffset);
+        il.Emit(OpCodes.Add);
+        il.Emit(OpCodes.Conv_I);
+        il.Emit(OpCodes.Add);
+        foreach (long offset in offsets)
+        {
+            AddOffset(offset);
+        }
+        il.Emit(OpCodes.Ldind_I8);
+        il.Emit(OpCodes.Ret);
+        return type.CreateType().GetMethod("Read").CreateDelegate<ReadElement>();
+    }
+
+    [Fact]
+    public static void UnfoldedAddresses()
+    {
+        long[] values = new long[32];
+        for (int i = 0; i < values.Length; i++)
+        {
+            values[i] = i * 3 + 1000;
+        }
+        foreach (long[] offsets in new[] { new long[] { }, new long[] { 8, 16 }, new long[] { 8, 16, 0 }, new long[] { 8, 16, 24, 32 }, new long[] { 8, 16, 24, 32, -8, 0, 40 } })
+        {
+            long index = 3 + 8 / 8 + 16 / 8;
+            foreach (long offset in offsets)
+            {
+                index += offset / 8;
+            }
+            ReadElement read = CreateUnfoldedAddress(8, 16, offsets);
+            for (int i = 0; i < WarmUp; i++)
+            {
+                Assert.Equal(values[index], read(ref values[0], 3));
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------------------------------------------
     // Memory order of volatile accesses
 

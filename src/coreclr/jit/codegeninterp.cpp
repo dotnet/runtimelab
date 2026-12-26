@@ -734,9 +734,12 @@ bool InterpCodeGen::TryDecomposeScaled(GenTree* node, AddrMode* am)
 //
 bool InterpCodeGen::MatchAddr(GenTree* addr, AddrMode* am, bool mark, int32_t root)
 {
-    GenTree* node = addr;
-    GenTree* inner[8];
-    int      innerCount = 0;
+    // base + (scaled index + constant) has up to five nodes: two additions, the shift and the cast of the index, and the
+    // addition of a constant to the base. More constants can come first, because they are not always folded.
+    const int MaxPatternNodes = 5;
+    GenTree*  node            = addr;
+    GenTree*  inner[4 + MaxPatternNodes];
+    int       innerCount = 0;
 
     while (true)
     {
@@ -761,7 +764,7 @@ bool InterpCodeGen::MatchAddr(GenTree* addr, AddrMode* am, bool mark, int32_t ro
             am->offset += node->AsIntCon()->IconValue();
             break;
         }
-        if (node->OperIs(GT_ADD) && !node->gtOverflow() && (innerCount < 5))
+        if (node->OperIs(GT_ADD) && !node->gtOverflow() && (innerCount + MaxPatternNodes <= (int)ArrLen(inner)))
         {
             GenTree* op1 = node->gtGetOp1();
             GenTree* op2 = node->gtGetOp2();
@@ -822,6 +825,7 @@ bool InterpCodeGen::MatchAddr(GenTree* addr, AddrMode* am, bool mark, int32_t ro
         break;
     }
 
+    assert(innerCount <= (int)ArrLen(inner));
     am->base = node;
     if (mark)
     {
