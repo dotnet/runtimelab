@@ -4,6 +4,20 @@
 #ifndef _INTOPSSHARED_H_
 #define _INTOPSSHARED_H_
 
+// Whether the interpreter runs each instruction in a function of its own, see interpexechandlers.h. Otherwise, one function has
+// the handlers of all instructions. The combinations in interpcombinations.def don't exist then: every handler ends with a jump
+// to any of the others, so the time to compile that function grows with the square of their number.
+#ifndef INTERP_USE_HANDLER_FUNCTIONS
+#if defined(HOST_ARM64) && defined(__clang__) && !defined(TARGET_WINDOWS)
+#if __has_attribute(preserve_none) && __has_cpp_attribute(clang::musttail)
+#define INTERP_USE_HANDLER_FUNCTIONS 1
+#endif
+#endif
+#ifndef INTERP_USE_HANDLER_FUNCTIONS
+#define INTERP_USE_HANDLER_FUNCTIONS 0
+#endif
+#endif // !INTERP_USE_HANDLER_FUNCTIONS
+
 #define OPDEF(a,b,c,d,e,f) a,
 typedef enum
 {

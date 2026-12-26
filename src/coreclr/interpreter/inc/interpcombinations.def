@@ -6,6 +6,11 @@
 // The list has to be sorted by the opcode of the first instruction. It is a selection, based on the instructions that many
 // programs execute: any line can be added or removed.
 
+#ifndef INTERP_USE_HANDLER_FUNCTIONS
+#error Include intopsshared.h first
+#endif
+
+#if INTERP_USE_HANDLER_FUNCTIONS
 INTERP_COMBINATION(3, LDC_I4, F1, J_BOUNDS)
 INTERP_COMBINATION(3, LDC_I4, F1, J_BOUNDS_ARR)
 INTERP_COMBINATION(3, LDC_I4, F1, J_RET_4)
@@ -806,3 +811,4 @@ INTERP_COMBINATION(4, J_STIND_I4_X3, N, BLE_UN_R4)
 INTERP_COMBINATION(3, J_STLOC_1, N, J_AND_I4_IMM)
 INTERP_COMBINATION(2, J_NULLCHECK, N, ADD_I8_IMM)
 INTERP_COMBINATION(2, J_NULLCHECK, N, MOV_8)
+#endif // INTERP_USE_HANDLER_FUNCTIONS

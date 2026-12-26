@@ -339,6 +339,10 @@ Nothing else changes: the operands stay where they are, and the second instructi
 
 A pair does not poll for a suspension between its instructions. If the second one is the branch of a loop, the poll comes first.
 
+The pairs only exist where each instruction runs in a function of its own (`INTERP_USE_HANDLER_FUNCTIONS`). Otherwise, one function has
+all handlers, and each of them ends with a jump to any other. With 800 more handlers, that function would take far too long to compile,
+for example with clang 18.
+
 Instructions that only access locals and memory are defined once, in `interpexecinstructions.h`. Their own handlers and those of the
 pairs are generated from this definition. The compiler checks that the types of a result and of its use fit together.
 
