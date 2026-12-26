@@ -343,8 +343,12 @@ The pairs only exist where each instruction runs in a function of its own (`INTE
 all handlers, and each of them ends with a jump to any other. With 800 more handlers, that function would take far too long to compile,
 for example with clang 18.
 
-Instructions that only access locals and memory are defined once, in `interpexecinstructions.h`. Their own handlers and those of the
-pairs are generated from this definition. The compiler checks that the types of a result and of its use fit together.
+Instructions that only access locals and memory are defined once, in `interpinstructionbodies.inl`. `interpexecinstructions.h` makes a
+class of each of them, and their own handlers and those of the pairs are generated from these classes. The compiler checks that the
+types of a result and of its use fit together.
+
+MSVC takes far too long to inline hundreds of such classes in one function. It has no pairs, so the cases of the loop contain the code
+of the instructions there, without the classes (`USE_INSTRUCTION_CLASSES`).
 
 The pairs were chosen from the executed instructions of about 120 programs. The number of times that a pair is executed in one
 program counts only up to a limit, so a pair has to be useful in several programs. Sequences of three or four instructions saved

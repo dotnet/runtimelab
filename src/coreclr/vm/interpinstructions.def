@@ -1,7 +1,7 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
-// The instructions that are implemented in interpexecinstructions.h
+// The instructions that are implemented in interpinstructionbodies.inl
 
 INTERP_INSTRUCTION(RET)
 INTERP_INSTRUCTION(RET_VOID)

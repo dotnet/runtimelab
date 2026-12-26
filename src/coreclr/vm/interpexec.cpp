@@ -1179,6 +1179,17 @@ NOINLINE static void InterpTryActivateDelayedR2RCode(InterpreterFrame* pInterpre
 // InterpEncodeOpcode, so the dispatch doesn't have to load the address of the handler from a table.
 #define USE_HANDLER_FUNCTIONS INTERP_USE_HANDLER_FUNCTIONS
 
+// Whether the handlers use the classes in interpexecinstructions.h, which combinations of instructions need. MSVC takes far too long
+// to inline hundreds of them in one function, so the handlers contain the code of the instructions there.
+#ifndef USE_INSTRUCTION_CLASSES
+#if defined(_MSC_VER) && !defined(__clang__)
+#define USE_INSTRUCTION_CLASSES 0
+#else
+#define USE_INSTRUCTION_CLASSES 1
+#endif
+#endif // !USE_INSTRUCTION_CLASSES
+static_assert(USE_INSTRUCTION_CLASSES || !USE_HANDLER_FUNCTIONS, "Combinations need the classes");
+
 #if !USE_HANDLER_FUNCTIONS
 #if USE_COMPUTED_GOTO
 #define INTOP_CASE(x) LABEL_ ## x:
@@ -5092,6 +5103,7 @@ INTOP_LABEL(HANDLE_CONTINUATION)
                 // Opcodes that only the optimizing compiler emits
 #include "interpexecjops.inl"
 
+#if USE_INSTRUCTION_CLASSES
                 // Runs one or two instructions of interpexecinstructions.h
 #define RUN_INSTRUCTIONS(opcode, ...) \
                 INTOP_CASE(opcode) \
@@ -5136,6 +5148,61 @@ INTOP_LABEL(HANDLE_CONTINUATION)
 #include "interpcombinations.def"
 #undef INTERP_COMBINATION
 #undef RUN_INSTRUCTIONS
+#else // USE_INSTRUCTION_CLASSES
+#define INSTRUCTION_OF_KIND(kind, name, check, ...) \
+                INTOP_CASE(INTOP_ ## name) \
+                { \
+                    [[maybe_unused]] constexpr int length = s_instructionLengths[INTOP_ ## name]; \
+                    INSTRUCTION_START_ ## kind \
+                    check \
+                    __VA_ARGS__ \
+                    INSTRUCTION_END_ ## kind \
+                }
+#define INSTRUCTION_START_Other
+#define INSTRUCTION_START_Branch
+#define INSTRUCTION_START_Loop INTOP_POLL();
+#define INSTRUCTION_START_Return
+#define INSTRUCTION_END_Other ip += length; INTOP_NEXT;
+#define INSTRUCTION_END_Branch INSTRUCTION_END_Other
+#define INSTRUCTION_END_Loop INSTRUCTION_END_Other
+#define INSTRUCTION_END_Return INTOP_EXIT_FRAME_NO_LOCALLOC;
+#define VAR(operand, type) LOCAL_VAR(ip[operand], type)
+#define LOCAL_SLOT(operand) LOCAL_VAR_ADDR(ip[operand], int8_t)
+#define IMM(operand) ip[operand]
+#define METHOD_FRAME pFrame
+#define SET_RESULT(type, ...) VAR(1, type) = (type)(__VA_ARGS__);
+#define STORE_RESULT(type, ...) (VAR(1, type) = (type)(__VA_ARGS__))
+#define NO_RESULT ;
+// The distance to the target is the last operand
+#define BRANCH_IF(...) if (__VA_ARGS__) { INTOP_JUMP(ip[length - 1]); }
+#define CONTINUE_AT(position) ip += (position); INTOP_NEXT;
+#define NO_CHECK ;
+#define THROW_IF(condition, exception) if (UNLIKELY((condition))) { INTERP_THROW(exception); }
+#define NOT_NULL(operand) NULL_CHECK_SMALL(VAR(operand, char*));
+#define ELEMENT(array, index) \
+                    { \
+                        ArrayBase* pArray = VAR(array, ArrayBase*); \
+                        NULL_CHECK(pArray); \
+                        THROW_IF(VAR(index, uint32_t) >= pArray->GetNumComponents(), kIndexOutOfRangeException) \
+                    }
+// The address base + index * sizeof(type) + offset
+#define ELEMENT_ADDRESS(base, index, type) ((type*)(VAR(base, char*) + (size_t)VAR(index, uint32_t) * sizeof(type) + IMM(4)))
+// Another thread can change the field, so it is read only once
+#define INDIRECT_NOT_NULL(operand, offset) \
+                    NOT_NULL(operand) \
+                    char* pIndirect = VolatileLoadWithoutBarrier((char**)(VAR(operand, char*) + IMM(offset))); \
+                    NULL_CHECK_SMALL(pIndirect);
+#define INDIRECT_ADDRESS pIndirect
+#include "interpinstructionbodies.inl"
+#undef INSTRUCTION_START_Other
+#undef INSTRUCTION_START_Branch
+#undef INSTRUCTION_START_Loop
+#undef INSTRUCTION_START_Return
+#undef INSTRUCTION_END_Other
+#undef INSTRUCTION_END_Branch
+#undef INSTRUCTION_END_Loop
+#undef INSTRUCTION_END_Return
+#endif // USE_INSTRUCTION_CLASSES
 
 #if USE_COMPUTED_GOTO || USE_HANDLER_FUNCTIONS
                 // IR-only opcodes that are never emitted. The dispatch table needs handlers for all enum values.
