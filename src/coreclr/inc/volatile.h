@@ -59,6 +59,7 @@
 
 #include "staticcontract.h"
 #include <minipal/intrinsics.h>
+#include <minipal/utils.h>
 
 //
 // This code is extremely compiler- and CPU-specific, and will need to be altered to
@@ -207,7 +208,7 @@ T VolatileLoad(T const * pt)
 }
 
 template<typename T>
-inline
+FORCEINLINE
 T VolatileLoadWithoutBarrier(T const * pt)
 #ifndef DACCESS_COMPILE
     noexcept(noexcept(T(*(T volatile const*)pt)))
