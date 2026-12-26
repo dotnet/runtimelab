@@ -40,7 +40,7 @@ pr:
 variables:
   - template: /eng/pipelines/common/variables.yml
   - name: enableHelixJobMonitor
-    value: true
+    value: false
   - template: /eng/pipelines/helix-platforms.yml
   - ${{ if and(ne(variables['System.TeamProject'], 'public'), ne(variables['Build.Reason'], 'PullRequest')) }}:
     - name: TeamName
@@ -60,7 +60,9 @@ extends:
               allowNoHelixJobs: true
 
         #
-        # Build the whole product with Checked CoreCLR and run runtime tests
+        # Build Checked CoreCLR with Release libraries and the runtime tests, as in coreclr/ci.yml.
+        # Builds of pull requests from forks have no access to Helix in this pipeline, so the tests
+        # only run after the merge.
         #
         - template: /eng/pipelines/common/platform-matrix.yml
           parameters:
@@ -72,18 +74,21 @@ extends:
             - windows_x64
             jobParameters:
               timeoutInMinutes: 200
-              buildArgs: -s clr+libs+clr.hosts+packs -c debug -rc $(_BuildConfig)
+              buildArgs: -s clr+libs -c $(_BuildConfig) -lc Release
               postBuildSteps:
                 - template: /eng/pipelines/common/templates/runtimes/build-runtime-tests-and-send-to-helix.yml
                   parameters:
                     creator: dotnet-bot
                     testRunNamePrefixSuffix: CoreCLR_$(_BuildConfig)
                     useHelixMonitor: ${{ variables.enableHelixJobMonitor }}
+                    sendToHelix: ${{ ne(variables['Build.Reason'], 'PullRequest') }}
               extraVariablesTemplates:
                 - template: /eng/pipelines/common/templates/runtimes/test-variables.yml
+                  parameters:
+                    liveLibrariesBuildConfig: Release
 
         #
-        # Build the whole product with Release CoreCLR and run libraries tests
+        # Build the whole product with Release CoreCLR, and run libraries tests after the merge
         #
         - template: /eng/pipelines/common/platform-matrix.yml
           parameters:
@@ -97,11 +102,12 @@ extends:
               timeoutInMinutes: 180
               buildArgs: -s clr+libs+libs.tests+clr.hosts+packs -c $(_BuildConfig) /p:ArchiveTests=true
               postBuildSteps:
-                - template: /eng/pipelines/libraries/helix.yml
-                  parameters:
-                    creator: dotnet-bot
-                    testRunNamePrefixSuffix: Libraries_$(_BuildConfig)
-                    useHelixMonitor: ${{ variables.enableHelixJobMonitor }}
+                - ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+                  - template: /eng/pipelines/libraries/helix.yml
+                    parameters:
+                      creator: dotnet-bot
+                      testRunNamePrefixSuffix: Libraries_$(_BuildConfig)
+                      useHelixMonitor: ${{ variables.enableHelixJobMonitor }}
               extraVariablesTemplates:
                 - template: /eng/pipelines/common/templates/runtimes/test-variables.yml
 
