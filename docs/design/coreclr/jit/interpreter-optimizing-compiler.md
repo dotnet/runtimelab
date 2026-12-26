@@ -146,7 +146,8 @@ the JIT is treated in the same way.
 
 Waiting for the second compilation does not keep a collectible assembly alive. The list holds a short weak handle to the managed
 object of the `LoaderAllocator`. The worker turns it into a strong reference while it compiles, and drops the method if the object
-is gone. A compilation that is already running can therefore delay the unloading for a moment.
+is gone. A compilation that is already running can therefore delay the unloading for a moment. Tests that expect an assembly to be
+gone after a fixed number of collections can fail for this reason with `interpmode1_tiering`.
 
 The worker thread exits when it has had nothing to do for four seconds. If the thread cannot be created or if memory runs out,
 the affected method keeps its bytecode, and the program does not notice.
