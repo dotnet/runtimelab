@@ -22,8 +22,7 @@ executable.
 ### Goals
 
 - Higher throughput of interpreted code that runs often, without a change in behavior.
-- Little cost when it is not enabled, up to 1.5 % in the measurements so far, see
-  [When the feature is off](#when-the-feature-is-off).
+- Little cost when it is not enabled, see [When the feature is off](#when-the-feature-is-off).
 - One interpreter: one bytecode format, one execution loop, one frame layout, one model for GC and exception handling.
 - Nothing to maintain twice. The optimizer has no IL importer and no optimizations of its own.
 
@@ -58,7 +57,9 @@ architecture other than x64 and arm64, a message is logged and the feature is of
 setting.
 
 A Release build for a platform with a JIT contains no interpreter by default, so it also needs `-clrinterpreter`. This builds
-everything: `./build.sh clr+libs -rc Release -clrinterpreter` (`build.cmd` on Windows).
+everything: `./build.sh clr+libs -rc Release -clrinterpreter` (`build.cmd` on Windows). Delete `artifacts` before adding the switch to
+an existing Release build. Otherwise the trimmer removes a method that interpreted runtime async methods need from
+`System.Private.CoreLib`.
 
 ### When the feature is off
 
@@ -69,6 +70,14 @@ The optimizer is not loaded, no counters are emitted and no thread is created. S
 - Indirect calls and delegate calls remember the methods of the entry points that they have called.
 - On 64-bit platforms, the interpreter stack of a thread can grow to 8 MB, see [Frame](#frame).
 - Each instruction has its own function on arm64 if the C++ compiler supports it, see [Execution](#execution).
+
+On osx-arm64, these changes make most interpreted code faster. The main loop of an application took 2 to 15 % less time, with up to
+4 MB more memory. Of the 17 micro benchmarks in `src/tests/JIT/interpreter/Benchmarks`, 14 took less time than before and three took
+2 to 13 % more: `Strings`, `Collections` and `StructMath`.
+
+The effect depends on the form of the loop. On windows-x64, where MSVC compiles a plain `switch`, the same 17 micro benchmarks took
+about 5 % more time than before (geometric mean). For linux-x64, there is only an estimate: the form with computed goto was built with
+clang on the same Mac, and 25 small programs needed 3 % fewer cycles than with the interpreter before these changes in that form.
 
 ## Two-step compilation
 
@@ -137,7 +146,7 @@ the JIT is treated in the same way.
 
 Waiting for the second compilation does not keep a collectible assembly alive. The list holds a short weak handle to the managed
 object of the `LoaderAllocator`. The worker turns it into a strong reference while it compiles, and drops the method if the object
-is gone.
+is gone. A compilation that is already running can therefore delay the unloading for a moment.
 
 The worker thread exits when it has had nothing to do for four seconds. If the thread cannot be created or if memory runs out,
 the affected method keeps its bytecode, and the program does not notice.
@@ -504,8 +513,9 @@ This was tested on macOS arm64 with `FEATURE_DYNAMIC_CODE_COMPILED=0`, which is 
 
 ## Testing
 
-- `src/tests/JIT/interpreter/Optimizer` contains a test for each problem that was found so far. It runs in both modes. One test
-  checks that methods are really optimized. It does nothing if the build does not contain the optimizer.
+- `src/tests/JIT/interpreter/Optimizer` contains a test for each problem that was found so far. It runs in both modes. Some tests
+  also check that methods are really optimized. They skip that if the build does not contain both the interpreter and the optimizer,
+  and in the stress modes of the JIT.
 - With `DOTNET_InterpMode=1`, `DOTNET_InterpTieredCompilation=2` and `DOTNET_InterpTieringThreshold=1`, every eligible method is
   compiled by the optimizer when it is first called, including those of the libraries. The test scenario `interpmode1_optimized`
   runs the existing tests with these settings. Methods that are built without optimization are not eligible, so tests that are built
