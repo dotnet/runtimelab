@@ -18,6 +18,7 @@ Currently, this repo contains the following experimental projects:
 - [SwiftBindings](https://github.com/dotnet/runtimelab/tree/feature/swift-bindings) - Swift bindings for .NET.
 - [CoreCLR Interpreter](https://github.com/dotnet/runtimelab/tree/feature/CoreclrInterpreter) - An interpreter for CoreCLR.
 - [ZeroGC](https://github.com/dotnet/runtimelab/tree/feature/ZeroGC) - A standalone, allocate-only CoreCLR GC for measuring the maximum achievable allocation throughput of an application.
+- [JIT Interpreter Backend](https://github.com/dotnet/runtimelab/tree/feature/jit-interp-backend) - A new JIT backend that targets CoreCLR interpreter bytecode instead of native machine code.
 
 You can create your own experiment, learn more [here](CreateAnExperiment.md)!
 
