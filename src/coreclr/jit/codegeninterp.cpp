@@ -2650,10 +2650,10 @@ void InterpCodeGen::EmitCall(GenTreeCall* call, int32_t dst)
     }
 
     int32_t next = m_callArgs;
-    // The arguments without the first one, for delegates: their size, and the size of those before the first argument
-    // that is aligned to INTERP_STACK_ALIGNMENT
-    int32_t targetArgsSize      = 0;
-    int32_t sizeBeforeAlignment = -1;
+    // For delegates: the size of the arguments after the first one, up to the first argument that is aligned to
+    // INTERP_STACK_ALIGNMENT
+    int32_t sizeBeforeAlignment = 0;
+    bool    foundAligned        = false;
     for (CallArg& arg : call->gtArgs.Args())
     {
         switch (arg.GetWellKnownArg())
@@ -2670,14 +2670,13 @@ void InterpCodeGen::EmitCall(GenTreeCall* call, int32_t dst)
         ClassLayout* layout = varTypeIsStruct(arg.GetSignatureType()) ? arg.GetSignatureLayout() : nullptr;
         bool         first  = (next == m_callArgs);
         EmitArg(PlaceArg(&next, layout), arg);
-        if (!first)
+        if (!first && !foundAligned)
         {
-            if ((sizeBeforeAlignment < 0) &&
-                (InterpClassifier::ArgAlignment(m_compiler, layout) == INTERP_STACK_ALIGNMENT))
+            foundAligned = (InterpClassifier::ArgAlignment(m_compiler, layout) == INTERP_STACK_ALIGNMENT);
+            if (!foundAligned)
             {
-                sizeBeforeAlignment = targetArgsSize;
+                PlaceArg(&sizeBeforeAlignment, layout);
             }
-            PlaceArg(&targetArgsSize, layout);
         }
     }
     m_maxCallArgs = max(m_maxCallArgs, next - m_callArgs);
@@ -2705,8 +2704,7 @@ void InterpCodeGen::EmitCall(GenTreeCall* call, int32_t dst)
     }
     else if (call->IsDelegateInvoke())
     {
-        Emit(INTOP_CALLDELEGATE, dst, m_callArgs, DataItem(call->gtCallMethHnd),
-             (sizeBeforeAlignment >= 0) ? sizeBeforeAlignment : targetArgsSize, targetArgsSize);
+        Emit(INTOP_CALLDELEGATE, dst, m_callArgs, DataItem(call->gtCallMethHnd), sizeBeforeAlignment);
     }
     else if (call->IsVirtualVtable())
     {

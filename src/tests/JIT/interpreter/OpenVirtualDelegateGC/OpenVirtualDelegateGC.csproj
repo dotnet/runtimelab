@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <Optimize>true</Optimize>
+    <!-- Interpreter is CoreCLR-VM specific -->
+    <NativeAotIncompatible>true</NativeAotIncompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_Interpreter" Value="CallTarget" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="OpenVirtualDelegateGC.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="OpenVirtualDelegateGCTarget.csproj" />
+  </ItemGroup>
+</Project>
