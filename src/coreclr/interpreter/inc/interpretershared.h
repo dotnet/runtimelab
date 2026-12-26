@@ -52,10 +52,8 @@ public:
     {
     }
 
-    ~MethodSet()
-    {
-        destroy();
-    }
+    // There is no destructor because InterpConfig is a global object. When the process exits, its destructor would free the
+    // list while other threads can still compile methods.
 
     const char* list() const
     {
