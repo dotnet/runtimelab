@@ -2250,7 +2250,12 @@ MAIN_LOOP:
 #else
             opcode = ip[0];
 SWITCH_OPCODE:
+#ifdef _DEBUG
             switch (InterpGetOpcode(opcode))
+#else
+            // The slot is the opcode, see InterpEncodeOpcode
+            switch (opcode)
+#endif
             {
 #endif // !USE_COMPUTED_GOTO
 #endif // !USE_HANDLER_FUNCTIONS
