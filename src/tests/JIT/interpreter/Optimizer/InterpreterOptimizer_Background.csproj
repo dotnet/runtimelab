@@ -3,8 +3,6 @@
     <!-- Needed for CLRTestEnvironmentVariable -->
     <RequiresProcessIsolation>true</RequiresProcessIsolation>
     <DisableProjectBuild Condition="'$(TargetArchitecture)' != 'x64' and '$(TargetArchitecture)' != 'arm64'">true</DisableProjectBuild>
-    <!-- One of the tests checks that methods are inlined -->
-    <JitOptimizationSensitive>true</JitOptimizationSensitive>
     <!-- Precompiled methods are not interpreted -->
     <CrossGenTest>false</CrossGenTest>
     <!-- Interpreter is CoreCLR-VM specific -->

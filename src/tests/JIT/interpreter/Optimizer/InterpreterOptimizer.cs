@@ -121,10 +121,12 @@ public unsafe class InterpreterOptimizer
         Assert.Equal(expected, actual);
     }
 
-    // The interpreter and the optimizing compiler are not a part of every build
+    // Tells if the stack trace shows whether a method is optimized. The interpreter and the optimizing compiler are not
+    // a part of every build, and the stress modes of the JIT also change which methods the optimizing compiler inlines.
     private static bool HasOptimizer()
     {
-        return (Environment.GetEnvironmentVariable("DOTNET_InterpTieredCompilation") != null) &&
+        return !TestLibrary.CoreClrConfigurationDetection.IsAnyJitStress &&
+            (Environment.GetEnvironmentVariable("DOTNET_InterpTieredCompilation") != null) &&
             HasLibrary("clrinterpreter") &&
             HasLibrary("clrjit_universal_interp_" + RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant());
 
