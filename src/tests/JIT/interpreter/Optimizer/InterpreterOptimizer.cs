@@ -121,13 +121,18 @@ public unsafe class InterpreterOptimizer
         Assert.Equal(expected, actual);
     }
 
-    // The optimizing compiler is not a part of every build
+    // The interpreter and the optimizing compiler are not a part of every build
     private static bool HasOptimizer()
     {
-        string name = "clrjit_universal_interp_" + RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
-        name = OperatingSystem.IsWindows() ? name + ".dll" : OperatingSystem.IsMacOS() ? $"lib{name}.dylib" : $"lib{name}.so";
         return (Environment.GetEnvironmentVariable("DOTNET_InterpTieredCompilation") != null) &&
-            File.Exists(Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location), name));
+            HasLibrary("clrinterpreter") &&
+            HasLibrary("clrjit_universal_interp_" + RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant());
+
+        static bool HasLibrary(string name)
+        {
+            name = OperatingSystem.IsWindows() ? name + ".dll" : OperatingSystem.IsMacOS() ? $"lib{name}.dylib" : $"lib{name}.so";
+            return File.Exists(Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location), name));
+        }
     }
 
     [Fact]
