@@ -61,7 +61,7 @@ struct InterpMethodContextFrame
     PTR_InterpMethodContextFrame pNext;
 
 #ifndef DACCESS_COMPILE
-    void ReInit(InterpMethodContextFrame *pParent, InterpByteCodeStart* startIp, int8_t *pRetVal, int8_t *pStack)
+    FORCEINLINE_NONDEBUG void ReInit(InterpMethodContextFrame *pParent, InterpByteCodeStart* startIp, int8_t *pRetVal, int8_t *pStack)
     {
         this->pParent = pParent;
         this->startIp = startIp;

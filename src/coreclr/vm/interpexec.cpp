@@ -83,7 +83,7 @@ struct InterpDispatchCache
     // Number of times that ShouldReplace had to decide
     uint32_t m_replaceCount;
 
-    InterpDispatchCacheEntry* Find(size_t dispatchToken, void* pMT, uint16_t dispatchTokenHash)
+    FORCEINLINE_NONDEBUG InterpDispatchCacheEntry* Find(size_t dispatchToken, void* pMT, uint16_t dispatchTokenHash)
     {
         LIMITED_METHOD_CONTRACT;
 
@@ -172,7 +172,7 @@ struct InterpDispatchCache
     }
 
     // Same as VSD DispatchCache's HashToken + HashMT
-    static uint16_t Hash(size_t dispatchToken, void* pMT, uint16_t dispatchTokenHash)
+    static FORCEINLINE_NONDEBUG uint16_t Hash(size_t dispatchToken, void* pMT, uint16_t dispatchTokenHash)
     {
         LIMITED_METHOD_CONTRACT;
 

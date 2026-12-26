@@ -2014,7 +2014,7 @@ public:
     }
 
     // NULL if it is not known yet, or INTERPRETER_CODE_POISON if the method has no bytecode
-    PTR_InterpByteCodeStart GetInterpreterCodeOrPoison() const
+    FORCEINLINE_NONDEBUG PTR_InterpByteCodeStart GetInterpreterCodeOrPoison() const
     {
         LIMITED_METHOD_CONTRACT;
         return VolatileLoadWithoutBarrier(&m_interpreterCode);
@@ -2083,7 +2083,7 @@ public:
 
 #if defined(FEATURE_INTERPRETER) && !defined(DACCESS_COMPILE)
     bool SetCalliCookie(InterpreterCalliCookie cookie);
-    InterpreterCalliCookie GetCalliCookie()
+    FORCEINLINE_NONDEBUG InterpreterCalliCookie GetCalliCookie()
     {
         LIMITED_METHOD_CONTRACT;
 

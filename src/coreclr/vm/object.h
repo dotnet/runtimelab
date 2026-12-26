@@ -488,7 +488,7 @@ public:
                         GetDataPtrOffset(GetGCSafeMethodTable());
     }
 
-    PTR_BYTE GetDataPtr() const {
+    FORCEINLINE_NONDEBUG PTR_BYTE GetDataPtr() const {
         LIMITED_METHOD_CONTRACT;
         SUPPORTS_DAC;
 #ifdef _DEBUG

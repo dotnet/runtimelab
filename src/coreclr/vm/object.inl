@@ -143,14 +143,14 @@ inline unsigned ArrayBase::GetRank() const
 }
 
 // Total element count for the array
-inline DWORD ArrayBase::GetNumComponents() const
+FORCEINLINE DWORD ArrayBase::GetNumComponents() const
 {
     LIMITED_METHOD_CONTRACT;
     SUPPORTS_DAC;
     return m_NumComponents;
 }
 
-inline /* static */ unsigned ArrayBase::GetDataPtrOffset(MethodTable* pMT)
+FORCEINLINE /* static */ unsigned ArrayBase::GetDataPtrOffset(MethodTable* pMT)
 {
     LIMITED_METHOD_CONTRACT;
     SUPPORTS_DAC;
