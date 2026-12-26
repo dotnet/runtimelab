@@ -3721,24 +3721,18 @@ INTOP_LABEL(CALLDELEGATE_OR_TAIL)
                         {
                             targetIp = PrepareInterpreterCode(targetMethod, pFrame, pInterpreterFrame, ip);
                         }
-                        if (targetIp != NULL)
+                        if ((targetIp != NULL) || isOpenVirtual)
                         {
-                            // Nothing triggers a GC between ShiftDelegateCallArgs and the call, because the code is ready. The
-                            // arguments are not reported to the GC once they are shifted.
+                            // Nothing triggers a GC between ShiftDelegateCallArgs and the call, because the code and the call
+                            // stub are ready. The arguments are not reported to the GC once they are shifted.
 #ifndef TARGET_WASMARCH
-                            if (UNLIKELY((TADDR)pFrame <= frameListEnd) && (targetMethod->GetCalliCookie() == NULL))
+                            if (((targetIp == NULL) || UNLIKELY((TADDR)pFrame <= frameListEnd)) && (targetMethod->GetCalliCookie() == NULL))
                             {
                                 pFrame->ip = ip;
                                 InvokeManagedMethodHelper(targetMethod, (PCODE)NULL);
                             }
 #endif // !TARGET_WASMARCH
-                            ShiftDelegateCallArgs(stack, callArgsOffset, sizeOfArgsUpto16ByteAlignment, targetIp->Method->argsSize);
-                            INTOP_GOTO(CALL_OR_TAILCALL_INTERP_METHOD);
-                        }
-                        else if (isOpenVirtual)
-                        {
-                            ShiftDelegateCallArgs(stack, callArgsOffset, sizeOfArgsUpto16ByteAlignment, targetArgsSize);
-
+                            ShiftDelegateCallArgs(stack, callArgsOffset, sizeOfArgsUpto16ByteAlignment, (targetIp != NULL) ? targetIp->Method->argsSize : targetArgsSize);
                             INTOP_GOTO(CALL_OR_TAILCALL_INTERP_METHOD);
                         }
                     }
