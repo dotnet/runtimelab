@@ -53,12 +53,12 @@ executable.
 
 As for all `DOTNET_` settings, numbers are hexadecimal.
 
-The optimizer is not part of the default build. The subset `clr.interpjit` builds it. If it is missing or cannot be loaded, or on
-an architecture other than x64 and arm64, a message is logged and the feature is off. Interpreted methods run as they do without
-the setting.
+The subset `clr` contains the optimizer, `clr.interpjit` builds only the optimizer. If it is missing or cannot be loaded, or on an
+architecture other than x64 and arm64, a message is logged and the feature is off. Interpreted methods run as they do without the
+setting.
 
 A Release build for a platform with a JIT contains no interpreter by default, so it also needs `-clrinterpreter`. This builds
-everything: `./build.sh clr+clr.interpjit+libs -rc Release -clrinterpreter` (`build.cmd` on Windows).
+everything: `./build.sh clr+libs -rc Release -clrinterpreter` (`build.cmd` on Windows).
 
 ### When the feature is off
 
@@ -68,7 +68,7 @@ The optimizer is not loaded, no counters are emitted and no thread is created. S
   Before, only address zero did, and other small addresses ended the process.
 - Indirect calls and delegate calls remember the methods of the entry points that they have called.
 - On 64-bit platforms, the interpreter stack of a thread can grow to 8 MB, see [Frame](#frame).
-- Each instruction has its own function on arm64, see [Execution](#execution).
+- Each instruction has its own function on arm64 if the C++ compiler supports it, see [Execution](#execution).
 
 ## Two-step compilation
 
@@ -429,7 +429,7 @@ prints a line with `DOTNET_InterpMode=3`.
 | Explicit tail calls that need a helper, and `jmp` | Use the tail call opcodes of the interpreter instead of the helpers of the JIT. |
 | Methods with `UnmanagedCallersOnlyAttribute` | Follow the conventions of the existing compiler. |
 | `varargs` methods | The existing compiler rejects calls to them as well. The behavior only has to be the same. |
-| Very large methods that access arrays, and LIR nodes without an implementation | Implement them. |
+| LIR nodes without an implementation | Implement them. |
 | Intrinsics that are left to the existing compiler | Give each of them an opcode or a call. |
 | 32-bit targets and wasm | Choose opcodes and immediates by the size of a pointer. Slots keep their eight bytes. |
 
@@ -467,7 +467,7 @@ JIT is a useful reference where it is available.
 | Size | `coreclr` with static linking, trimmed, raw and compressed. Also the size of a whole application at the same speed, because faster interpreted code allows for less precompiled code. |
 | Startup | Time to `Main` and to the first screen of an application, with and without ReadyToRun |
 | Compile time | Time per byte of IL, with minimal and with full optimizations |
-| Speed | The benchmarks and the application that have been used so far, also the slowest single iteration |
+| Speed | The benchmarks in `src/tests/JIT/interpreter/Benchmarks` and applications, also the slowest single iteration |
 | Memory | Peak and after startup |
 
 ### Decision
@@ -505,8 +505,7 @@ This was tested on macOS arm64 with `FEATURE_DYNAMIC_CODE_COMPILED=0`, which is 
 ## Testing
 
 - `src/tests/JIT/interpreter/Optimizer` contains a test for each problem that was found so far. It runs in both modes. One test
-  checks that methods are really optimized. It does nothing if the build does not contain the optimizer, so CI needs a leg that
-  builds `clr.interpjit`.
+  checks that methods are really optimized. It does nothing if the build does not contain the optimizer.
 - With `DOTNET_InterpMode=1`, `DOTNET_InterpTieredCompilation=2` and `DOTNET_InterpTieringThreshold=1`, every eligible method is
   compiled by the optimizer when it is first called, including those of the libraries. The test scenario `interpmode1_optimized`
   runs the existing tests with these settings. Methods that are built without optimization are not eligible, so tests that are built
