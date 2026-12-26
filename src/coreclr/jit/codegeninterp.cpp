@@ -5255,6 +5255,19 @@ void InterpCodeGen::BuildILMappings()
         return;
     }
 
+    // The optimizer can remove the IL offsets of all statements, but the debugger requires at least one mapping
+    bool hasStatement = false;
+    for (const ILMapping& mapping : m_ilMappings)
+    {
+        hasStatement |= (mapping.kind == IPmappingDscKind::Normal);
+    }
+    if (!hasStatement)
+    {
+        m_ilMappings.clear();
+        m_ilMappings.push_back({m_blockOffset[comp->fgFirstBB->bbNum], IPmappingDscKind::Normal,
+                                ILLocation(0, ICorDebugInfo::STACK_EMPTY), true});
+    }
+
     comp->eeSetLIcount((unsigned)m_ilMappings.size());
     for (unsigned i = 0; i < (unsigned)m_ilMappings.size(); i++)
     {
