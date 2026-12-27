@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- The Swift calling convention is only supported on Apple arm64 -->
+    <DisableProjectBuild Condition="'$(TargetArchitecture)' != 'arm64' or ('$(TargetsOSX)' != 'true' and '$(TargetsAppleMobile)' != 'true')">true</DisableProjectBuild>
+    <!-- Precompiled methods are not interpreted -->
+    <CrossGenTest>false</CrossGenTest>
+    <!-- Interpreter is CoreCLR-VM specific -->
+    <NativeAotIncompatible>true</NativeAotIncompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Optimize>true</Optimize>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Interpret this assembly and compile the others. Methods are optimized on their first call. -->
+    <CLRTestEnvironmentVariable Include="DOTNET_Interpreter" Value="SwiftCalls*:*" />
+    <CLRTestEnvironmentVariable Include="DOTNET_InterpTieredCompilation" Value="2" />
+    <CLRTestEnvironmentVariable Include="DOTNET_InterpTieringThreshold" Value="1" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../SwiftCalls/SwiftCalls.cs" />
+    <ProjectReference Include="$(TestLibraryProjectPath)" />
+  </ItemGroup>
+</Project>

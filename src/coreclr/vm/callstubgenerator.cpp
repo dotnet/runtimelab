@@ -3192,6 +3192,25 @@ CallStubGenerator::ReturnType CallStubGenerator::GetReturnType(ArgIteratorType *
 }
 
 #if defined(TARGET_APPLE) && defined(TARGET_ARM64)
+static uint8_t GetSwiftLoweredElementSize(CorInfoType type)
+{
+    switch (type)
+    {
+        case CORINFO_TYPE_BYTE:
+        case CORINFO_TYPE_UBYTE:
+            return 1;
+        case CORINFO_TYPE_SHORT:
+        case CORINFO_TYPE_USHORT:
+            return 2;
+        case CORINFO_TYPE_INT:
+        case CORINFO_TYPE_UINT:
+        case CORINFO_TYPE_FLOAT:
+            return 4;
+        default:
+            return 8;
+    }
+}
+
 void CallStubGenerator::RewriteSignatureForSwiftLowering(MetaSig &sig, SigBuilder &swiftSigBuilder, CQuickArray<SwiftLoweringElement> &swiftLoweringInfo, int &swiftIndirectResultCount)
 {
     sig.Reset();
@@ -3453,7 +3472,8 @@ void CallStubGenerator::RewriteSignatureForSwiftLowering(MetaSig &sig, SigBuilde
                             (uint16_t)lowering.offsets[i],
                             isLast ? (uint16_t)structSize : (uint16_t)0,
                             isFloat,
-                            true
+                            true,
+                            GetSwiftLoweredElementSize(lowering.loweredElements[i])
                         };
                     }
                     continue;
@@ -3541,8 +3561,12 @@ void CallStubGenerator::EmitSwiftLoweredElementRoutine(SwiftLoweringElement &ele
         pRoutines[m_routineIndex++] = m_interpreterToNative
             ? GetSwiftLoadFPAtOffsetRoutine(regIndex)
             : GetSwiftStoreFPAtOffsetRoutine(regIndex);
-        // Pack offset (lower 16 bits) and structSize (bits 16-31)
+        // Pack offset (lower 16 bits), structSize (bits 16-31), and for a store the size of the element (bits 32-35)
         PCODE packedData = (PCODE)elem.offset | ((PCODE)elem.structSize << 16);
+        if (!m_interpreterToNative)
+        {
+            packedData |= (PCODE)elem.size << 32;
+        }
         pRoutines[m_routineIndex++] = packedData;
 #if LOG_COMPUTE_CALL_STUB
         LOG2((LF2_INTERPRETER, LL_INFO10000, "Swift lowered element %s FP reg: offset=%d, structSize=%d, reg=d%d\n",
@@ -3555,8 +3579,12 @@ void CallStubGenerator::EmitSwiftLoweredElementRoutine(SwiftLoweringElement &ele
         pRoutines[m_routineIndex++] = m_interpreterToNative
             ? GetSwiftLoadGPAtOffsetRoutine(regIndex)
             : GetSwiftStoreGPAtOffsetRoutine(regIndex);
-        // Pack offset (lower 16 bits) and structSize (bits 16-31)
+        // Pack offset (lower 16 bits), structSize (bits 16-31), and for a store the size of the element (bits 32-35)
         PCODE packedData = (PCODE)elem.offset | ((PCODE)elem.structSize << 16);
+        if (!m_interpreterToNative)
+        {
+            packedData |= (PCODE)elem.size << 32;
+        }
         pRoutines[m_routineIndex++] = packedData;
 #if LOG_COMPUTE_CALL_STUB
         LOG2((LF2_INTERPRETER, LL_INFO10000, "Swift lowered element %s GP reg: offset=%d, structSize=%d, reg=x%d\n",
@@ -3612,7 +3640,8 @@ void CallStubGenerator::EmitSwiftReturnLoweringRoutines(PCODE *pRoutines)
         uint32_t offset = m_swiftReturnLowering.offsets[i];
 
         _ASSERTE(offset <= 0xFFFF && "Swift return offset must fit in 16 bits");
-        PCODE packedOffset = (PCODE)(offset & 0xFFFF);
+        // Pack offset (lower 16 bits) and the size of the element (bits 32-35)
+        PCODE packedOffset = (PCODE)(offset & 0xFFFF) | ((PCODE)GetSwiftLoweredElementSize(elemType) << 32);
 
         bool isFloat = (elemType == CORINFO_TYPE_FLOAT || elemType == CORINFO_TYPE_DOUBLE);
 
