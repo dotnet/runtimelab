@@ -74,13 +74,14 @@ The optimizer is not loaded, no counters are emitted and no thread is created. S
 - On 64-bit platforms, the interpreter stack of a thread can grow to 8 MB, see [Frame](#frame).
 - Each instruction has its own function on arm64 if the C++ compiler supports it, see [Execution](#execution).
 
-On osx-arm64, these changes make most interpreted code faster. The main loop of an application took 2 to 15 % less time, with up to
-4 MB more memory. Of the 17 micro benchmarks in `src/tests/JIT/interpreter/Benchmarks`, 14 took less time than before and three took
-2 to 13 % more: `Strings`, `Collections` and `StructMath`.
+On osx-arm64, these changes make most interpreted code faster. The main loop of an application took 2 to 14 % less time, with up to
+4 MB more memory. Of the 17 micro benchmarks in `src/tests/JIT/interpreter/Benchmarks`, 15 took less time than before and two took
+more: `Strings` 18 % and `Collections` 5 %.
 
 The effect depends on the form of the loop. On windows-x64, where MSVC compiles a plain `switch`, the same 17 micro benchmarks took
-about 5 % more time than before (geometric mean). For linux-x64, there is only an estimate: the form with computed goto was built with
-clang on the same Mac, and 25 small programs needed 3 % fewer cycles than with the interpreter before these changes in that form.
+1 % more time than before with MSVC 19.44 and 9 % less with MSVC 19.52 (geometric means, on virtual machines with an EPYC 9V74 and
+an EPYC 9V45). For linux-x64, there is only an estimate: the form with computed goto was built with clang on the same Mac, and 25
+small programs needed 3 % fewer cycles than with the interpreter before these changes in that form.
 
 ## Two-step compilation
 
@@ -149,8 +150,9 @@ the JIT is treated in the same way.
 
 Waiting for the second compilation does not keep a collectible assembly alive. The list holds a short weak handle to the managed
 object of the `LoaderAllocator`. The worker turns it into a strong reference while it compiles, and drops the method if the object
-is gone. A compilation that is already running can therefore delay the unloading for a moment. Tests that expect an assembly to be
-gone after a fixed number of collections can fail for this reason with `interpmode1_tiering`.
+is gone. An unload can therefore finish later, by up to the time that the methods of the assembly in the list take to compile. On
+Windows, the file of the assembly stays open that long. Tests that expect an assembly to be gone after a fixed number of
+collections can fail for this reason with `interpmode1_tiering`.
 
 The worker thread exits when it has had nothing to do for four seconds. If the thread cannot be created or if memory runs out,
 the affected method keeps its bytecode, and the program does not notice.
@@ -211,6 +213,9 @@ native stack, which can now be used up first. The interpreter checks both. These
 Inlining a method with large structs could still make a recursion overflow, even if the inlined method is never called. A method
 therefore stays in tier 0 if its frame would be more than eight times as large as its own locals and evaluation stack, or larger
 than 1 MB. Frames up to 2 KB are always allowed; about 4,000 nested calls of that size fit.
+The estimate counts 8 bytes for each entry of the evaluation stack and no temporaries of the JIT. Methods that pass structs of more
+than 2 KB by value, and large methods with more than about 1,000 temporaries, can therefore stay in tier 0 as well, even if their
+frame is just as large there.
 
 Memory for `localloc` comes from the allocator that the interpreter's compiler uses as well, and is freed when the method returns.
 There is no GS cookie, as in tier 0. Return addresses are not stored in the interpreter frame, so an overflow cannot change them.
@@ -240,8 +245,9 @@ address of an array element.
 ### Calls
 
 The optimizer uses the call opcodes of the interpreter's compiler, and its conventions. Arguments are written to the outgoing
-area, which becomes the parameter area of the callee. Results are written in units of eight bytes. A struct result therefore goes
-directly to its destination only if it fills complete slots, and through a temporary otherwise (`InterpCodeGen::FillsSlots`).
+area, which becomes the parameter area of the callee. The runtime writes a result from the start of its slot, and at most up to its
+size rounded up to a multiple of eight bytes. A struct result therefore goes directly to its destination only if it fills complete
+slots, and through a temporary otherwise (`InterpCodeGen::FillsSlots`).
 
 Native functions can write a struct result while they still read the memory that their arguments point to, for example in
 `x = Native(&x)`. These results always go through a temporary (`InterpCodeGen::IsNativeStructCall`).
@@ -280,7 +286,7 @@ The information uses the existing encoder and decoder, with offsets relative to 
 
 An object can stay alive until the method that used it returns. That is allowed, and the JIT does the same without optimizations.
 Inlining makes it more visible, because the references of the inlined method then belong to its caller. Some tests expect that an
-object is collected earlier. They can fail if their methods are optimized on the first call, and pass with the default settings.
+object is collected earlier. They can fail if their methods are optimized, and pass with the default threshold.
 Known so far:
 
 - `JIT/Methodical/Arrays/misc/arrres_il_r`
@@ -288,7 +294,9 @@ Known so far:
 - `GC/API/GCHandle/HandleCopy` and `GC/API/GCHandle/Weak`
 - `GC/API/WeakReference/Finalize`
 - `GC/Features/Finalizer/finalizeio/finalizeio` and `GC/Features/KeepAlive/keepaliveother/keepalivescope`
-- `GC/Scenarios/DoublinkList/doublinknoleak`, `GC/Scenarios/Dynamo/dynamo` and `GC/Scenarios/Samples/gc`
+- `GC/Scenarios/DoublinkList/doublinknoleak`, `GC/Scenarios/Dynamo/dynamo`, `GC/Scenarios/FinalNStruct/nstructtun` and
+  `GC/Scenarios/Samples/gc`
+- `Interop/GCBridge/BridgeTest`
 
 All except `arrres_il_r` pass without inlining (`DOTNET_JitNoInline=1` in checked builds).
 
@@ -319,7 +327,7 @@ of its method. Values are not contained there, because the instructions with loc
   the right debug information.
 - Locations of variables are not reported.
 - Crash reports tell for each interpreted method whether the initial or the optimized bytecode ran.
-- Profilers and event listeners see the second compilation in the same way as any other compilation of a method.
+- Profilers and event listeners get the compilation events for every version of a method, as with the JIT.
 
 ## Execution
 
@@ -375,7 +383,8 @@ more in the programs that they were chosen from, but less than pairs in all othe
 The optimizer finds out whether it supports a method before it allocates memory for the result. It returns `CORJIT_SKIPPED` for
 
 - runtime async methods,
-- explicit tail calls that would need a helper, because the helpers identify the caller by its native return address, and `jmp`,
+- methods with explicit tail calls that the JIT accepts, because this target has no fast tail calls and the helpers identify the
+  caller by its native return address, and methods with `jmp`,
 - `varargs` methods and methods with `UnmanagedCallersOnlyAttribute`,
 - LIR nodes without an implementation.
 
@@ -442,7 +451,7 @@ prints a line with `DOTNET_InterpMode=3`.
 | Methods without optimizations, for example for debugging or Edit and Continue | Compile them with minimal optimizations. Debuggers need the locations of variables. |
 | Dynamic methods, IL stubs and methods that a profiler has rewritten | Compile them once, without tiering. Their resolvers then still have one block of code to keep track of. |
 | Runtime async methods | Emit the suspension and resumption opcodes, and the table of suspension points in `InterpMethod`. |
-| Explicit tail calls that need a helper, and `jmp` | Use the tail call opcodes of the interpreter instead of the helpers of the JIT. |
+| Methods with explicit tail calls or `jmp` | Use the tail call opcodes of the interpreter instead of the helpers of the JIT. |
 | Methods with `UnmanagedCallersOnlyAttribute` | Follow the conventions of the existing compiler. |
 | `varargs` methods | The existing compiler rejects calls to them as well. The behavior only has to be the same. |
 | LIR nodes without an implementation | Implement them. |
@@ -533,9 +542,9 @@ This was tested on macOS arm64 with `FEATURE_DYNAMIC_CODE_COMPILED=0`, which is 
 - Checked builds validate the IR after each phase, as for other targets. `DOTNET_JitDump` works and ends with the bytecode.
   In these builds, `DOTNET_JitDisasm` prints the bytecode of a method, and the dump of a method that was skipped contains the reason.
   `DOTNET_JitDisasmSummary` lists the methods that the optimizer has compiled. It works in release builds too.
-- The optimizer generates code without optimization only for methods that are more than five times as large as the limits of the JIT
-  (`LARGE_METHOD_LIMIT_FACTOR`). `DOTNET_JITMinOptsName=*` tests this for all methods in checked builds. `DOTNET_JITMinOpts=1` does
-  not, because the runtime then uses only tier 0.
+- The optimizer generates code without optimization for methods that are more than five times as large as the limits of the JIT
+  (`LARGE_METHOD_LIMIT_FACTOR`), and in the second attempt after an internal error. `DOTNET_JITMinOptsName=*` tests this for all
+  methods in checked builds. `DOTNET_JITMinOpts=1` does not, because the runtime then uses only tier 0.
 
 ## Open points
 
