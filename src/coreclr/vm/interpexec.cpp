@@ -5130,7 +5130,8 @@ INTOP_LABEL(HANDLE_CONTINUATION)
 #include "interpexecjops.inl"
 
 #if USE_INSTRUCTION_CLASSES
-                // Runs one or two instructions of interpexecinstructions.h
+                // Runs one or two instructions of interpexecinstructions.h. Only a switch takes the next ip from `end`: Clang 23 keeps `next`
+                // and `taken` in one register, so the next instruction would have to wait for the result of a comparison.
 #define RUN_INSTRUCTIONS(opcode, ...) \
                 INTOP_CASE(opcode) \
                 { \
@@ -5162,7 +5163,7 @@ INTOP_LABEL(HANDLE_CONTINUATION)
                     { \
                         INTOP_EXIT_FRAME_NO_LOCALLOC; \
                     } \
-                    ip += end.next; \
+                    ip += (Instructions::Last::Length != 0) ? Instructions::LastPosition + Instructions::Last::Length : end.next; \
                     INTOP_NEXT; \
                 }
 #define INTERP_INSTRUCTION(name) RUN_INSTRUCTIONS(INTOP_ ## name, SingleInstruction<Instruction_ ## name>)
