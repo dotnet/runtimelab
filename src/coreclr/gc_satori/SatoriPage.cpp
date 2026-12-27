@@ -207,7 +207,7 @@ void SatoriPage::OnRegionInitialized(SatoriRegion* region)
     size_t mapCount = region->Size() >> Satori::REGION_BITS;
 
     VolatileStore(&RegionMap()[startIndex], (uint8_t)1);
-    for (int i = 1; i < mapCount; i++)
+    for (size_t i = 1; i < mapCount; i++)
     {
         DWORD log2;
         BitScanReverse64(&log2, i);

@@ -216,7 +216,7 @@ private:
     // same idea as in CollisionBackoff, but with expected small range
     static void IterationBackoff(int iteration)
     {
-        _ASSERTE(iteration > 0 && iteration < MaxExponentialBackoffBits);
+        _ASSERTE(iteration > 0 && (uint32_t)iteration < MaxExponentialBackoffBits);
 
         uint32_t rand = (uint32_t)(size_t)&iteration * 2654435769u;
         // set the highmost bit to ensure minimum number of spins is exponentialy increasing

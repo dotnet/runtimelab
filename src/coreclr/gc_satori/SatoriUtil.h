@@ -355,6 +355,9 @@ public:
 #else
         _mm_prefetch((char *) addr, _MM_HINT_T0);
 #endif
+#elif defined(TARGET_AMD64) && !defined(__SSE__)
+        // Without SSE clang ignores __builtin_prefetch. (see SatoriEscape.cpp)
+        __asm__ __volatile__("prefetcht0 %0" : : "m"(*(char*)addr));
 #else
         __builtin_prefetch(addr);
 #endif

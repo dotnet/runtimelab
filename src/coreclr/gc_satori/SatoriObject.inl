@@ -91,7 +91,7 @@ inline bool SatoriObject::IsExternal()
 inline SatoriRegion* SatoriObject::ContainingRegion()
 {
 #if FEATURE_SATORI_EXTERNAL_OBJECTS
-    _ASSERTE(!IsExternal() || this == nullptr);
+    _ASSERTE(!IsExternal());
 #endif
 
     return (SatoriRegion*)((size_t)this & ~(Satori::REGION_SIZE_GRANULARITY - 1));

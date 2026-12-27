@@ -29,6 +29,7 @@
 #include "gcenv.h"
 #include "../env/gcenv.os.h"
 #include "../env/gcenv.ee.h"
+#include "../gcenv.inl"
 
 #include "SatoriUtil.h"
 #include "SatoriHeap.h"

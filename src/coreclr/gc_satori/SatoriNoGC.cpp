@@ -436,7 +436,7 @@ static bool TryScaleNoGcAllowance(size_t size, size_t* scaled)
 // The regions that the allowance needs. A region holds MAX_LARGE_OBJ_SIZE of objects, after its header.
 static size_t NoGcRegionsForAllowance(size_t allowance)
 {
-    size_t usable = (size_t)SatoriRegion::MAX_LARGE_OBJ_SIZE;
+    size_t usable = SatoriRegion::MAX_LARGE_OBJ_SIZE;
     return allowance / usable + (allowance % usable != 0 ? 1 : 0);
 }
 

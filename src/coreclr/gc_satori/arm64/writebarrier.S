@@ -23,6 +23,9 @@
 // patchable literal pools (see GCWriteBarrierPatchableValue), so that they remain correct no matter where the barriers
 // are copied to. Each pool is at the end of its helper or variant and is copied with it. The pools are 8-byte aligned,
 // since the EE patches them with single 8-byte stores.
+//
+// When an object escapes, the barriers jump to SatoriEscapeStub, which is not copied. They tell it where to continue from,
+// and that is in the copy too, since adr is PC-relative.
 
 // The space for RhpAssignRef and its variants
 #define ASSIGN_REF_SIZE 0x280
@@ -262,41 +265,11 @@ LOCAL_LABEL(RhpCheckedEntry):
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC)        // source is already escaped.
 
-        // because of the barrier call convention we need to preserve x0-x11, x13, x14, x15 and x30.
-        // x12, x16 and x17 are trashable per the barrier contract, and x12 is rewritten before
-        // being read again. x29 is callee-saved, so EscapeFn preserves it for us.
-        // also save q0, in case it is used for stack clearing.
-        // Hopefully EscapeFn cannot corrupt other vector regs, since there is no float math or vectorizable code in there.
-
-        stp     x30, x0, [sp, -16 * 9]!
-        stp     x1,  x2, [sp, 16 * 1]
-        stp     x3,  x4, [sp, 16 * 2]
-        stp     x5,  x6, [sp, 16 * 3]
-        stp     x7,  x8, [sp, 16 * 4]
-        stp     x9,  x10,[sp, 16 * 5]
-        stp     x11, x13,[sp, 16 * 6]
-        stp     x14, x15,[sp, 16 * 7]
-        str     q0,      [sp, 16 * 8]
-
-        // void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        // mov  x0, x14  EscapeFn does not use dst, it is just to avoid arg shuffle on x64
-        mov  x1, x15
-        mov  x2, x16                       // source region
-        ldr  x12, [x16, #8]                 // EscapeFn address
-        blr  x12
-
-        ldr     q0,      [sp, 16 * 8]
-        ldp     x14, x15,[sp, 16 * 7]
-        ldp     x11, x13,[sp, 16 * 6]
-        ldp     x9,  x10,[sp, 16 * 5]
-        ldp     x7,  x8, [sp, 16 * 4]
-        ldp     x5,  x6, [sp, 16 * 3]
-        ldp     x3,  x4, [sp, 16 * 2]
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 9
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  // source region
-        b       LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC)
+        // SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        // preserves all that matters after this, including lr.
+        adr     x17, LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC)
+        ldr     x12, [x16, #8]
+        br      x12
 
     // The patchable values, see GCWriteBarrierPatchableValue.
         .p2align 3
@@ -434,41 +407,11 @@ LEAF_ENTRY RhpAssignRef_SATORI_DYNAMIC2, _TEXT
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC2)        // source is already escaped.
 
-        // because of the barrier call convention we need to preserve x0-x11, x13, x14, x15 and x30.
-        // x12, x16 and x17 are trashable per the barrier contract, and x12 is rewritten before
-        // being read again. x29 is callee-saved, so EscapeFn preserves it for us.
-        // also save q0, in case it is used for stack clearing.
-        // Hopefully EscapeFn cannot corrupt other vector regs, since there is no float math or vectorizable code in there.
-
-        stp     x30, x0, [sp, -16 * 9]!
-        stp     x1,  x2, [sp, 16 * 1]
-        stp     x3,  x4, [sp, 16 * 2]
-        stp     x5,  x6, [sp, 16 * 3]
-        stp     x7,  x8, [sp, 16 * 4]
-        stp     x9,  x10,[sp, 16 * 5]
-        stp     x11, x13,[sp, 16 * 6]
-        stp     x14, x15,[sp, 16 * 7]
-        str     q0,      [sp, 16 * 8]
-
-        // void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        // mov  x0, x14  EscapeFn does not use dst, it is just to avoid arg shuffle on x64
-        mov  x1, x15
-        mov  x2, x16                       // source region
-        ldr  x12, [x16, #8]                 // EscapeFn address
-        blr  x12
-
-        ldr     q0,      [sp, 16 * 8]
-        ldp     x14, x15,[sp, 16 * 7]
-        ldp     x11, x13,[sp, 16 * 6]
-        ldp     x9,  x10,[sp, 16 * 5]
-        ldp     x7,  x8, [sp, 16 * 4]
-        ldp     x5,  x6, [sp, 16 * 3]
-        ldp     x3,  x4, [sp, 16 * 2]
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 9
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  // source region
-        b       LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC2)
+        // SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        // preserves all that matters after this, including lr.
+        adr     x17, LOCAL_LABEL(AssignAndMarkCards_SATORI_DYNAMIC2)
+        ldr     x12, [x16, #8]
+        br      x12
 
     // The patchable values, see GCWriteBarrierPatchableValue.
         .p2align 3
@@ -621,41 +564,11 @@ LEAF_ENTRY RhpAssignRef_SATORI, _TEXT
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(AssignAndMarkCards_SATORI)        // source is already escaped.
 
-        // because of the barrier call convention we need to preserve x0-x11, x13, x14, x15 and x30.
-        // x12, x16 and x17 are trashable per the barrier contract, and x12 is rewritten before
-        // being read again. x29 is callee-saved, so EscapeFn preserves it for us.
-        // also save q0, in case it is used for stack clearing.
-        // Hopefully EscapeFn cannot corrupt other vector regs, since there is no float math or vectorizable code in there.
-
-        stp     x30, x0, [sp, -16 * 9]!
-        stp     x1,  x2, [sp, 16 * 1]
-        stp     x3,  x4, [sp, 16 * 2]
-        stp     x5,  x6, [sp, 16 * 3]
-        stp     x7,  x8, [sp, 16 * 4]
-        stp     x9,  x10,[sp, 16 * 5]
-        stp     x11, x13,[sp, 16 * 6]
-        stp     x14, x15,[sp, 16 * 7]
-        str     q0,      [sp, 16 * 8]
-
-        // void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        // mov  x0, x14  EscapeFn does not use dst, it is just to avoid arg shuffle on x64
-        mov  x1, x15
-        mov  x2, x16                       // source region
-        ldr  x12, [x16, #8]                 // EscapeFn address
-        blr  x12
-
-        ldr     q0,      [sp, 16 * 8]
-        ldp     x14, x15,[sp, 16 * 7]
-        ldp     x11, x13,[sp, 16 * 6]
-        ldp     x9,  x10,[sp, 16 * 5]
-        ldp     x7,  x8, [sp, 16 * 4]
-        ldp     x5,  x6, [sp, 16 * 3]
-        ldp     x3,  x4, [sp, 16 * 2]
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 9
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  // source region
-        b       LOCAL_LABEL(AssignAndMarkCards_SATORI)
+        // SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        // preserves all that matters after this, including lr.
+        adr     x17, LOCAL_LABEL(AssignAndMarkCards_SATORI)
+        ldr     x12, [x16, #8]
+        br      x12
 
     // The patchable values, see GCWriteBarrierPatchableValue.
         .p2align 3
@@ -746,40 +659,11 @@ LEAF_ENTRY RhpAssignRef_SATORI2, _TEXT
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(Assign_SATORI2)        // source is already escaped.
 
-        // because of the barrier call convention we need to preserve x0-x11, x13, x14, x15 and x30.
-        // x12, x16 and x17 are trashable per the barrier contract, and x12 is rewritten before
-        // being read again. x29 is callee-saved, so EscapeFn preserves it for us.
-        // also save q0, in case it is used for stack clearing.
-        // Hopefully EscapeFn cannot corrupt other vector regs, since there is no float math or vectorizable code in there.
-
-        stp     x30, x0, [sp, -16 * 9]!
-        stp     x1,  x2, [sp, 16 * 1]
-        stp     x3,  x4, [sp, 16 * 2]
-        stp     x5,  x6, [sp, 16 * 3]
-        stp     x7,  x8, [sp, 16 * 4]
-        stp     x9,  x10,[sp, 16 * 5]
-        stp     x11, x13,[sp, 16 * 6]
-        stp     x14, x15,[sp, 16 * 7]
-        str     q0,      [sp, 16 * 8]
-
-        // void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        // mov  x0, x14  EscapeFn does not use dst, it is just to avoid arg shuffle on x64
-        mov  x1, x15
-        mov  x2, x16                       // source region
-        ldr  x12, [x16, #8]                 // EscapeFn address
-        blr  x12
-
-        ldr     q0,      [sp, 16 * 8]
-        ldp     x14, x15,[sp, 16 * 7]
-        ldp     x11, x13,[sp, 16 * 6]
-        ldp     x9,  x10,[sp, 16 * 5]
-        ldp     x7,  x8, [sp, 16 * 4]
-        ldp     x5,  x6, [sp, 16 * 3]
-        ldp     x3,  x4, [sp, 16 * 2]
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 9
-
-        b       LOCAL_LABEL(Assign_SATORI2)
+        // SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        // preserves all that matters after this, including lr.
+        adr     x17, LOCAL_LABEL(Assign_SATORI2)
+        ldr     x12, [x16, #8]
+        br      x12
 
     // The patchable values, see GCWriteBarrierPatchableValue.
         .p2align 3
@@ -905,41 +789,11 @@ LEAF_ENTRY RhpAssignRef_SATORI_CONCURRENT, _TEXT
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT)        // source is already escaped.
 
-        // because of the barrier call convention we need to preserve x0-x11, x13, x14, x15 and x30.
-        // x12, x16 and x17 are trashable per the barrier contract, and x12 is rewritten before
-        // being read again. x29 is callee-saved, so EscapeFn preserves it for us.
-        // also save q0, in case it is used for stack clearing.
-        // Hopefully EscapeFn cannot corrupt other vector regs, since there is no float math or vectorizable code in there.
-
-        stp     x30, x0, [sp, -16 * 9]!
-        stp     x1,  x2, [sp, 16 * 1]
-        stp     x3,  x4, [sp, 16 * 2]
-        stp     x5,  x6, [sp, 16 * 3]
-        stp     x7,  x8, [sp, 16 * 4]
-        stp     x9,  x10,[sp, 16 * 5]
-        stp     x11, x13,[sp, 16 * 6]
-        stp     x14, x15,[sp, 16 * 7]
-        str     q0,      [sp, 16 * 8]
-
-        // void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        // mov  x0, x14  EscapeFn does not use dst, it is just to avoid arg shuffle on x64
-        mov  x1, x15
-        mov  x2, x16                       // source region
-        ldr  x12, [x16, #8]                 // EscapeFn address
-        blr  x12
-
-        ldr     q0,      [sp, 16 * 8]
-        ldp     x14, x15,[sp, 16 * 7]
-        ldp     x11, x13,[sp, 16 * 6]
-        ldp     x9,  x10,[sp, 16 * 5]
-        ldp     x7,  x8, [sp, 16 * 4]
-        ldp     x5,  x6, [sp, 16 * 3]
-        ldp     x3,  x4, [sp, 16 * 2]
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 9
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  // source region
-        b       LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT)
+        // SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        // preserves all that matters after this, including lr.
+        adr     x17, LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT)
+        ldr     x12, [x16, #8]
+        br      x12
 
     // The patchable values, see GCWriteBarrierPatchableValue.
         .p2align 3
@@ -1063,41 +917,11 @@ LEAF_ENTRY RhpAssignRef_SATORI_CONCURRENT2, _TEXT
         lsr         x17, x17, x12
         tbnz        x17, #0, LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT2)        // source is already escaped.
 
-        // because of the barrier call convention we need to preserve x0-x11, x13, x14, x15 and x30.
-        // x12, x16 and x17 are trashable per the barrier contract, and x12 is rewritten before
-        // being read again. x29 is callee-saved, so EscapeFn preserves it for us.
-        // also save q0, in case it is used for stack clearing.
-        // Hopefully EscapeFn cannot corrupt other vector regs, since there is no float math or vectorizable code in there.
-
-        stp     x30, x0, [sp, -16 * 9]!
-        stp     x1,  x2, [sp, 16 * 1]
-        stp     x3,  x4, [sp, 16 * 2]
-        stp     x5,  x6, [sp, 16 * 3]
-        stp     x7,  x8, [sp, 16 * 4]
-        stp     x9,  x10,[sp, 16 * 5]
-        stp     x11, x13,[sp, 16 * 6]
-        stp     x14, x15,[sp, 16 * 7]
-        str     q0,      [sp, 16 * 8]
-
-        // void SatoriRegion::EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region)
-        // mov  x0, x14  EscapeFn does not use dst, it is just to avoid arg shuffle on x64
-        mov  x1, x15
-        mov  x2, x16                       // source region
-        ldr  x12, [x16, #8]                 // EscapeFn address
-        blr  x12
-
-        ldr     q0,      [sp, 16 * 8]
-        ldp     x14, x15,[sp, 16 * 7]
-        ldp     x11, x13,[sp, 16 * 6]
-        ldp     x9,  x10,[sp, 16 * 5]
-        ldp     x7,  x8, [sp, 16 * 4]
-        ldp     x5,  x6, [sp, 16 * 3]
-        ldp     x3,  x4, [sp, 16 * 2]
-        ldp     x1,  x2, [sp, 16 * 1]
-        ldp     x30, x0, [sp], 16 * 9
-
-        and     x16, x15, #0xFFFFFFFFFFE00000  // source region
-        b       LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT2)
+        // SatoriEscapeStub, takes src in x15, region in x16 and the place to continue from in x17.
+        // preserves all that matters after this, including lr.
+        adr     x17, LOCAL_LABEL(AssignAndMarkCards_SATORI_CONCURRENT2)
+        ldr     x12, [x16, #8]
+        br      x12
 
     // The patchable values, see GCWriteBarrierPatchableValue.
         .p2align 3

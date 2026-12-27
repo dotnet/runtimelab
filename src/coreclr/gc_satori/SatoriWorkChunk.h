@@ -54,7 +54,7 @@ public:
 
     static size_t Capacity()
     {
-        return Satori::MARK_CHUNK_SIZE / sizeof(SatoriObject*) - /* m_top, m_next*/ 2;
+        return CAPACITY;
     }
 
     size_t Count()
@@ -177,7 +177,7 @@ public:
     void SetRange(SatoriObject* obj, size_t start, size_t end)
     {
         m_top = (size_t)-1;
-        m_data[0] = obj;
+        m_rangeObject = obj;
         m_start = start;
         m_end = end;
     }
@@ -186,7 +186,7 @@ public:
     {
         _ASSERTE(m_top == (size_t)-1);
 
-        obj = m_data[0];
+        obj = m_rangeObject;
         start = m_start;
         end = m_end;
     }
@@ -209,12 +209,27 @@ public:
     }
 
 private:
+    static const size_t CAPACITY = Satori::MARK_CHUNK_SIZE / sizeof(SatoriObject*) - /* m_top, m_next*/ 2;
+
     size_t m_top;
     SatoriWorkChunk* m_next;
 
-    SatoriObject* m_data[1];
-    size_t m_start;
-    size_t m_end;
+    union
+    {
+        // NB: the array is declared with its actual size. An access past the declared size is undefined behavior,
+        //     and GCC optimizes assuming that it does not happen, unless the array is the last member.
+        SatoriObject* m_data[CAPACITY];
+
+        // used when IsRange()
+        struct
+        {
+            SatoriObject* m_rangeObject;
+            size_t m_start;
+            size_t m_end;
+        };
+    };
 };
+
+static_assert(sizeof(SatoriWorkChunk) == Satori::MARK_CHUNK_SIZE);
 
 #endif

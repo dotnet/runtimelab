@@ -42,18 +42,25 @@ class SatoriAllocationContext;
 struct ThreadLocalRootCache;
 struct ThreadLocalStayRuns;
 
+// The write barriers go to the stub when an object escapes, and the stub calls the worker. The stub is in assembly, it preserves
+// the registers that the barriers use after that or must not change.
+// NB: C++ code must not call the stub, it may have a calling convention of its own. (see SatoriEscapeStub.asm, SatoriEscapeStub.S)
+extern "C" void SatoriEscapeStub(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
+extern "C" void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
+
 // The Region contains objects and their metadata.
 class SatoriRegion
 {
     friend class SatoriObject;
     friend class SatoriRegionQueue;
     friend class SatoriQueue<SatoriRegion>;
+    friend void SatoriEscapeWorker(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
 
 public:
     SatoriRegion() = delete;
     ~SatoriRegion() = delete;
 
-    static const int MAX_LARGE_OBJ_SIZE;
+    static const size_t MAX_LARGE_OBJ_SIZE;
 
     static SatoriRegion* InitializeAt(SatoriPage* containingPage, size_t address, size_t regionSize, size_t committed, size_t used);
     void MakeBlank();
@@ -122,7 +129,7 @@ public:
 
     void StartEscapeTrackingRelease(size_t threadTag, size_t allocBytes = 0, size_t minAllocSize = 0);
     void StopEscapeTracking();
-    // NB: called from the write barrier - must not touch vector registers or TLS.
+    // NB: called from the write barrier - must not use TLS or call anything outside, see SatoriEscapeWorker.
     void StopEscapeTrackingFromBarrier();
     // Clears marks left by StopEscapeTrackingFromBarrier, if any.
     // Returns true if there were such marks.
@@ -130,6 +137,11 @@ public:
     bool IsEscapeTracking();
     bool MaybeEscapeTrackingAcquire();
     bool IsEscapeTrackedByCurrentThread();
+
+#ifdef _DEBUG
+    // Makes the write barriers use a stub that checks SatoriEscapeStub. Must be called before there are any regions.
+    static void InitializeEscapeStub();
+#endif
 
     // Per-thread history of escape tracking outcomes. A thread whose tracked regions keep
     // ending without a productive thread-local GC backs off and allocates some regions untracked.
@@ -345,6 +357,15 @@ public:
     SatoriRecycler* Recycler();
 
 private:
+    typedef void (*EscapeFunc)(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
+
+    // What goes into m_escapeFunc.
+#ifdef _DEBUG
+    static EscapeFunc s_escapeStub;
+#else
+    static constexpr EscapeFunc s_escapeStub = SatoriEscapeStub;
+#endif
+
     static const int BITMAP_LENGTH = Satori::REGION_SIZE_GRANULARITY / sizeof(size_t) / sizeof(size_t) / 8;
 
     static const int SWEEP_PREFETCH_LINES = 8;
@@ -392,7 +413,7 @@ private:
         // While the global GC marks, the map of a region that is not escape tracked is shared - many threads set marks
         // at once (see SetMarkedAtomic) and look at the marks that others set. The code that can run at such time reads
         // the map with volatile loads: IsMarkedAtomic, FindMarkedObjectFrom and SkipUnmarked that takes "upTo".
-        // NB: the escape path stores to the map as volatile for another reason, see SetEscaped.
+        // NB: the escape path stores to the map as volatile for another reason, see SetEscapedExtent.
         size_t m_bitmap[BITMAP_LENGTH + 1];
 
         // Header.(can be up to 72 size_t)
@@ -401,7 +422,8 @@ private:
             // just some thread-specific value that is easy to get.
             // TEB address could be used on Windows, for example
             size_t m_ownerThreadTag;
-            void (*m_escapeFunc)(SatoriObject**, SatoriObject*, SatoriRegion*);
+            // NB: only the write barriers use this, see SatoriEscapeStub.
+            EscapeFunc m_escapeFunc;
             int m_generation;
             // above fields are accessed from asm helpers
             // NB: the write barrier reads this cache line on nearly every reference store, and concurrent marking
@@ -556,6 +578,7 @@ private:
     template <bool isConservative>
     static void UpdateFn(PTR_PTR_Object ppObject, ScanContext* sc, uint32_t flags);
 
+    // These are in SatoriEscape.cpp.
     static void EscapeFn(SatoriObject** dst, SatoriObject* src, SatoriRegion* region);
     NOINLINE void EscapeReachable(SatoriObject* o);
 
