@@ -22,6 +22,10 @@ if (FEATURE_STATIC_INTERPRETER_OPTIMIZER)
     # GC info encoder, which contain functions and classes of the same names for another target.
     set(GCINFO_ENCODER_SOURCE ${JIT_SOURCE_DIR}/../gcinfo/gcinfoencoder.cpp)
     set_source_files_properties(${GCINFO_ENCODER_SOURCE} PROPERTIES SKIP_PRECOMPILE_HEADERS TRUE)
+    if(CLR_CMAKE_HOST_UNIX)
+        # The JIT is compiled with this warning, the encoder isn't
+        set_source_files_properties(${GCINFO_ENCODER_SOURCE} PROPERTIES COMPILE_OPTIONS "-Wno-tautological-compare")
+    endif(CLR_CMAKE_HOST_UNIX)
 
     add_library_clr(clrjit_interp_static
         OBJECT

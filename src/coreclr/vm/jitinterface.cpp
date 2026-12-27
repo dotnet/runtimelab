@@ -10825,8 +10825,10 @@ static CORJIT_FLAGS GetCompileFlags(PrepareCodeConfig* prepareConfig, MethodDesc
         }
         else
         {
+#ifdef FEATURE_PGO
             if (!flags.IsSet(CORJIT_FLAGS::CORJIT_FLAG_TIER0))
                 flags.Set(CORJIT_FLAGS::CORJIT_FLAG_PGO_OPT);
+#endif // FEATURE_PGO
         }
 
         if (optType == OPT_SIZE)
