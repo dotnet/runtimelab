@@ -208,7 +208,7 @@ Frames can still be larger than in tier 0, because they contain the locals of in
 interpreter stack should not overflow it when the method becomes hot. On 64-bit platforms, a thread therefore reserves 8 MB instead
 of 1 MB. On Windows, it commits 1 MB at first and more when a frame does not fit. Each interpreted call also takes 48 bytes of the
 native stack, which can now be used up first. The interpreter checks both. These 48 bytes are only given back when
-`InterpExecMethod` returns, so when they add up to 64 KB, the next call starts another one.
+`InterpExecMethod` returns, so when they add up to 64 KB, the next call starts another one, except on wasm and arm32.
 
 Inlining a method with large structs could still make a recursion overflow, even if the inlined method is never called. A method
 therefore stays in tier 0 if its frame would be more than eight times as large as its own locals and evaluation stack, or larger

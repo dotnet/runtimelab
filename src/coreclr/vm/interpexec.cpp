@@ -514,6 +514,8 @@ MethodDesc* GetTargetPInvokeMethodDesc(PCODE target)
     return pResult;
 }
 
+#endif // !TARGET_WASMARCH
+
 // The object that keeps a dynamic method or a method of a collectible assembly alive, or NULL if the method is never freed.
 // A caller has to protect it while it prepares the call: the delegate that is called may be gone already, and the method is
 // not on the stack yet.
@@ -527,6 +529,7 @@ static OBJECTREF GetKeepAliveObject(MethodDesc *pMD)
     return (OBJECTREF)pMD->GetLoaderAllocator()->GetExposedObject();
 }
 
+#ifndef TARGET_WASMARCH
 static CallStubHeader *CreateCallStubForMethod(MethodDesc *pMD, PCODE target)
 {
     CONTRACTL
@@ -778,6 +781,12 @@ CallStubHeader *CreateNativeToInterpreterCallStub(InterpMethod* pInterpMethod)
 
     return pHeader;
 }
+#else // !TARGET_WASMARCH
+static FORCEINLINE void InvokeCompiledMethod(MethodDesc *pMD, int8_t *pArgs, int8_t *pRet, InterpreterFrame* pInterpreterFrame, InterpThreadContext* pThreadContext)
+{
+    WRAPPER_NO_CONTRACT;
+    InvokeManagedMethod(pMD, pArgs, pRet, (PCODE)NULL, pInterpreterFrame->GetContinuationPtr());
+}
 #endif // !TARGET_WASMARCH
 
 #ifdef _DEBUG
@@ -929,9 +938,9 @@ InterpThreadContext::InterpThreadContext(Thread *pThread)
     pStackMaxEnd = pStack + INTERP_STACK_SIZE - INTERP_STACK_SLACK_SIZE;
 
     // Enough for the runtime's own calls and for printing the stack trace of a stack overflow, but less than what
-    // RuntimeHelpers.EnsureSufficientExecutionStack guarantees
+    // RuntimeHelpers.EnsureSufficientExecutionStack guarantees: 128 KB, or 64 KB on 32-bit
     nativeStackLimit = dac_cast<TADDR>(pThread->GetCachedStackLimit());
-    nativeStackReserve = min((size_t)(64 * 1024), (size_t)(dac_cast<TADDR>(pThread->GetCachedStackBase()) - nativeStackLimit) / 4);
+    nativeStackReserve = min((size_t)(8 * 1024 * sizeof(void*)), (size_t)(dac_cast<TADDR>(pThread->GetCachedStackBase()) - nativeStackLimit) / 4);
     this->pThread = pThread;
     unusedContinuation = NULL;
     interruptedHandler = {};
@@ -2229,7 +2238,13 @@ void InterpExecMethod(InterpreterFrame *pInterpreterFrame, InterpMethodContextFr
     // Calls from a frame at or below this address start another InterpExecMethod. It depends on the calling frame only, not on
     // whether that already has a next one: INTOP_CALL_FINALLY can add a frame here too. A P/Invoke method is the exception,
     // because its call stub can call the native function directly, without the IL stub.
+#if defined(TARGET_WASMARCH) || defined(TARGET_ARM)
+    // Such a call needs a thunk or a call stub for the signature of the method, and not every signature has one here. So all
+    // calls between interpreted methods stay in the same InterpExecMethod.
+    const TADDR frameListEnd = 0;
+#else
     const TADDR frameListEnd = (TADDR)pInterpreterFrame - INTERP_FRAME_LIST_SIZE;
+#endif // TARGET_WASMARCH || TARGET_ARM
 
     // These are set and used by the same handler, or by the code that it jumps to. No value may be in use when the next
     // handler starts, opcode included: it would take a register away from ip, stack or pFrame in all handlers.

@@ -219,6 +219,7 @@ void InterpreterTieringManager::CreateBackgroundWorker()
 {
     STANDARD_VM_CONTRACT;
 
+#ifdef FEATURE_MULTITHREADING
     EX_TRY
     {
         Thread* pThread = SetupUnstartedThread();
@@ -240,8 +241,12 @@ void InterpreterTieringManager::CreateBackgroundWorker()
         s_isWorkerRunning = false;
     }
     EX_END_CATCH
+#else
+    UNREACHABLE(); // Without threads, the mode is never Background
+#endif // FEATURE_MULTITHREADING
 }
 
+#ifdef FEATURE_MULTITHREADING
 DWORD WINAPI InterpreterTieringManager::BackgroundWorkerStart(LPVOID args)
 {
     STANDARD_VM_CONTRACT;
@@ -260,6 +265,7 @@ DWORD WINAPI InterpreterTieringManager::BackgroundWorkerStart(LPVOID args)
     DestroyThread(pThread);
     return 0;
 }
+#endif // FEATURE_MULTITHREADING
 
 void InterpreterTieringManager::BackgroundWorkerMain(LPVOID)
 {
