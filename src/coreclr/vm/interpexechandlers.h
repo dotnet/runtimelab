@@ -132,14 +132,14 @@ FORCEINLINE uint64_t ReadBytecodeWords(const int32_t* ip)
 
 // The same for the branch at the end of a loop. The processor can't run the next iteration before it has the new ip, and that
 // depends on ip and on the offset in the bytecode. With this comparison, which it predicts, the start of the loop comes from a
-// register instead.
+// register instead. The asm is volatile, so that the compiler does not merge both ways into a conditional select.
 #define INTOP_LOOP(offset) \
     do \
     { \
         const int32_t* target = ip + (offset); \
         if (LIKELY(target == loopStart)) \
         { \
-            __asm__ ("" : "=r"(target) : "0"(loopStart)); \
+            __asm__ volatile("" : "=r"(target) : "0"(loopStart)); \
         } \
         else \
         { \
