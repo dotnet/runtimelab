@@ -4,7 +4,7 @@
     <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
     <Nullable>enable</Nullable>
     <WarningsAsErrors>nullable</WarningsAsErrors>
-    <CLRTestExecutionArguments>99</CLRTestExecutionArguments>
+    <CLRTestExecutionArguments>default</CLRTestExecutionArguments>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="HighMemoryPercent.cs" />

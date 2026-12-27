@@ -31,52 +31,11 @@
 #include "../gc.h"
 #include "SatoriWorkChunk.h"
 
+class SatoriAllocator;
+
 #if _DEBUG
 #define COUNT_CHUNKS
 #endif
-
-#if defined(TARGET_WINDOWS)
-FORCEINLINE uint8_t Cas128(int64_t volatile *pDst, int64_t iValueHigh, int64_t iValueLow, int64_t *pComparand)
-{
-    return _InterlockedCompareExchange128(pDst, iValueHigh, iValueLow, pComparand);
-}
-#elif defined(HOST_AMD64)
-// Emit CMPXCHG16B directly instead of using __sync_bool_compare_and_swap_16.
-// The builtin is only expanded inline when the compiler is told the target
-// supports the instruction (-mcx16); otherwise it is lowered to a call to
-// __sync_val_compare_and_swap_16, which may not be lock-free. Emitting the
-// instruction here keeps the operation lock-free without raising the baseline
-// ISA for the rest of the build.
-//
-// Semantics match _InterlockedCompareExchange128: returns 1 if the exchange
-// happened, otherwise 0 and *pComparand is updated with the observed value.
-// (The __sync_bool_* builtin does not report the observed value; callers here
-// re-read the location on failure, so either behavior is acceptable.)
-FORCEINLINE uint8_t Cas128(int64_t volatile *pDst, int64_t iValueHigh, int64_t iValueLow, int64_t *pComparand)
-{
-    uint8_t result;
-    __asm__ __volatile__ (
-        "lock cmpxchg16b %[dst]"
-        : [dst] "+m" (*pDst),
-          "+d" (pComparand[1]),   // RDX:RAX is the comparand, and receives
-          "+a" (pComparand[0]),   // the current value when the swap fails
-          [res] "=@ccz" (result)
-        : "c" (iValueHigh),       // RCX:RBX is the value to store
-          "b" (iValueLow)
-        : "cc", "memory");
-
-    return result;
-}
-#else
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Watomic-alignment"
-FORCEINLINE uint8_t Cas128(int64_t volatile *pDst, int64_t iValueHigh, int64_t iValueLow, int64_t *pComparand)
-{
-    __int128_t iValue = ((__int128_t)iValueHigh << 64) + (uint64_t)iValueLow;
-    return __sync_bool_compare_and_swap_16((__int128_t*)pDst, *(__int128_t*)pComparand, iValue);
-}
-#pragma clang diagnostic pop
-#endif // HOST_AMD64
 
 class DECLSPEC_ALIGN(128) SatoriWorkList
 {
@@ -92,24 +51,6 @@ public:
 #ifdef COUNT_CHUNKS
         m_count = 0;
 #endif
-    }
-
-    static SatoriWorkList* AllocAligned()
-    {
-        const size_t align =
-#if defined(TARGET_AMD64)
-            64;
-#else
-            128;
-#endif
-
-#ifdef _MSC_VER
-        void* buffer = _aligned_malloc(sizeof(SatoriWorkList), align);
-#else
-        void* buffer = malloc(sizeof(SatoriWorkList) + align);
-        buffer = (void*)ALIGN_UP((size_t)buffer, align);
-#endif
-        return new(buffer)SatoriWorkList();
     }
 
     bool IsEmpty()
@@ -128,7 +69,7 @@ public:
         item->m_next = head;
 
         SatoriWorkList orig(head, aba);
-        if (Cas128((int64_t*)this, aba + 1, (int64_t)item, (int64_t*)&orig))
+        if (Interlocked::CompareExchange128((int64_t*)this, aba + 1, (int64_t)item, (int64_t*)&orig))
         {
 #ifdef COUNT_CHUNKS
             Interlocked::Increment(&m_count);
@@ -152,7 +93,7 @@ public:
         }
 
         SatoriWorkList orig(head, aba);
-        if (Cas128((int64_t*)this, aba + 1, (int64_t)head->m_next, (int64_t*)&orig))
+        if (Interlocked::CompareExchange128((int64_t*)this, aba + 1, (int64_t)head->m_next, (int64_t*)&orig))
         {
 #ifdef COUNT_CHUNKS
             Interlocked::Decrement(&m_count);
@@ -171,6 +112,7 @@ public:
     }
 #endif
 
+    SatoriWorkChunk* TakeAll();
     void PushChain(SatoriWorkChunk* first, SatoriWorkChunk* last);
 
 private:
@@ -211,11 +153,12 @@ public:
         return SatoriUtil::RoundUpPwr2((size_t)max(1, desiredShards));
     }
 
-    static SatoriShardedWorkList* AllocAligned(size_t shardCount);
+    // in memory from AllocOnHeap, never freed. Returns nullptr if out of memory.
+    static SatoriShardedWorkList* AllocAligned(SatoriAllocator* allocator, size_t shardCount);
 
-    static SatoriShardedWorkList* AllocAlignedForProcessors(int processorsPerShard)
+    static SatoriShardedWorkList* AllocAlignedForProcessors(SatoriAllocator* allocator, int processorsPerShard)
     {
-        return AllocAligned(ShardCountForProcessors(processorsPerShard));
+        return AllocAligned(allocator, ShardCountForProcessors(processorsPerShard));
     }
 
     void Push(SatoriWorkChunk* item)
@@ -226,6 +169,13 @@ public:
     void PushChain(SatoriWorkChunk* first, SatoriWorkChunk* last)
     {
         CurrentShard()->PushChain(first, last);
+    }
+
+    // Same as PushChain, to a chosen shard. (the index wraps around)
+    // This is for spreading chunks that are added in bulk, so that every shard gets some.
+    void PushChainToShard(size_t shard, SatoriWorkChunk* first, SatoriWorkChunk* last)
+    {
+        Shard(shard & m_shardMask)->PushChain(first, last);
     }
 
     SatoriWorkChunk* TryPop()
@@ -319,9 +269,9 @@ private:
         if (GCToOSInterface::CanGetCurrentProcessorNumber())
         {
             value = GCToOSInterface::GetCurrentProcessorNumber();
-            // On SMT systems the OS schedules threads onto primary (even-numbered) logical
-            // processors first. Mixing with (value >> 1) keeps both consecutive logical
-            // processors and consecutive physical cores (2*c) bijective modulo any power of 2.
+            // Where the two logical processors of a core are numbered 2c and 2c+1 (Windows, some Linux systems), threads
+            // that are spread one per core can all have even numbers. Mixing with (value >> 1) keeps both consecutive
+            // logical processors and consecutive physical cores (2*c) bijective modulo any power of 2.
             value ^= value >> 1;
         }
         else

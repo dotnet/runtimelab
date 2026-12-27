@@ -28,10 +28,14 @@ set(GC_SOURCES
   SatoriHeap.cpp
   SatoriPage.cpp
   SatoriRegion.cpp
+  SatoriEscape.cpp
   SatoriObject.cpp
   SatoriRegionQueue.cpp
   SatoriAllocator.cpp
   SatoriRecycler.cpp
+  SatoriIncrementalRelocation.cpp
+  SatoriFullGCNotification.cpp
+  SatoriNoGC.cpp
   SatoriTrimmer.cpp
   SatoriFinalizationQueue.cpp
   SatoriAllocationContext.cpp
@@ -48,6 +52,7 @@ if (CLR_CMAKE_TARGET_WIN32)
 
   set(GC_WRITE_BARRIER_SOURCES
     ${ARCH_SOURCES_DIR}/writebarrier.asm
+    ${ARCH_SOURCES_DIR}/SatoriEscapeStub.asm
   )
 
   set(GC_HEADERS
@@ -92,6 +97,7 @@ if (CLR_CMAKE_TARGET_WIN32)
     SatoriHeap.h
     SatoriPage.h
     SatoriRegion.h
+    ThreadLocalCollection.h
     SatoriRegion.inl
     SatoriObject.h
     SatoriObject.inl
@@ -112,6 +118,7 @@ if (CLR_CMAKE_TARGET_WIN32)
 else()
   set(GC_WRITE_BARRIER_SOURCES
     ${ARCH_SOURCES_DIR}/writebarrier.S
+    ${ARCH_SOURCES_DIR}/SatoriEscapeStub.S
   )
 endif(CLR_CMAKE_TARGET_WIN32)
 
@@ -133,6 +140,26 @@ list(APPEND GC_SOURCES ${GC_HEADERS})
 
 convert_to_absolute_path(GC_SOURCES ${GC_SOURCES})
 
+# SatoriEscapeStub relies on SatoriEscape.cpp not using vector registers. MSVC has no option for that, we can only check its
+# code, see SatoriEscapeCheck.py below.
+if(CLR_CMAKE_HOST_UNIX)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # The options that disable the registers would also disable types that <math.h> may use (_Float16 in macOS SDKs,
+    # NEON types in glibc). This one only keeps the compiler from using the registers when the code does not ask for it.
+    set(NO_VECTOR_REGISTERS -mno-implicit-float)
+  elseif(CLR_CMAKE_HOST_ARCH_AMD64)
+    # GCC does not have -mno-implicit-float.
+    set(NO_VECTOR_REGISTERS -mno-sse)
+  else()
+    set(NO_VECTOR_REGISTERS -mgeneral-regs-only)
+  endif()
+
+  set_source_files_properties(SatoriEscape.cpp PROPERTIES COMPILE_OPTIONS ${NO_VECTOR_REGISTERS})
+elseif(MSVC)
+  # With /GL the linker generates the code, and there is nothing in the object file to check.
+  set_source_files_properties(SatoriEscape.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/GL->")
+endif()
+
 if (CLR_CMAKE_TARGET_WIN32)
   if (CLR_CMAKE_HOST_ARCH_ARM64)
     # The Microsoft ARM64 assembler does not have a built-in C preprocessor,
@@ -143,6 +170,10 @@ if (CLR_CMAKE_TARGET_WIN32)
       ${CMAKE_CURRENT_BINARY_DIR}/../vm/wks)
     convert_to_absolute_path(GC_WRITE_BARRIER_SOURCES ${GC_WRITE_BARRIER_SOURCES})
     preprocess_files(GC_WRITE_BARRIER_SOURCES ${GC_WRITE_BARRIER_SOURCES})
+  elseif (CMAKE_GENERATOR MATCHES "Visual Studio")
+    # MASM does not get the definitions of a target that has only assembly files.
+    set_source_files_properties(${GC_WRITE_BARRIER_SOURCES} PROPERTIES
+      COMPILE_DEFINITIONS "FEATURE_SATORI_EXTERNAL_OBJECTS;$<$<OR:$<CONFIG:Debug>,$<CONFIG:Checked>>:_DEBUG>")
   endif()
 endif (CLR_CMAKE_TARGET_WIN32)
 
@@ -161,6 +192,28 @@ if(FEATURE_STANDALONE_GC)
   add_library_clr(satorigc SHARED ${GC_SOURCES} $<TARGET_OBJECTS:satori_writebarrier>)
   add_dependencies(satorigc eventing_headers)
   target_link_libraries(satorigc PRIVATE ${GC_LINK_LIBRARIES})
+
+  # Before satorigc is linked, check that the code of SatoriEscape.cpp does not use vector registers and does not call
+  # anything that may use them. Every architecture has its own script for that, next to its SatoriEscapeStub.
+  # With sanitizers every memory access is a call, so the check would always fail.
+  if(NOT CLR_CMAKE_ENABLE_SANITIZERS)
+    if(MSVC)
+      set(DISASSEMBLER ${CMAKE_LINKER})
+    else()
+      set(DISASSEMBLER ${CMAKE_OBJDUMP})
+    endif()
+
+    if(DISASSEMBLER)
+      include(FindPython)
+      add_custom_command(TARGET satorigc PRE_LINK
+        COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/${ARCH_SOURCES_DIR}/SatoriEscapeCheck.py ${DISASSEMBLER} $<CONFIG>
+          "$<FILTER:$<TARGET_OBJECTS:satorigc>,INCLUDE,SatoriEscape\\.(cpp\\.)?o(bj)?$>"
+        VERBATIM)
+    else()
+      message(WARNING "objdump is not found, the code of SatoriEscape.cpp will not be checked.")
+    endif()
+  endif()
+
   # target_link_libraries(satorigc PRIVATE gc_dll_wks_descriptor)
   # if(FEATURE_SVR_GC)
   #   target_link_libraries(satorigc PRIVATE gc_dll_svr_descriptor)

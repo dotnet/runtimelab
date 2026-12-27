@@ -30,21 +30,16 @@
 #include "../env/gcenv.os.h"
 #include "SatoriWorkList.h"
 #include "SatoriUtil.h"
+#include "SatoriRegion.h"
+#include "SatoriAllocator.h"
 
-SatoriShardedWorkList* SatoriShardedWorkList::AllocAligned(size_t shardCount)
+SatoriShardedWorkList* SatoriShardedWorkList::AllocAligned(SatoriAllocator* allocator, size_t shardCount)
 {
     _ASSERTE(shardCount > 0);
     _ASSERTE((shardCount & (shardCount - 1)) == 0);
-    const size_t align = 128;
     size_t totalSize = offsetof(SatoriShardedWorkList, m_shards) + shardCount * sizeof(SatoriWorkList);
-
-#ifdef _MSC_VER
-    void* buffer = _aligned_malloc(totalSize, align);
-#else
-    void* buffer = malloc(totalSize + align);
-    buffer = (void*)ALIGN_UP((size_t)buffer, align);
-#endif
-    return new (buffer) SatoriShardedWorkList(shardCount);
+    void* buffer = allocator->AllocOnHeapAligned(totalSize, alignof(SatoriShardedWorkList));
+    return buffer ? new (buffer) SatoriShardedWorkList(shardCount) : nullptr;
 }
 
 NOINLINE
@@ -60,7 +55,7 @@ void SatoriWorkList::PushSlow(SatoriWorkChunk* item)
         item->m_next = head;
 
         SatoriWorkList orig(head, aba);
-        if (Cas128((int64_t*)this, aba + 1, (int64_t)item, (int64_t*)&orig))
+        if (Interlocked::CompareExchange128((int64_t*)this, aba + 1, (int64_t)item, (int64_t*)&orig))
             break;
 
         SatoriLock::CollisionBackoff(collisions++);
@@ -90,7 +85,7 @@ SatoriWorkChunk* SatoriWorkList::TryPopSlow()
         }
 
         SatoriWorkList orig(head, aba);
-        if (Cas128((int64_t*)this, aba + 1, (int64_t)head->m_next, (int64_t*)&orig))
+        if (Interlocked::CompareExchange128((int64_t*)this, aba + 1, (int64_t)head->m_next, (int64_t*)&orig))
             break;
 
         SatoriLock::CollisionBackoff(collisions++);
@@ -101,6 +96,39 @@ SatoriWorkChunk* SatoriWorkList::TryPopSlow()
 #endif
 
     head->m_next = nullptr;
+    return head;
+}
+
+// Takes all the chunks at once. They stay linked through Next(), the first one is returned.
+NOINLINE
+SatoriWorkChunk* SatoriWorkList::TakeAll()
+{
+    uint32_t collisions = 1;
+    SatoriWorkChunk* head;
+    while (true)
+    {
+        head = this->m_head;
+        size_t aba = this->m_aba;
+
+        if (head == nullptr)
+        {
+            return nullptr;
+        }
+
+        SatoriWorkList orig(head, aba);
+        if (Interlocked::CompareExchange128((int64_t*)this, aba + 1, (int64_t)nullptr, (int64_t*)&orig))
+            break;
+
+        SatoriLock::CollisionBackoff(collisions++);
+    }
+
+#ifdef COUNT_CHUNKS
+    for (SatoriWorkChunk* chunk = head; chunk; chunk = chunk->m_next)
+    {
+        Interlocked::Decrement(&m_count);
+    }
+#endif
+
     return head;
 }
 
@@ -131,7 +159,7 @@ void SatoriWorkList::PushChain(SatoriWorkChunk* first, SatoriWorkChunk* last)
         last->m_next = head;
 
         SatoriWorkList orig(head, aba);
-        if (Cas128((int64_t*)this, aba + 1, (int64_t)first, (int64_t*)&orig))
+        if (Interlocked::CompareExchange128((int64_t*)this, aba + 1, (int64_t)first, (int64_t*)&orig))
             break;
 
         SatoriLock::CollisionBackoff(collisions++);

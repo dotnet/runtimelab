@@ -30,6 +30,13 @@ struct DhContext
     ScanContext    *m_pScanContext;             // The GC's scan context for this phase
 };
 
+#ifdef FEATURE_SATORI_GC
+// Callback passed to GcDhConcurrentScan: the primary and the secondary of a dependent handle.
+typedef void dh_func(PTR_PTR_Object pPrimary, PTR_PTR_Object pSecondary, ScanContext* sc);
+// Callback passed to SetDeferHandleDestroy: returns true if it took the handle, to destroy it later.
+typedef bool defer_destroy_func(OBJECTHANDLE handle, uint32_t type);
+#endif
+
 class GCScan
 {
   public:
@@ -78,6 +85,17 @@ class GCScan
     // Rescan the handles for additional primaries that have been promoted since the last scan. Return true if
     // any objects were promoted as a result.
     static bool GcDhReScan(ScanContext* sc);
+
+#ifdef FEATURE_SATORI_GC
+    // Gives the primary and the secondary of each dependent handle in the partition of sc to fn, while the EE runs.
+    static void GcDhConcurrentScan(dh_func* fn, int condemned, int max_gen, ScanContext* sc);
+
+    // While fn is set on this thread, the handles that the EE destroys by type are offered to fn first.
+    static void SetDeferHandleDestroy(defer_destroy_func* fn);
+
+    // Destroys handles of one type that fn took, locking each handle table once per batch. Reorders the array.
+    static void DestroyDeferredHandles(OBJECTHANDLE* handles, size_t count, uint32_t type);
+#endif
 
     // post-promotions callback
     static void GcPromotionsGranted (int condemned, int max_gen,

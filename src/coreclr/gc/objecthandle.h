@@ -99,6 +99,14 @@ void Ref_UpdatePointers(uint32_t condemned, uint32_t maxgen, ScanContext* sc, Re
 void Ref_UpdatePinnedPointers(uint32_t condemned, uint32_t maxgen, ScanContext* sc, Ref_promote_func* fn);
 DhContext *Ref_GetDependentHandleContext(ScanContext* sc);
 bool Ref_ScanDependentHandlesForPromotion(DhContext *pDhContext);
+#ifdef FEATURE_SATORI_GC
+typedef void Ref_dh_func(class Object** pPrimary, class Object** pSecondary, ScanContext* sc);
+void Ref_ScanDependentHandlesConcurrent(uint32_t condemned, uint32_t maxgen, ScanContext* sc, Ref_dh_func* fn);
+// While fn is set on a thread, the handles that the thread destroys by type are offered to fn first.
+// fn returns true if it took the handle, to destroy it later.
+typedef bool Ref_defer_destroy_func(OBJECTHANDLE handle, uint32_t type);
+void Ref_SetDeferHandleDestroy(Ref_defer_destroy_func* fn);
+#endif
 void Ref_ScanDependentHandlesForClearing(uint32_t condemned, uint32_t maxgen, ScanContext* sc);
 void Ref_ScanDependentHandlesForRelocation(uint32_t condemned, uint32_t maxgen, ScanContext* sc, Ref_promote_func* fn);
 void Ref_ScanWeakInteriorPointersForRelocation(uint32_t condemned, uint32_t maxgen, ScanContext* sc, Ref_promote_func* fn);

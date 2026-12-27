@@ -132,6 +132,12 @@ int CompareHandlesByFreeOrder(uintptr_t p, uintptr_t q)
 {
     LIMITED_METHOD_CONTRACT;
 
+#ifdef FEATURE_SATORI_GC
+    // Free higher handles first. Segments are linked by address, so this is the order that their
+    // sequence numbers track, but a GC scan may renumber the segments without the table lock while
+    // handles are being sorted, and an order that changes during a sort can make QuickSort run past the array.
+    return (p > q) ? -1 : ((p < q) ? 1 : 0);
+#else
     // compute the segments for the handles
     TableSegment *pSegmentP = (TableSegment *)(p & HANDLE_SEGMENT_ALIGN_MASK);
     TableSegment *pSegmentQ = (TableSegment *)(q & HANDLE_SEGMENT_ALIGN_MASK);
@@ -164,6 +170,7 @@ int CompareHandlesByFreeOrder(uintptr_t p, uintptr_t q)
 
     // neither handle is valid
     return 0;
+#endif // FEATURE_SATORI_GC
 }
 
 
@@ -958,6 +965,13 @@ uint32_t SegmentInsertBlockFromFreeList(TableSegment *pSegment, uint32_t uType, 
 
         // allocate our user data block (we do it in this order so that free order is nicer)
         uData = SegmentInsertBlockFromFreeListWorker(pSegment, HNDTYPE_INTERNAL_DATABLOCK, FALSE);
+
+#ifdef FEATURE_SATORI_GC
+        // if the data block could not be committed then do not take a handle block either, since
+        // removing it again below would unlink blocks from the type chain, which a GC may be scanning
+        if (uData == BLOCK_INVALID)
+            return BLOCK_INVALID;
+#endif
     }
 
     // now allocate the requested block
@@ -1710,6 +1724,258 @@ uint32_t SegmentAllocHandles(TableSegment *pSegment, uint32_t uType, OBJECTHANDL
 }
 
 
+#ifdef FEATURE_SATORI_GC
+/*
+ * ClumpHasEnoughFreeHandles
+ *
+ * Determines whether a clump with the given free mask has at least
+ * SATORI_OLD_CLUMP_MIN_FREE_HANDLES free handles.
+ *
+ */
+static BOOL ClumpHasEnoughFreeHandles(uint32_t dwClumpFree)
+{
+    LIMITED_METHOD_CONTRACT;
+
+    // clear the lowest free bit one time less than the number of free handles we need
+    for (uint32_t u = 1; u < SATORI_OLD_CLUMP_MIN_FREE_HANDLES; u++)
+        dwClumpFree &= (dwClumpFree - 1);
+
+    // if any free bits are left then there were enough
+    return (dwClumpFree != 0);
+}
+
+
+/*
+ * SegmentAllocHandlesFromYoungClumps
+ *
+ * Like SegmentAllocHandles, but from the type chain takes only the handles in clumps that are
+ * young or were never used, or that have at least SATORI_OLD_CLUMP_MIN_FREE_HANDLES free handles.
+ *
+ * Returns the number of available handles actually allocated.
+ *
+ */
+static uint32_t SegmentAllocHandlesFromYoungClumps(TableSegment *pSegment, uint32_t uType, OBJECTHANDLE *pHandleBase, uint32_t uCount)
+{
+    LIMITED_METHOD_CONTRACT;
+
+    // keep track of how many handles we have left to allocate
+    uint32_t uRemain = uCount;
+
+    // we can take at most as many handles from the type chain as it is known to have
+    uint32_t uChainRemain = pSegment->rgFreeCount[uType];
+    if (uChainRemain > uCount)
+        uChainRemain = uCount;
+
+    // are there any free handles in the type chain?
+    if (uChainRemain)
+    {
+        // yes - walk the chain once, starting from the hint
+        uint32_t uBlock = pSegment->rgHint[uType];
+        uint32_t uLast = uBlock;
+        _ASSERTE(uBlock != BLOCK_INVALID);
+
+        do
+        {
+            uint32_t uMask = uBlock * HANDLE_MASKS_PER_BLOCK;
+            uint32_t uMaskLast = uMask + HANDLE_MASKS_PER_BLOCK;
+            for (; uChainRemain && (uMask < uMaskLast); uMask++)
+            {
+                uint32_t dwFree = pSegment->rgFreeMask[uMask];
+
+                // collect the free handles in the clumps we may take handles from
+                uint32_t dwEligible = 0;
+                for (uint32_t uClump = 0; uClump < HANDLE_CLUMPS_PER_MASK; uClump++)
+                {
+                    uint32_t uShift = uClump * HANDLE_HANDLES_PER_CLUMP;
+                    uint32_t dwClumpFree = (dwFree >> uShift) & ((1u << HANDLE_HANDLES_PER_CLUMP) - 1);
+                    if (dwClumpFree &&
+                        (ClumpIsYoungOrUnused(VolatileLoadWithoutBarrier(&pSegment->rgGeneration[uMask * HANDLE_CLUMPS_PER_MASK + uClump])) ||
+                         ClumpHasEnoughFreeHandles(dwClumpFree)))
+                    {
+                        dwEligible |= (dwClumpFree << uShift);
+                    }
+                }
+
+                if (dwEligible)
+                {
+                    // allocate from the eligible handles and mark the ones we took as used
+                    uint32_t dwAvail = dwEligible;
+                    uint32_t uSatisfied = BlockAllocHandlesInMask(pSegment, uBlock, &dwAvail, uMask * HANDLE_HANDLES_PER_MASK, pHandleBase, uChainRemain);
+                    pSegment->rgFreeMask[uMask] = dwFree & ~(dwEligible & ~dwAvail);
+
+                    // adjust our counts and array pointer
+                    uChainRemain -= uSatisfied;
+                    uRemain      -= uSatisfied;
+                    pHandleBase  += uSatisfied;
+                }
+            }
+
+            // did we take everything we could from the chain?
+            if (!uChainRemain)
+            {
+                // yes - update the hint for this type chain and get out
+                pSegment->rgHint[uType] = (uint8_t)uBlock;
+                break;
+            }
+
+            // fetch the next block in the type chain
+            uBlock = pSegment->rgAllocation[uBlock];
+
+        } while (uBlock != uLast);
+
+        // update the free count by the number of handles we took
+        pSegment->rgFreeCount[uType] -= (uCount - uRemain);
+    }
+
+    // get any remaining handles by committing blocks from the free list
+    if (uRemain)
+        uRemain -= SegmentAllocHandlesFromFreeList(pSegment, uType, pHandleBase, uRemain);
+
+    // return the number of handles we got
+    return (uCount - uRemain);
+}
+
+
+/*
+ * TableAddSegment
+ *
+ * Allocates a new segment and links it into the table's segment list.
+ *
+ * Returns the new segment, or NULL if out of memory.
+ *
+ */
+static TableSegment *TableAddSegment(HandleTable *pTable)
+{
+    WRAPPER_NO_CONTRACT;
+
+    TableSegment *pNewSegment = SegmentAlloc(pTable);
+    if (!pNewSegment)
+        return NULL;
+
+    // no sequence number is needed, since Satori orders handles by address (see CompareHandlesByFreeOrder)
+
+    // link the new segment into the list by the order of segment address
+    TableSegment* pWalk = pTable->pSegmentList;
+    if ((uintptr_t)pNewSegment < (uintptr_t)pWalk)
+    {
+        pNewSegment->pNextSegment = pWalk;
+        pTable->pSegmentList = pNewSegment;
+    }
+    else
+    {
+        while (pWalk)
+        {
+            if (pWalk->pNextSegment == NULL)
+            {
+                pWalk->pNextSegment = pNewSegment;
+                break;
+            }
+            else if ((uintptr_t)pWalk->pNextSegment > (uintptr_t)pNewSegment)
+            {
+                pNewSegment->pNextSegment = pWalk->pNextSegment;
+                pWalk->pNextSegment = pNewSegment;
+                break;
+            }
+            pWalk = pWalk->pNextSegment;
+        }
+    }
+
+    return pNewSegment;
+}
+
+
+/*
+ * TableAllocBulkHandlesFromYoungClumps
+ *
+ * Satori version of TableAllocBulkHandles.
+ *
+ * Takes handles in clumps that are young or were never used, or that have enough free handles
+ * (see SegmentAllocHandlesFromYoungClumps), continuing from the segment where the last allocation
+ * of this type ended. The table grows only when no segment has such handles.
+ *
+ */
+static uint32_t TableAllocBulkHandlesFromYoungClumps(HandleTable *pTable, uint32_t uType, OBJECTHANDLE *pHandleBase, uint32_t uCount)
+{
+    WRAPPER_NO_CONTRACT;
+
+    // keep track of how many handles we have left to allocate
+    uint32_t uRemain = uCount;
+
+    // visit each segment once, starting from the segment where the last allocation ended
+    TableSegment *pFirstSegment = pTable->rgAllocCursor[uType];
+    if (!pFirstSegment)
+        pFirstSegment = pTable->pSegmentList;
+
+    TableSegment *pSegment = pFirstSegment;
+    for (;;)
+    {
+        // get some handles from the current segment
+        uint32_t uSatisfied = SegmentAllocHandlesFromYoungClumps(pSegment, uType, pHandleBase, uRemain);
+
+        // adjust our count and array pointer
+        uRemain     -= uSatisfied;
+        pHandleBase += uSatisfied;
+
+        // if there are no remaining slots to be filled then we are done
+        if (!uRemain)
+            break;
+
+        // fetch the next segment, wrapping around at the end of the list
+        pSegment = pSegment->pNextSegment;
+        if (!pSegment)
+            pSegment = pTable->pSegmentList;
+
+        // stop when we are back where we started
+        if (pSegment == pFirstSegment)
+            break;
+    }
+
+    // if the existing segments did not have enough handles then add more segments
+    while (uRemain)
+    {
+        // if this fails then we fall back to the remaining free handles below
+        pSegment = TableAddSegment(pTable);
+        if (!pSegment)
+            break;
+
+        // get some handles from the new segment
+        uint32_t uSatisfied = SegmentAllocHandles(pSegment, uType, pHandleBase, uRemain);
+
+        // a new segment that supplies no handles could not commit any,
+        // so fall back to the remaining free handles below as well
+        if (!uSatisfied)
+            break;
+
+        // adjust our count and array pointer
+        uRemain     -= uSatisfied;
+        pHandleBase += uSatisfied;
+    }
+
+    // continue from here next time
+    pTable->rgAllocCursor[uType] = pSegment;
+
+    // if we ran out of memory then take any free handles
+    for (TableSegment *pWalk = pTable->pSegmentList; uRemain && pWalk; pWalk = pWalk->pNextSegment)
+    {
+        uint32_t uSatisfied = SegmentAllocHandles(pWalk, uType, pHandleBase, uRemain);
+
+        // adjust our count and array pointer
+        uRemain     -= uSatisfied;
+        pHandleBase += uSatisfied;
+    }
+
+    // compute the number of handles we actually got
+    uint32_t uAllocated = (uCount - uRemain);
+
+    // update the count of handles marked as "used"
+    pTable->dwCount += uAllocated;
+
+    // return the number of handles we actually got
+    return uAllocated;
+}
+#endif // FEATURE_SATORI_GC
+
+
 /*
  * TableAllocBulkHandles
  *
@@ -1730,6 +1996,9 @@ uint32_t TableAllocBulkHandles(HandleTable *pTable, uint32_t uType, OBJECTHANDLE
         MODE_ANY;
     */
 
+#ifdef FEATURE_SATORI_GC
+    return TableAllocBulkHandlesFromYoungClumps(pTable, uType, pHandleBase, uCount);
+#else
     // keep track of how many handles we have left to allocate
     uint32_t uRemain = uCount;
 
@@ -1821,6 +2090,7 @@ uint32_t TableAllocBulkHandles(HandleTable *pTable, uint32_t uType, OBJECTHANDLE
 
     // return the number of handles we actually got
     return uAllocated;
+#endif // FEATURE_SATORI_GC
 }
 
 
@@ -1999,6 +2269,32 @@ uint32_t BlockFreeHandles(TableSegment *pSegment, uint32_t uBlock, OBJECTHANDLE 
 
 
 /*
+ * BlockIsFree
+ *
+ * Determines whether all handles in the specified block are free.
+ *
+ */
+static BOOL BlockIsFree(TableSegment *pSegment, uint32_t uBlock)
+{
+    LIMITED_METHOD_CONTRACT;
+
+#ifdef HANDLE_OPTIMIZE_FOR_64_HANDLE_BLOCKS
+    return (((uint64_t*)pSegment->rgFreeMask)[uBlock] == 0xFFFFFFFFFFFFFFFFULL);
+#else
+    uint32_t *pdwMask     = pSegment->rgFreeMask + (uBlock * HANDLE_MASKS_PER_BLOCK);
+    uint32_t *pdwMaskLast = pdwMask              + HANDLE_MASKS_PER_BLOCK;
+    for (; pdwMask < pdwMaskLast; pdwMask++)
+    {
+        if (*pdwMask != MASK_EMPTY)
+            return FALSE;
+    }
+
+    return TRUE;
+#endif
+}
+
+
+/*
  * SegmentFreeHandles
  *
  * Frees some portion of an array of handles of the specified type.
@@ -2008,7 +2304,7 @@ uint32_t BlockFreeHandles(TableSegment *pSegment, uint32_t uBlock, OBJECTHANDLE 
  * Returns the number of handles that were freed from the front of the array.
  *
  */
-uint32_t SegmentFreeHandles(TableSegment *pSegment, uint32_t uType, OBJECTHANDLE *pHandleBase, uint32_t uCount)
+uint32_t SegmentFreeHandles(TableSegment *pSegment, uint32_t uType, OBJECTHANDLE *pHandleBase, uint32_t uCount, BOOL fDeferBlockRemoval)
 {
     WRAPPER_NO_CONTRACT;
 
@@ -2048,7 +2344,13 @@ uint32_t SegmentFreeHandles(TableSegment *pSegment, uint32_t uType, OBJECTHANDLE
         _ASSERTE(pSegment->rgBlockType[uBlock] == uType);
 
         // free as many handles as this block owns from the front of the array
-        uint32_t uFreed = BlockFreeHandles(pSegment, uBlock, pHandleBase, uRemain, &uActualFreed, &fScanForFreeBlocks);
+        BOOL fBlockMayBeFree = FALSE;
+        uint32_t uFreed = BlockFreeHandles(pSegment, uBlock, pHandleBase, uRemain, &uActualFreed, &fBlockMayBeFree);
+
+        // only the masks that were touched are known to be free. Scavenging later takes the table lock and
+        // rebuilds the chains of the segment, so when block removal is left for later, check the whole block.
+        if (fBlockMayBeFree && (!fDeferBlockRemoval || BlockIsFree(pSegment, uBlock)))
+            fScanForFreeBlocks = TRUE;
 
         // adjust our count and array pointer
         uRemain     -= uFreed;
@@ -2068,10 +2370,13 @@ uint32_t SegmentFreeHandles(TableSegment *pSegment, uint32_t uType, OBJECTHANDLE
         // assume we no scavenging is required
         BOOL fNeedsScavenging = FALSE;
 
-        // try to remove any free blocks we may have created
-        SegmentRemoveFreeBlocks(pSegment, uType, &fNeedsScavenging);
+        // try to remove any free blocks we may have created, unless the caller leaves them for later scavenging
+        if (fDeferBlockRemoval)
+            fNeedsScavenging = TRUE;
+        else
+            SegmentRemoveFreeBlocks(pSegment, uType, &fNeedsScavenging);
 
-        // did SegmentRemoveFreeBlocks have to skip over any free blocks?
+        // did we skip over any free blocks?
         if (fNeedsScavenging)
         {
             // yup, arrange to scavenge them later
@@ -2093,7 +2398,7 @@ uint32_t SegmentFreeHandles(TableSegment *pSegment, uint32_t uType, OBJECTHANDLE
  * This routine is optimized for a sorted array of handles but will accept any order.
  *
  */
-void TableFreeBulkPreparedHandles(HandleTable *pTable, uint32_t uType, OBJECTHANDLE *pHandleBase, uint32_t uCount)
+void TableFreeBulkPreparedHandles(HandleTable *pTable, uint32_t uType, OBJECTHANDLE *pHandleBase, uint32_t uCount, BOOL fDeferBlockRemoval)
 {
     //Update the count of handles marked as "used"
     pTable->dwCount -= uCount;
@@ -2116,7 +2421,7 @@ void TableFreeBulkPreparedHandles(HandleTable *pTable, uint32_t uType, OBJECTHAN
         _ASSERTE(pSegment->pHandleTable == pTable);
 
         // free as many handles as this segment owns from the front of the array
-        uint32_t uFreed = SegmentFreeHandles(pSegment, uType, pHandleBase, uCount);
+        uint32_t uFreed = SegmentFreeHandles(pSegment, uType, pHandleBase, uCount, fDeferBlockRemoval);
 
         // adjust our count and array pointer
         uCount      -= uFreed;

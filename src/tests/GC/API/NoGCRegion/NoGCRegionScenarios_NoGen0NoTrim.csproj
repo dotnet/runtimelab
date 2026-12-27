@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <GCStressIncompatible>true</GCStressIncompatible>
+    <CLRTestPriority>1</CLRTestPriority>
+    <CLRTestTargetUnsupported Condition="'$(RuntimeFlavor)' != 'coreclr'">true</CLRTestTargetUnsupported>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="NoGCRegionScenarios.cs" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcGen0" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcTrim" Value="0" />
+    <CLRTestEnvironmentVariable Include="NoGCRegionScenarios_Mode" Value="Quick" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(TestLibraryProjectPath)" />
+  </ItemGroup>
+</Project>

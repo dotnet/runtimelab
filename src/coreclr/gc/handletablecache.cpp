@@ -324,6 +324,56 @@ void SyncTransferCacheHandles(OBJECTHANDLE *pDst, OBJECTHANDLE *pSrc, uint32_t u
  *
  ****************************************************************************/
 
+#ifdef FEATURE_SATORI_GC
+/*
+ * TableFreeHandlesInOldClumps
+ *
+ * Frees the handles in the given array whose clumps are neither young nor unused,
+ * so that the table decides when to reuse them (see SegmentAllocHandlesFromYoungClumps).
+ * The handles must be prepared (zeroed). The handles that are kept are moved to the
+ * front of the array.
+ *
+ * Returns the end of the kept handles.
+ *
+ */
+static OBJECTHANDLE *TableFreeHandlesInOldClumps(HandleTable *pTable, uint32_t uType, OBJECTHANDLE *pHandleBase, OBJECTHANDLE *pHandleLast)
+{
+    LIMITED_METHOD_CONTRACT;
+
+    // move the handles in old clumps to the end of the array
+    OBJECTHANDLE *pKeptLast = pHandleLast;
+    OBJECTHANDLE *pHandle = pHandleBase;
+    while (pHandle < pKeptLast)
+    {
+        if (ClumpIsYoungOrUnused(HandleFetchClumpAge(*pHandle)))
+        {
+            pHandle++;
+        }
+        else
+        {
+            pKeptLast--;
+            OBJECTHANDLE handle = *pHandle;
+            *pHandle = *pKeptLast;
+            *pKeptLast = handle;
+        }
+    }
+
+    uint32_t uFree = (uint32_t)(pHandleLast - pKeptLast);
+    if (uFree)
+    {
+        // sort the handles so that they are freed efficiently
+        QuickSort((uintptr_t *)pKeptLast, 0, uFree - 1, CompareHandlesByFreeOrder);
+
+        // This also runs when an allocation misses the cache, which preemptive threads may do during
+        // a GC, and a synchronous GC scan walks the type chains without the table lock. So leave the
+        // blocks that become empty in their chains, eligible for later scavenging.
+        TableFreeBulkPreparedHandles(pTable, uType, pKeptLast, uFree, TRUE /* fDeferBlockRemoval */);
+    }
+
+    return pKeptLast;
+}
+#endif // FEATURE_SATORI_GC
+
 /*
  * TableFullRebalanceCache
  *
@@ -392,11 +442,23 @@ void TableFullRebalanceCache(HandleTable *pTable,
                                                   HANDLES_PER_CACHE_BANK - (uint32_t)lMinFreeIndex);
     }
 
+#ifdef FEATURE_SATORI_GC
+    // do not reuse handles in old clumps, the table reuses them when it chooses to
+    pHandleBase = TableFreeHandlesInOldClumps(pTable, uType, rgHandles, pHandleBase);
+#endif
+
     // compute the number of handles we have
     uint32_t uHandleCount = (uint32_t) (pHandleBase - rgHandles);
 
     // do we have enough handles for a balanced cache?
+#ifdef FEATURE_SATORI_GC
+    // after returning the handles in old clumps, a rebalance on free may have few handles left,
+    // but refilling then could grow the table while handles are being freed, so leave the refill
+    // to the next allocation that misses the cache
+    if ((uHandleCount < REBALANCE_LOWATER_MARK) && pExtraOutHandle)
+#else
     if (uHandleCount < REBALANCE_LOWATER_MARK)
+#endif
     {
         // nope - allocate some more
         uint32_t uAlloc = HANDLES_PER_CACHE_BANK - uHandleCount;
@@ -435,7 +497,12 @@ void TableFullRebalanceCache(HandleTable *pTable,
             uint32_t uFree = uHandleCount - HANDLES_PER_CACHE_BANK;
 
             // free the handles - they are already 'prepared' (eg zeroed and sorted)
+#ifdef FEATURE_SATORI_GC
+            // handles may be freed in preemptive mode during a GC too, see TableFreeHandlesInOldClumps
+            TableFreeBulkPreparedHandles(pTable, uType, pHandleBase, uFree, TRUE /* fDeferBlockRemoval */);
+#else
             TableFreeBulkPreparedHandles(pTable, uType, pHandleBase, uFree);
+#endif
 
             // update our array base and length
             uHandleCount -= uFree;
@@ -520,6 +587,12 @@ void TableQuickRebalanceCache(HandleTable *pTable,
         MODE_ANY;
     */
 
+#ifdef FEATURE_SATORI_GC
+    // moving handles from the free bank to the reserve bank would reuse handles in old clumps,
+    // so always perform a full rebalance, which returns those handles to the table
+    TableFullRebalanceCache(pTable, pCache, uType, lMinReserveIndex, lMinFreeIndex,
+                            pExtraOutHandle, extraInHandle);
+#else
     // clamp the min free index to be non-negative
     if (lMinFreeIndex < 0)
         lMinFreeIndex = 0;
@@ -608,6 +681,7 @@ void TableQuickRebalanceCache(HandleTable *pTable,
     // NOTE: we use an interlocked exchange here to guarantee relative store order on MP
     // AT THIS POINT THE RESERVE BANK IS LIVE AND HANDLES COULD BE ALLOCATED FROM IT
     Interlocked::Exchange(&pCache->lReserveIndex, lMinReserveIndex);
+#endif // FEATURE_SATORI_GC
 }
 
 
@@ -786,7 +860,13 @@ void TableFreeSingleHandleToCache(HandleTable *pTable, uint32_t uType, OBJECTHAN
         HandleQuickSetUserData(handle, 0L);
 
     // is there room in the quick cache?
+#ifdef FEATURE_SATORI_GC
+    // the next allocation takes this handle, so a handle in an old clump goes to the free bank,
+    // where the next rebalance returns it to the table
+    if (!pTable->rgQuickCache[uType] && ClumpIsYoungOrUnused(HandleFetchClumpAge(handle)))
+#else
     if (!pTable->rgQuickCache[uType])
+#endif
     {
         // yup - try to stuff our handle in the slot we saw
         handle = Interlocked::ExchangePointer(&pTable->rgQuickCache[uType], handle);

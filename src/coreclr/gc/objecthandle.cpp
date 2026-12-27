@@ -822,8 +822,9 @@ void SetDependentHandleSecondary(OBJECTHANDLE handle, OBJECTREF objref)
     if (value)
         HndWriteBarrier(handle, objref);
 
-    // store the pointer
-    HndSetHandleExtraInfo(handle, HNDTYPE_DEPENDENT, (uintptr_t)value);
+    // Store the pointer with release semantics so object field writes are visible
+    // before the handle can publish the object to another thread.
+    HndSetHandleExtraInfoRelease(handle, HNDTYPE_DEPENDENT, (uintptr_t)value);
 }
 
 #ifdef FEATURE_VARIABLE_HANDLES
@@ -1281,6 +1282,47 @@ bool Ref_ScanDependentHandlesForPromotion(DhContext *pDhContext)
 
     return fAnyPromotions;
 }
+
+#ifdef FEATURE_SATORI_GC
+static void CALLBACK ScanDependentHandleConcurrent(_UNCHECKED_OBJECTREF *pObjRef, uintptr_t *pExtraInfo, uintptr_t lp1, uintptr_t lp2)
+{
+    LIMITED_METHOD_CONTRACT;
+    _ASSERTE(pExtraInfo);
+
+    Ref_dh_func* callback = (Ref_dh_func*)lp2;
+    callback((Object**)pObjRef, (Object**)pExtraInfo, (ScanContext*)lp1);
+}
+
+// Gives the dependent handles in the partition of the scan context to fn, while the EE runs.
+// There is no promotion bookkeeping, the GC uses this to mark ahead of the blocking scans, which stay authoritative.
+void Ref_ScanDependentHandlesConcurrent(uint32_t condemned, uint32_t maxgen, ScanContext* sc, Ref_dh_func* fn)
+{
+    uint32_t type = HNDTYPE_DEPENDENT;
+    HandleTableMap *walk = &g_HandleTableMap;
+    while (walk)
+    {
+        for (uint32_t i = 0; i < INITIAL_HANDLE_TABLE_ARRAY_SIZE; i ++)
+        {
+            if (walk->pBuckets[i] != NULL)
+            {
+                HHANDLETABLE hTable = walk->pBuckets[i]->pTable[getSlotNumber(sc)];
+                if (hTable)
+                {
+                    HndScanHandlesForGC(hTable,
+                                        ScanDependentHandleConcurrent,
+                                        uintptr_t(sc),
+                                        uintptr_t(fn),
+                                        &type, 1,
+                                        condemned,
+                                        maxgen,
+                                        HNDGCF_ASYNC | HNDGCF_EXTRAINFO);
+                }
+            }
+        }
+        walk = walk->pNext;
+    }
+}
+#endif
 
 // Perform a scan of dependent handles for the purpose of clearing any that haven't had their primary
 // promoted.
