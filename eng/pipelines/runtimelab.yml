@@ -105,6 +105,7 @@ extends:
                 - ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
                   - template: /eng/pipelines/libraries/helix.yml
                     parameters:
+                      helixBuildConfig: Release
                       creator: dotnet-bot
                       testRunNamePrefixSuffix: Libraries_$(_BuildConfig)
                       useHelixMonitor: ${{ variables.enableHelixJobMonitor }}
