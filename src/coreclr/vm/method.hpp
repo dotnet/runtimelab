@@ -2027,6 +2027,20 @@ public:
         VolatileStore(&m_interpreterCode, interpreterCode);
     }
 
+    // Does nothing if another thread has already found that the method runs machine code
+    void SetInterpreterCodeUnlessPoisoned(PTR_InterpByteCodeStart interpreterCode)
+    {
+        LIMITED_METHOD_CONTRACT;
+        PTR_InterpByteCodeStart oldCode = GetInterpreterCodeOrPoison();
+        while (dac_cast<TADDR>(oldCode) != INTERPRETER_CODE_POISON)
+        {
+            PTR_InterpByteCodeStart currentCode = InterlockedCompareExchangeT(&m_interpreterCode, interpreterCode, oldCode);
+            if (currentCode == oldCode)
+                break;
+            oldCode = currentCode;
+        }
+    }
+
     // Replaces the bytecode by a better version. Does nothing if other code became active in the meantime.
     void ReplaceInterpreterCode(PTR_InterpByteCodeStart oldCode, PTR_InterpByteCodeStart newCode)
     {

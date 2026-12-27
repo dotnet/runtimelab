@@ -1044,10 +1044,19 @@ PCODE MethodDesc::JitCompileCodeLockedEventWrapper(PrepareCodeConfig* pConfig, J
 }
 
 #ifdef FEATURE_INTERPRETER
-// Direct calls use the same bytecode as calls through the entry point
-static void SetInterpreterCodeFromEntryPoint(MethodDesc* pMD, PCODE entryPoint)
+// Direct calls use the same code as calls through the entry point. Returns false if that is machine code, because another
+// thread has found precompiled code while this thread compiled the method.
+static bool SetInterpreterCodeFromEntryPoint(MethodDesc* pMD, PCODE entryPoint)
 {
     STANDARD_VM_CONTRACT;
+
+#ifndef FEATURE_PORTABLE_ENTRYPOINTS
+    if (GetInterpreterCodeFromEntryPointIfPresent(entryPoint) == entryPoint)
+    {
+        pMD->PoisonInterpreterCode();
+        return false;
+    }
+#endif // !FEATURE_PORTABLE_ENTRYPOINTS
 
     auto getInterpreterCode = [entryPoint]() -> InterpByteCodeStart*
     {
@@ -1060,7 +1069,11 @@ static void SetInterpreterCodeFromEntryPoint(MethodDesc* pMD, PCODE entryPoint)
     };
 
     InterpByteCodeStart* interpreterCode = getInterpreterCode();
+#ifdef FEATURE_PORTABLE_ENTRYPOINTS
     pMD->SetInterpreterCode(interpreterCode);
+#else // !FEATURE_PORTABLE_ENTRYPOINTS
+    pMD->SetInterpreterCodeUnlessPoisoned(interpreterCode);
+#endif // FEATURE_PORTABLE_ENTRYPOINTS
 
     // InterpreterTieringManager can have replaced the bytecode of the entry point in the meantime
     minipal_memory_barrier();
@@ -1069,6 +1082,8 @@ static void SetInterpreterCodeFromEntryPoint(MethodDesc* pMD, PCODE entryPoint)
     {
         pMD->ReplaceInterpreterCode(interpreterCode, latestCode);
     }
+
+    return true;
 }
 #endif // FEATURE_INTERPRETER
 
@@ -1189,7 +1204,7 @@ PCODE MethodDesc::JitCompileCodeLocked(PrepareCodeConfig* pConfig, COR_ILMETHOD_
 #ifdef FEATURE_INTERPRETER
         if (*pIsInterpreterCode)
         {
-            SetInterpreterCodeFromEntryPoint(pConfig->GetMethodDesc(), pOtherCode);
+            *pIsInterpreterCode = SetInterpreterCodeFromEntryPoint(pConfig->GetMethodDesc(), pOtherCode);
         }
 #endif // FEATURE_INTERPRETER
         return pOtherCode;

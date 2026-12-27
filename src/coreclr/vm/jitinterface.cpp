@@ -13754,7 +13754,9 @@ PCODE UnsafeJitFunction(PrepareCodeConfig* config,
             InterpreterPrecode* pPrecode = NULL;
             AllocMemTracker amt;
             PCODE existingEntryPoint = isForInterpreterTier1 ? ftn->GetNativeCode() : (PCODE)NULL;
-            if (existingEntryPoint != (PCODE)NULL)
+            // If the first compilation has not published its result yet, or another thread has published precompiled code
+            // instead, there is nothing to replace. SetNativeCode then decides which code is used.
+            if (GetInterpreterCodeFromEntryPointIfPresent(existingEntryPoint) != existingEntryPoint)
             {
                 // Calls that start from here on run the new bytecode. Frames that run already keep the old one, which
                 // is not freed before the method is.
