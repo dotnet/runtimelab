@@ -13,6 +13,7 @@ public unsafe class SwiftCalls
     struct FloatUShort { public float F0; public ushort F1; }
     struct ByteFloat { public byte F0; public float F1; }
     struct LongFloatUShort { public long F0; public float F1; public ushort F2; }
+    struct FourFloats { public float F0, F1, F2, F3; }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvSwift) })]
     static FloatUShort GetFloatUShort(long x) => new FloatUShort { F0 = x, F1 = (ushort)x };
@@ -79,6 +80,11 @@ public unsafe class SwiftCalls
         CheckArguments(Value(0x1111111122222222), Value(0x3333333344444444), f(38017).F2);
     }
 
+    [DllImport("pinvoke", EntryPoint = "getSavedFramePointerOfCaller")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvSwift) })]
+    static extern nuint GetSavedFramePointerOfCaller(
+        double a0, double a1, double a2, double a3, double a4, double a5, double a6, double a7, FourFloats s, long x);
+
     [Fact]
     public static void TestReturnValues()
     {
@@ -88,6 +94,18 @@ public unsafe class SwiftCalls
             ReturnByteFloat(&GetByteFloat);
             ReturnLongFloatUShort(&GetLongFloatUShort);
             ReturnBetweenArguments(&GetLongFloatUShort);
+        }
+    }
+
+    [Fact]
+    public static void TestStructOnStack()
+    {
+        for (int i = 0; i < 50; i++)
+        {
+            nuint framePointer = GetSavedFramePointerOfCaller(
+                1, 2, 3, 4, 5, 6, 7, 8, new FourFloats { F0 = 1, F1 = 2, F2 = 3, F3 = 4 }, -1);
+            Assert.NotEqual((nuint)0, framePointer);
+            Assert.Equal((nuint)0, framePointer % 16);
         }
     }
 }

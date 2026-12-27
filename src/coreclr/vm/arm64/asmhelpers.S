@@ -1238,18 +1238,47 @@ LEAF_ENTRY Load_D7_AtOffset
     SwiftLoad_AtOffset d7
 LEAF_END Load_D7_AtOffset
 
-LEAF_ENTRY Load_Stack_AtOffset
+.macro Load_Stack_AtOffset_Prolog
     ldr x12, [x10], #8       // Load offset|structSize|stackOffset
     and w11, w12, #0xFFFF    // Extract offset (lower 16 bits)
-    ldr x13, [x9, x11]       // Load 8 bytes from [x9 + offset]
     lsr x14, x12, #32        // Extract stackOffset (upper 32 bits)
     add x14, sp, x14         // Calculate stack destination
-    str x13, [x14]           // Store to native stack
+.endm
+
+.macro Load_Stack_AtOffset_Epilog_Common
     ubfx x12, x12, #16, #16  // Extract structSize (bits 16-31)
     add x9, x9, x12          // Advance x9 by structSize (no-op if zero)
     ldr x11, [x10], #8
     EPILOG_BRANCH_REG x11
+.endm
+
+LEAF_ENTRY Load_Stack_AtOffset
+    Load_Stack_AtOffset_Prolog
+    ldr x13, [x9, x11]       // Load 8 bytes from [x9 + offset]
+    str x13, [x14]           // Store to native stack
+    Load_Stack_AtOffset_Epilog_Common
 LEAF_END Load_Stack_AtOffset
+
+LEAF_ENTRY Load_Stack_4B_AtOffset
+    Load_Stack_AtOffset_Prolog
+    ldr w13, [x9, x11]       // Load 4 bytes from [x9 + offset]
+    str w13, [x14]
+    Load_Stack_AtOffset_Epilog_Common
+LEAF_END Load_Stack_4B_AtOffset
+
+LEAF_ENTRY Load_Stack_2B_AtOffset
+    Load_Stack_AtOffset_Prolog
+    ldrh w13, [x9, x11]      // Load 2 bytes from [x9 + offset]
+    strh w13, [x14]
+    Load_Stack_AtOffset_Epilog_Common
+LEAF_END Load_Stack_2B_AtOffset
+
+LEAF_ENTRY Load_Stack_1B_AtOffset
+    Load_Stack_AtOffset_Prolog
+    ldrb w13, [x9, x11]      // Load 1 byte from [x9 + offset]
+    strb w13, [x14]
+    Load_Stack_AtOffset_Epilog_Common
+LEAF_END Load_Stack_1B_AtOffset
 
 .macro Store_Stack_AtOffset_Prolog
     ldr x12, [x10], #8       // Load offset|structSize|stackOffset

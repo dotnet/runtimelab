@@ -17,5 +17,6 @@
   <ItemGroup>
     <Compile Include="SwiftCalls.cs" />
     <ProjectReference Include="$(TestLibraryProjectPath)" />
+    <NativeProjectReference Include="../CMakeLists.txt" />
   </ItemGroup>
 </Project>

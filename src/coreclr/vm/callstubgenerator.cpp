@@ -309,6 +309,9 @@ extern "C" void Load_D5_AtOffset();
 extern "C" void Load_D6_AtOffset();
 extern "C" void Load_D7_AtOffset();
 extern "C" void Load_Stack_AtOffset();
+extern "C" void Load_Stack_1B_AtOffset();
+extern "C" void Load_Stack_2B_AtOffset();
+extern "C" void Load_Stack_4B_AtOffset();
 extern "C" void Store_Stack_AtOffset();
 extern "C" void Store_Stack_1B_AtOffset();
 extern "C" void Store_Stack_2B_AtOffset();
@@ -3594,28 +3597,21 @@ void CallStubGenerator::EmitSwiftLoweredElementRoutine(SwiftLoweringElement &ele
     else
     {
         // Spilled to stack
-        if (m_interpreterToNative)
+        // The arguments are packed on the native stack, so each one has to be copied with its own size
+        switch (argLocDesc.m_byteStackSize)
         {
-            pRoutines[m_routineIndex++] = (PCODE)Load_Stack_AtOffset;
-        }
-        else
-        {
-            int stackSize = argLocDesc.m_byteStackSize;
-            switch (stackSize)
-            {
-                case 1:
-                    pRoutines[m_routineIndex++] = (PCODE)Store_Stack_1B_AtOffset;
-                    break;
-                case 2:
-                    pRoutines[m_routineIndex++] = (PCODE)Store_Stack_2B_AtOffset;
-                    break;
-                case 4:
-                    pRoutines[m_routineIndex++] = (PCODE)Store_Stack_4B_AtOffset;
-                    break;
-                default:
-                    pRoutines[m_routineIndex++] = (PCODE)Store_Stack_AtOffset;
-                    break;
-            }
+            case 1:
+                pRoutines[m_routineIndex++] = m_interpreterToNative ? (PCODE)Load_Stack_1B_AtOffset : (PCODE)Store_Stack_1B_AtOffset;
+                break;
+            case 2:
+                pRoutines[m_routineIndex++] = m_interpreterToNative ? (PCODE)Load_Stack_2B_AtOffset : (PCODE)Store_Stack_2B_AtOffset;
+                break;
+            case 4:
+                pRoutines[m_routineIndex++] = m_interpreterToNative ? (PCODE)Load_Stack_4B_AtOffset : (PCODE)Store_Stack_4B_AtOffset;
+                break;
+            default:
+                pRoutines[m_routineIndex++] = m_interpreterToNative ? (PCODE)Load_Stack_AtOffset : (PCODE)Store_Stack_AtOffset;
+                break;
         }
         // Pack offset (lower 16 bits), structSize (bits 16-31), and stackOffset (bits 32-63)
         PCODE packedData = (PCODE)elem.offset |
