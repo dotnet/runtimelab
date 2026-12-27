@@ -48,6 +48,8 @@ if (FEATURE_STATIC_INTERPRETER_OPTIMIZER)
         g_NumSlimHeaders=g_interpOptimizerNumSlimHeaders
         g_NumFatHeaders=g_interpOptimizerNumFatHeaders
         MethodSet=InterpOptimizerMethodSet
+        EnsureInstructionSetFlagsAreValid=InterpOptimizerEnsureInstructionSetFlagsAreValid
+        Set64BitInstructionSetVariants=InterpOptimizerSet64BitInstructionSetVariants
     )
     target_include_directories(clrjit_interp_static PRIVATE ${JIT_SOURCE_DIR} ${JIT_SOURCE_DIR}/../interpreter/inc)
     target_precompile_headers(clrjit_interp_static PRIVATE [["jitpch.h"]])
