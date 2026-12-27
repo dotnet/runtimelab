@@ -4963,6 +4963,8 @@ static constexpr InterpCombination s_combinations[] = {
 #include "interpcombinations.def"
 #undef INTERP_COMBINATION
 };
+static_assert(s_combinations[0].opcode + ArrLen(s_combinations) == INTOP_LAST,
+              "The combinations have to be the last opcodes");
 
 // For each opcode, the position of the first combination in s_combinations that starts with it or with a later opcode
 struct InterpCombinationIndex

@@ -344,7 +344,8 @@ The opcodes in published bytecode contain the distance of the function from the 
 table: `InterpEncodeOpcodes` adds it, and `InterpGetOpcode` removes it.
 
 The source of the instructions is the same for both forms. Macros such as `INTOP_CASE` and `INTOP_NEXT` make it a case of the loop
-or a function, see `interpexechandlers.h`. All other platforms use the loop.
+or a function, see `interpexechandlers.h`. All other platforms use the loop, and so do Debug builds: without optimizations, the
+functions are too large for the distances in the opcodes.
 
 ### Two instructions with one dispatch
 

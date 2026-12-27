@@ -7,8 +7,9 @@
 // Whether the interpreter runs each instruction in a function of its own, see interpexechandlers.h. Otherwise, one function has
 // the handlers of all instructions. The combinations in interpcombinations.def don't exist then: every handler ends with a jump
 // to any of the others, so the time to compile that function grows with the square of their number.
+// Without optimizations (Debug builds), the functions are too large for the positions in the bytecode, see InitializeOpcodeSlots.
 #ifndef INTERP_USE_HANDLER_FUNCTIONS
-#if defined(HOST_ARM64) && defined(__clang__) && !defined(TARGET_WINDOWS)
+#if defined(HOST_ARM64) && defined(__clang__) && defined(__OPTIMIZE__) && !defined(TARGET_WINDOWS)
 #if __has_attribute(preserve_none) && __has_cpp_attribute(clang::musttail)
 #define INTERP_USE_HANDLER_FUNCTIONS 1
 #endif

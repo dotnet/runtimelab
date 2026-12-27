@@ -1191,12 +1191,13 @@ NOINLINE static void InterpTryActivateDelayedR2RCode(InterpreterFrame* pInterpre
 #define USE_HANDLER_FUNCTIONS INTERP_USE_HANDLER_FUNCTIONS
 
 // Whether the handlers use the classes in interpexecinstructions.h, which combinations of instructions need. MSVC takes far too long
-// to inline hundreds of them in one function, so the handlers contain the code of the instructions there.
+// to inline hundreds of them in one function, so the handlers contain the code of the instructions there. The same goes for builds
+// without optimizations: with the classes, InterpExecMethod would need more native stack than INTERP_FRAME_LIST_SIZE.
 #ifndef USE_INSTRUCTION_CLASSES
-#if defined(_MSC_VER) && !defined(__clang__)
-#define USE_INSTRUCTION_CLASSES 0
-#else
+#ifdef __OPTIMIZE__ // MSVC never defines this
 #define USE_INSTRUCTION_CLASSES 1
+#else
+#define USE_INSTRUCTION_CLASSES 0
 #endif
 #endif // !USE_INSTRUCTION_CLASSES
 static_assert(USE_INSTRUCTION_CLASSES || !USE_HANDLER_FUNCTIONS, "Combinations need the classes");
@@ -1959,6 +1960,9 @@ void InterpEncodeOpcodes(InterpByteCodeStart* pCode)
     LIMITED_METHOD_CONTRACT;
 
 #if USE_HANDLER_FUNCTIONS || defined(_DEBUG)
+    // Otherwise, the optimizer comes from a build with other optimization settings, see INTERP_USE_HANDLER_FUNCTIONS
+    _ASSERTE(USE_HANDLER_FUNCTIONS || !pCode->Method->hasCombinedInstructions);
+
     int32_t* ip = const_cast<int32_t*>(pCode->GetByteCodes());
     const int32_t* end = ip + pCode->Method->codeSize;
     while (ip < end)

@@ -668,14 +668,15 @@ OPDEF(INTOP_J_HELPER_4, "j.helper.4", 7, 0, 0, InterpOpInt)
 OPDEF(INTOP_J_HELPER_5, "j.helper.5", 8, 0, 0, InterpOpInt)
 OPDEF(INTOP_J_RET_4, "j.ret.4", 2, 0, 1, InterpOpNoArgs)
 
-// Two instructions with one handler, see interpcombinations.def
-#define INTERP_COMBINATION(length, first, link, second) \
-    OPDEF(INTOP_C_ ## first ## _ ## link ## _ ## second, #first "+" #second "." #link, length, 0, 0, InterpOpNoArgs)
-#include "interpcombinations.def"
-#undef INTERP_COMBINATION
-
-// All instructions after this point are IROPS, instructions that are not emitted/executed
+// IROPS, instructions that are not emitted/executed. An exception is INTOP_NOP, which the optimizing compiler emits.
 OPDEF(INTOP_NOP, "nop", 1, 0, 0, InterpOpNoArgs)
 OPDEF(INTOP_DEF, "def", 2, 1, 0, InterpOpNoArgs)
 OPDEF(INTOP_MOV_SRC_OFF, "mov.src.off", 6, 1, 1, InterpOpThreeInts)
 OPDEF(INTOP_LDIND_THIS_OFFSET, "ldind.this.off", 4, 1, 1, InterpOpNoArgs)
+
+// Two instructions with one handler, see interpcombinations.def. They come last because not every build has them. So all other
+// opcodes have the same numbers everywhere, and a Checked runtime can use the optimizing compiler of a Debug build.
+#define INTERP_COMBINATION(length, first, link, second) \
+    OPDEF(INTOP_C_ ## first ## _ ## link ## _ ## second, #first "+" #second "." #link, length, 0, 0, InterpOpNoArgs)
+#include "interpcombinations.def"
+#undef INTERP_COMBINATION
