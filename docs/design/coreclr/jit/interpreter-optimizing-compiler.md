@@ -57,9 +57,13 @@ missing or cannot be loaded, or on an architecture other than x64 and arm64, a m
 methods run as they do without the setting.
 
 A Release build for a platform with a JIT contains no interpreter by default, so it also needs `-clrinterpreter`. This builds
-everything: `./build.sh clr+libs -rc Release -clrinterpreter` (`build.cmd` on Windows). Delete `artifacts` before adding the switch to
-an existing Release build. Otherwise the trimmer removes a method that interpreted runtime async methods need from
+everything: `./build.sh clr+libs -c Release -clrinterpreter` (`build.cmd` on Windows). With `-rc Release` instead of `-c Release`, all
+libraries except `System.Private.CoreLib` are Debug builds, and their methods are not optimized. Delete `artifacts` before adding the
+switch to an existing Release build. Otherwise the trimmer removes a method that interpreted runtime async methods need from
 `System.Private.CoreLib`.
+
+`artifacts/bin/testhost/net12.0-<os>-Release-<arch>/dotnet app.dll` runs an application with this build. Set
+`DOTNET_JitDisasmSummary=1` and `DOTNET_JitStdOutFile` to list the methods that were optimized, see [Testing](#testing).
 
 The runtime and the optimizer must have the same configuration. A Checked optimizer in a Release runtime ends in a crash or an
 endless loop without a message, because `InterpMethod` and the numbers of the opcodes differ.
@@ -71,6 +75,9 @@ The optimizer is not loaded, no counters are emitted and no thread is created. S
 - Loads and stores through a pointer with an address below 64 KB throw `NullReferenceException`, see [Null checks](#null-checks).
   Before, only address zero did, and other small addresses ended the process.
 - Indirect calls and delegate calls remember the methods of the entry points that they have called.
+- Calls between interpreted methods, and between interpreted and compiled methods, take fewer steps. Most virtual methods of boxed
+  structs are called without the unboxing stub.
+- The interpreter's own compiler is faster.
 - On 64-bit platforms, the interpreter stack of a thread can grow to 8 MB, see [Frame](#frame).
 - Each instruction has its own function on arm64 if the C++ compiler supports it, see [Execution](#execution).
 
@@ -80,8 +87,8 @@ more: `Strings` 18 % and `Collections` 5 %.
 
 The effect depends on the form of the loop. On windows-x64, where MSVC compiles a plain `switch`, the same 17 micro benchmarks took
 1 % more time than before with MSVC 19.44 and 9 % less with MSVC 19.52 (geometric means, on virtual machines with an EPYC 9V74 and
-an EPYC 9V45). For linux-x64, there is only an estimate: the form with computed goto was built with clang on the same Mac, and 25
-small programs needed 3 % fewer cycles than with the interpreter before these changes in that form.
+an EPYC 9V45). On linux-x64, where clang 18 compiles a loop with computed goto, they took 6 % less time, and `FixedPoint` took 2 %
+more (on a virtual machine with a Xeon).
 
 ## Two-step compilation
 
@@ -410,7 +417,8 @@ The third way is the cleanest and could be the end state. It has two conditions:
 throughput without optimizations has to be close to that of the existing compiler. The tiering part does not depend on the choice,
 because it only uses `ICorJitCompiler`.
 
-Configurations where size matters most can leave out the optimizer and its opcodes. Nothing else depends on them.
+Configurations where size matters most can leave out the optimizer. Nothing else depends on it. Its opcodes are always part of the
+execution loop so far.
 
 ## Direction: one compiler
 
