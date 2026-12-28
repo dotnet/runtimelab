@@ -52,9 +52,9 @@ executable.
 
 As for all `DOTNET_` settings, numbers are hexadecimal.
 
-The subset `clr` contains the optimizer, `clr.interpjit` builds only the optimizer. If it is missing or cannot be loaded, or on an
-architecture other than x64 and arm64, a message is logged and the feature is off. Interpreted methods run as they do without the
-setting.
+The subset `clr` contains the optimizer if the runtime contains the interpreter, `clr.interpjit` builds only the optimizer. If it is
+missing or cannot be loaded, or on an architecture other than x64 and arm64, a message is logged and the feature is off. Interpreted
+methods run as they do without the setting.
 
 A Release build for a platform with a JIT contains no interpreter by default, so it also needs `-clrinterpreter`. This builds
 everything: `./build.sh clr+libs -rc Release -clrinterpreter` (`build.cmd` on Windows). Delete `artifacts` before adding the switch to
