@@ -231,7 +231,7 @@ void InterpCodeGen::EmitJTrue(GenTree* node)
     int32_t      src2       = EmitGenTree(op2, -1);
 
     // Poll for GC / thread abort before taking a backward (loop) branch.
-    if (trueTarget->HasFlag(BBF_BACKWARD_JUMP_TARGET))
+    if (IsBackwardBranch(trueTarget))
     {
         Emit(INTOP_SAFEPOINT);
     }
@@ -315,8 +315,8 @@ void InterpCodeGen::EmitCode()
     m_codeBuffer          = new (comp, CMK_Codegen) int32_t[maxCodeSlots];
     m_ip                  = m_codeBuffer;
 
-    m_bbOffsets      = new (comp, CMK_Codegen) BBOffset[comp->fgBBcount + 1];
-    m_bbOffsetsCount = 0;
+    m_bbOffsets = new (comp, CMK_Codegen) int32_t[comp->fgBBNumMax + 1];
+    memset(m_bbOffsets, -1, sizeof(int32_t) * (comp->fgBBNumMax + 1));
 
     // One relocation per conditional branch (a JTRUE node) and one per block for the branch at its end.
     m_branchRelocs     = new (comp, CMK_Codegen) BranchReloc[nodeCount + comp->fgBBcount + 1];
@@ -339,9 +339,7 @@ void InterpCodeGen::EmitCode()
 
         m_currentBB = block;
 
-        m_bbOffsets[m_bbOffsetsCount].bb     = block;
-        m_bbOffsets[m_bbOffsetsCount].offset = CurInstrOffset();
-        m_bbOffsetsCount++;
+        m_bbOffsets[block->bbNum] = CurInstrOffset();
 
         if (block == comp->fgFirstBB)
         {
@@ -365,7 +363,7 @@ void InterpCodeGen::EmitCode()
             BasicBlock* target = block->KindIs(BBJ_ALWAYS) ? block->GetTarget() : block->GetFalseTarget();
             if (!block->NextIs(target))
             {
-                if (target->HasFlag(BBF_BACKWARD_JUMP_TARGET))
+                if (IsBackwardBranch(target))
                 {
                     Emit(INTOP_SAFEPOINT);
                 }
@@ -387,18 +385,7 @@ void InterpCodeGen::PatchBranches()
 {
     for (unsigned i = 0; i < m_branchRelocCount; i++)
     {
-        BasicBlock* targetBB     = m_branchRelocs[i].targetBB;
-        int32_t     targetOffset = -1;
-
-        for (unsigned j = 0; j < m_bbOffsetsCount; j++)
-        {
-            if (m_bbOffsets[j].bb == targetBB)
-            {
-                targetOffset = m_bbOffsets[j].offset;
-                break;
-            }
-        }
-
+        int32_t targetOffset = m_bbOffsets[m_branchRelocs[i].targetBB->bbNum];
         assert(targetOffset >= 0);
         *m_branchRelocs[i].patchLocation = targetOffset - m_branchRelocs[i].instrOffset;
     }

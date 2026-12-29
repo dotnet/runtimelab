@@ -27,12 +27,6 @@ class InterpCodeGen
         BasicBlock* targetBB;      // block the branch jumps to
     };
 
-    struct BBOffset
-    {
-        BasicBlock* bb;
-        int32_t     offset; // in int32_t slots from the start of the buffer
-    };
-
     Compiler* m_compiler;
 
     // Stack slot assignment.
@@ -48,8 +42,7 @@ class InterpCodeGen
     int32_t* m_ip         = nullptr;
 
     // Branch patching.
-    BBOffset*    m_bbOffsets        = nullptr;
-    unsigned     m_bbOffsetsCount   = 0;
+    int32_t*     m_bbOffsets        = nullptr; // bbNum -> offset in slots, -1 for a block that isn't emitted yet
     BranchReloc* m_branchRelocs     = nullptr;
     unsigned     m_branchRelocCount = 0;
 
@@ -63,6 +56,12 @@ class InterpCodeGen
     int32_t CurInstrOffset() const
     {
         return (int32_t)(m_ip - m_codeBuffer);
+    }
+
+    // Every loop has a branch to a block that is already emitted.
+    bool IsBackwardBranch(BasicBlock* target) const
+    {
+        return m_bbOffsets[target->bbNum] >= 0;
     }
 
     int32_t      AllocTempVar();
