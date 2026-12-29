@@ -305,7 +305,7 @@ void InterpCodeGen::EmitCode()
     m_bbOffsets      = new (comp, CMK_Codegen) BBOffset[comp->fgBBcount + 1];
     m_bbOffsetsCount = 0;
 
-    // One relocation per conditional branch (a JTRUE node) and per BBJ_ALWAYS terminator.
+    // One relocation per conditional branch (a JTRUE node) and one per block for the branch at its end.
     m_branchRelocs     = new (comp, CMK_Codegen) BranchReloc[nodeCount + comp->fgBBcount + 1];
     m_branchRelocCount = 0;
 
@@ -337,9 +337,11 @@ void InterpCodeGen::EmitCode()
             EmitGenTree(node, -1);
         }
 
-        if (block->KindIs(BBJ_ALWAYS))
+        // The branch of a BBJ_COND block goes to its true target. The other way out needs a branch too, unless it falls
+        // through.
+        if (block->KindIs(BBJ_ALWAYS, BBJ_COND))
         {
-            BasicBlock* target = block->GetTarget();
+            BasicBlock* target = block->KindIs(BBJ_ALWAYS) ? block->GetTarget() : block->GetFalseTarget();
             if (!block->NextIs(target))
             {
                 if (target->HasFlag(BBF_BACKWARD_JUMP_TARGET))
