@@ -35,7 +35,8 @@ class InterpCodeGen
     unsigned  m_initLocalsBase = 0;       // byte offset of the first local to be zeroed at the entry
     unsigned  m_initLocalsSize = 0;       // bytes to be zeroed from there
     unsigned  m_tempVarBase    = 0;       // byte offset where temporaries begin
-    unsigned  m_tempVarCount   = 0;       // number of temporaries handed out
+    unsigned  m_tempVarCount   = 0;       // number of temporaries in use
+    unsigned  m_tempVarMax     = 0;       // the most temporaries in use at once
 
     // Bytecode buffer.
     int32_t* m_codeBuffer = nullptr;

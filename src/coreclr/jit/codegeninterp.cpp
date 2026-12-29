@@ -31,6 +31,7 @@ int32_t InterpCodeGen::AllocTempVar()
 {
     int32_t offset = (int32_t)(m_tempVarBase + m_tempVarCount * INTERP_STACK_SLOT_SIZE);
     m_tempVarCount++;
+    m_tempVarMax = max(m_tempVarMax, m_tempVarCount);
     return offset;
 }
 
@@ -354,6 +355,9 @@ void InterpCodeGen::EmitCode()
                 continue;
             }
             EmitGenTree(node, -1);
+
+            // Temporaries only hold values inside one tree, so the next tree can use the same slots.
+            m_tempVarCount = 0;
         }
 
         // The branch of a BBJ_COND block goes to its true target. The other way out needs a branch too, unless it falls
@@ -407,7 +411,7 @@ void InterpCodeGen::BuildOutput(void** methodCodePtr, uint32_t* methodCodeSize)
     uint32_t codeSizeBytes = (uint32_t)codeSlots * sizeof(int32_t);
 
     int32_t  argsSize   = (int32_t)(comp->info.compArgsCount * INTERP_STACK_SLOT_SIZE);
-    uint32_t allocaSize = roundUp(m_nextVarOffset + m_tempVarCount * INTERP_STACK_SLOT_SIZE, INTERP_STACK_ALIGNMENT);
+    uint32_t allocaSize = roundUp(m_nextVarOffset + m_tempVarMax * INTERP_STACK_SLOT_SIZE, INTERP_STACK_ALIGNMENT);
     bool     initLocals = comp->info.compInitMem;
 
     uint32_t headerOffset       = 0;
