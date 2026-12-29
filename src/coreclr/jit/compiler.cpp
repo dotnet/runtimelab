@@ -6401,6 +6401,12 @@ int Compiler::compCompileAfterInit(CORINFO_MODULE_HANDLE classPtr,
     {
         return CORJIT_SKIPPED;
     }
+
+    // TODO-Interp: call the enter and leave hooks of a profiler.
+    if (compileFlags->IsSet(JitFlags::JIT_FLAG_PROF_ENTERLEAVE))
+    {
+        return CORJIT_SKIPPED;
+    }
 #endif // TARGET_INTERP
 
     // Clean up even if the compilation throws.
