@@ -5038,6 +5038,14 @@ void Compiler::compCompile(void** methodCodePtr, uint32_t* methodCodeSize, JitFl
     DoPhase(this, PHASE_WASM_PROF_INSTRUMENT, &Compiler::fgWasmProfInstrument);
 #endif
 
+#ifdef TARGET_INTERP
+    // Interpreter bytecode is generated from rationalized LIR. The native backend phases
+    // (lowering, register allocation, block layout and codegen) do not run for this target yet.
+    activePhaseChecks = PhaseChecks::CHECK_NONE;
+    activePhaseDumps  = PhaseDumps::DUMP_NONE;
+
+    genInterpCode(methodCodePtr, methodCodeSize);
+#else // !TARGET_INTERP
     // Assign registers to variables, etc.
 
     // Create the RA before Lowering, so that Lowering can call RA methods for
@@ -5147,6 +5155,7 @@ void Compiler::compCompile(void** methodCodePtr, uint32_t* methodCodeSize, JitFl
         m_regAlloc->dumpLsraStatsCsv(jitstdout());
     }
 #endif // TRACK_LSRA_STATS
+#endif // !TARGET_INTERP
 
     // We're done -- set the active phase to the last phase
     // (which isn't really a phase)
@@ -6384,6 +6393,21 @@ int Compiler::compCompileAfterInit(CORINFO_MODULE_HANDLE classPtr,
     }
 
 #endif // DEBUG
+
+#ifdef TARGET_INTERP
+    // Methods that are not opted in fall back to the next code generator.
+    if (!compIsForInlining() &&
+        !JitConfig.Interpreter().contains(info.compMethodHnd, info.compClassHnd, &info.compMethodInfo->args))
+    {
+        return CORJIT_SKIPPED;
+    }
+
+    // TODO-Interp: call the enter and leave hooks of a profiler.
+    if (compileFlags->IsSet(JitFlags::JIT_FLAG_PROF_ENTERLEAVE))
+    {
+        return CORJIT_SKIPPED;
+    }
+#endif // TARGET_INTERP
 
     // Clean up even if the compilation throws.
     struct CleanUp
@@ -7727,9 +7751,15 @@ START:
         // If we were looking at an inlinee....
         if (inlineInfo != nullptr)
         {
+#ifdef TARGET_INTERP
+            // This target refuses inlinees that the regular JIT can inline. The runtime remembers a callee observation
+            // for all JITs, so blame the call site.
+            inlineInfo->inlineResult->NoteFatal(InlineObservation::CALLSITE_COMPILATION_ERROR);
+#else
             // Note that we failed to compile the inlinee, and that
             // there's no point trying to inline it again anywhere else.
             inlineInfo->inlineResult->NoteFatal(InlineObservation::CALLEE_COMPILATION_ERROR);
+#endif // !TARGET_INTERP
         }
         param.result = __errc;
     }

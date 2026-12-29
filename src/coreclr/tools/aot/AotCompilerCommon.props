@@ -68,7 +68,9 @@
           DependsOnTargets="ResolveProjectReferences"
           Condition="'$(CopyAllJitLibrariesToAotCompilerOutput)' == 'true'">
     <ItemGroup>
-      <_AotCompilerJitLibrary Include="$(CoreCLRArtifactsPath)/$(CrossHostArch)/$(_LibPrefix)clrjit_*_$(TargetArchitectureForSharedLibraries)$(_LibSuffix)" />
+      <!-- The compilers don't use the JIT that generates interpreter bytecode. -->
+      <_AotCompilerJitLibrary Include="$(CoreCLRArtifactsPath)/$(CrossHostArch)/$(_LibPrefix)clrjit_*_$(TargetArchitectureForSharedLibraries)$(_LibSuffix)"
+                              Exclude="$(CoreCLRArtifactsPath)/$(CrossHostArch)/$(_LibPrefix)clrjit_universal_interp_$(TargetArchitectureForSharedLibraries)$(_LibSuffix)" />
       <Content Include="@(_AotCompilerJitLibrary)"
                CopyToOutputDirectory="PreserveNewest"
                CopyToPublishDirectory="PreserveNewest"

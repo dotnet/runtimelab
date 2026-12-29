@@ -354,6 +354,9 @@ GenTree* Compiler::fgMorphExpandCast(GenTreeCast* tree)
                                                                  NI_System_Math_MinNative, nullptr R2RARG(nullEntry));
 #endif // FEATURE_HW_INTRINSICS && !TARGET_WASMARCH
             }
+#elif defined(TARGET_INTERP)
+            // TODO-Interp: add saturating conversions to small types.
+            fatal(CORJIT_SKIPPED);
 #elif defined(TARGET_ARM) || defined(TARGET_RISCV64) || defined(TARGET_LOONGARCH64)
             // Integer-domain clamp is applied after R -> int below.
 #else
