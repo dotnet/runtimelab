@@ -7745,9 +7745,15 @@ START:
         // If we were looking at an inlinee....
         if (inlineInfo != nullptr)
         {
+#ifdef TARGET_INTERP
+            // This target refuses inlinees that the regular JIT can inline. The runtime remembers a callee observation
+            // for all JITs, so blame the call site.
+            inlineInfo->inlineResult->NoteFatal(InlineObservation::CALLSITE_COMPILATION_ERROR);
+#else
             // Note that we failed to compile the inlinee, and that
             // there's no point trying to inline it again anywhere else.
             inlineInfo->inlineResult->NoteFatal(InlineObservation::CALLEE_COMPILATION_ERROR);
+#endif // !TARGET_INTERP
         }
         param.result = __errc;
     }

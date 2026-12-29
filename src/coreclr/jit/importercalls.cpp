@@ -11656,6 +11656,17 @@ NamedIntrinsic Compiler::resolveNamedIntrinsic(CORINFO_METHOD_HANDLE method, Nam
         return intrinsic;
     }
 
+#ifdef TARGET_INTERP
+    // TODO-Interp: hardware intrinsics aren't supported. "Not supported" would be the wrong answer, though: precompiled
+    // code and the methods left to the JIT get the answer of the hardware, and it must be the same in the whole
+    // process. So leave the method to the JIT too. An inline candidate that asks isn't inlined.
+    if (isSupportQuery)
+    {
+        JITDUMP("Query for hardware support, not supported by the interpreter target\n");
+        fatal(CORJIT_SKIPPED);
+    }
+#endif // TARGET_INTERP
+
     NamedIntrinsic result   = NI_Illegal;
     NamedIntrinsic fallback = NI_System_Runtime_Intrinsics_Intrinsic;
 
