@@ -143,6 +143,10 @@ int32_t InterpCodeGen::EmitGenTree(GenTree* node, int32_t destinationOffset)
         case GT_ADD:
         {
             RequireInt32(node);
+            if (node->gtOverflow())
+            {
+                Bailout("checked addition");
+            }
             int32_t  dstOffset = (destinationOffset < 0) ? AllocTempVar() : destinationOffset;
             GenTree* op1       = node->AsOp()->gtGetOp1();
             GenTree* op2       = node->AsOp()->gtGetOp2();
