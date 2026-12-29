@@ -601,11 +601,13 @@ var_types Compiler::impImportCall(OPCODE                  opcode,
                 call = gtNewCallNode(CT_USER_FUNC, callInfo->hMethod, callRetTyp, di);
                 call->gtFlags |= GTF_CALL_VIRT_VTABLE;
 
+#ifndef TARGET_INTERP
                 if (opts.OptimizationEnabled())
                 {
                     // Mark this method to expand the virtual call target early in fgMorphCall
                     call->AsCall()->SetExpandedEarly();
                 }
+#endif // !TARGET_INTERP
                 break;
             }
 
@@ -5971,6 +5973,9 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
     {
 #ifdef TARGET_WASMARCH
         NYI_WASM("Unhandled must expand intrinsic");
+#elif defined(TARGET_INTERP)
+        JITDUMP("Unhandled must expand intrinsic\n");
+        fatal(CORJIT_SKIPPED);
 #else
         assert(!"Unhandled must expand intrinsic, throwing NotImplementedException");
 #endif

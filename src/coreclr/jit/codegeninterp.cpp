@@ -251,7 +251,7 @@ void InterpCodeGen::AssignVarOffsets()
 {
     Compiler* comp = m_compiler;
 
-    m_varOffsetMap  = new (comp, CMK_Codegen) unsigned[comp->lvaCount];
+    m_varOffsetMap  = new (comp, CMK_Codegen) unsigned[comp->lvaCount + 1];
     m_nextVarOffset = 0;
 
     for (unsigned lclNum = 0; lclNum < comp->lvaCount; lclNum++)
