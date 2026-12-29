@@ -122,7 +122,7 @@ int32_t InterpCodeGen::EmitGenTree(GenTree* node, int32_t destinationOffset)
         case GT_LCL_VAR:
         {
             RequireInt32(node);
-            int32_t srcOffset = (int32_t)m_varOffsetMap[node->AsLclVar()->GetLclNum()];
+            int32_t srcOffset = GetVarOffset(node->AsLclVar()->GetLclNum());
             if (destinationOffset < 0)
             {
                 return srcOffset;
@@ -174,7 +174,7 @@ int32_t InterpCodeGen::EmitGenTree(GenTree* node, int32_t destinationOffset)
 
         case GT_STORE_LCL_VAR:
             RequireInt32(node);
-            EmitGenTree(node->AsLclVar()->Data(), (int32_t)m_varOffsetMap[node->AsLclVar()->GetLclNum()]);
+            EmitGenTree(node->AsLclVar()->Data(), GetVarOffset(node->AsLclVar()->GetLclNum()));
             return -1;
 
         case GT_JTRUE:
@@ -252,7 +252,8 @@ void InterpCodeGen::AssignVarOffsets()
 {
     Compiler* comp = m_compiler;
 
-    m_varOffsetMap  = new (comp, CMK_Codegen) unsigned[comp->lvaCount + 1];
+    m_varOffsetMap = new (comp, CMK_Codegen) unsigned[comp->lvaCount + 1];
+    memset(m_varOffsetMap, -1, sizeof(unsigned) * (comp->lvaCount + 1));
     m_nextVarOffset = 0;
 
     for (unsigned lclNum = 0; lclNum < comp->lvaCount; lclNum++)
@@ -350,6 +351,8 @@ void InterpCodeGen::EmitCode()
         for (GenTree* const node : LIR::AsRange(block))
         {
             // Nodes whose value is used are emitted as part of their user.
+            // TODO-Interp: that is only right as long as values come from locals and constants. Nodes that read memory
+            // or have side effects must be emitted in LIR order.
             if (node->IsValue() && !node->IsUnusedValue())
             {
                 continue;

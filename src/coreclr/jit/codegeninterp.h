@@ -59,6 +59,13 @@ class InterpCodeGen
         return (int32_t)(m_ip - m_codeBuffer);
     }
 
+    // A local without references has no slot.
+    int32_t GetVarOffset(unsigned lclNum) const
+    {
+        noway_assert(m_varOffsetMap[lclNum] != UINT_MAX);
+        return (int32_t)m_varOffsetMap[lclNum];
+    }
+
     // Every loop has a branch to a block that is already emitted.
     bool IsBackwardBranch(BasicBlock* target) const
     {
