@@ -186,6 +186,8 @@ int32_t InterpCodeGen::EmitGenTree(GenTree* node, int32_t destinationOffset)
             GenTree* retVal = node->AsOp()->GetReturnValue();
             if (retVal != nullptr)
             {
+                // If all fields of a struct are zero, the value is an int32 constant, also for a larger struct.
+                RequireInt32(node);
                 RequireInt32(retVal);
                 int32_t srcOffset = EmitGenTree(retVal, -1);
                 Emit(INTOP_RET);
