@@ -271,6 +271,19 @@ void InterpCodeGen::AssignVarOffsets()
 
         m_varOffsetMap[lclNum] = m_nextVarOffset;
         m_nextVarOffset += INTERP_STACK_SLOT_SIZE;
+
+        // IL locals are zero at the entry, see genCheckUseBlockInit. The JIT assigns its own temporaries before it
+        // reads them.
+        // TODO-Interp: leave out the locals that are never read before a store, with liveness information that is up to
+        // date.
+        if (comp->info.compInitMem && !varDsc->lvIsParam && !varDsc->lvIsTemp && !varDsc->lvHasExplicitInit)
+        {
+            if (m_initLocalsSize == 0)
+            {
+                m_initLocalsBase = m_varOffsetMap[lclNum];
+            }
+            m_initLocalsSize = m_nextVarOffset - m_initLocalsBase;
+        }
     }
 
     m_tempVarBase = m_nextVarOffset;
@@ -308,6 +321,14 @@ void InterpCodeGen::EmitCode()
     // One relocation per conditional branch (a JTRUE node) and one per block for the branch at its end.
     m_branchRelocs     = new (comp, CMK_Codegen) BranchReloc[nodeCount + comp->fgBBcount + 1];
     m_branchRelocCount = 0;
+
+    // Ahead of the first block, because a loop can branch back to that one.
+    if (m_initLocalsSize != 0)
+    {
+        Emit(INTOP_INITLOCALS);
+        Emit((int32_t)m_initLocalsBase);
+        Emit((int32_t)m_initLocalsSize);
+    }
 
     for (BasicBlock* const block : comp->Blocks())
     {

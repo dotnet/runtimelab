@@ -36,10 +36,12 @@ class InterpCodeGen
     Compiler* m_compiler;
 
     // Stack slot assignment.
-    unsigned* m_varOffsetMap  = nullptr; // JIT local number -> interpreter stack byte offset
-    unsigned  m_nextVarOffset = 0;       // high-water mark of assigned local byte offsets
-    unsigned  m_tempVarBase   = 0;       // byte offset where temporaries begin
-    unsigned  m_tempVarCount  = 0;       // number of temporaries handed out
+    unsigned* m_varOffsetMap   = nullptr; // JIT local number -> interpreter stack byte offset
+    unsigned  m_nextVarOffset  = 0;       // high-water mark of assigned local byte offsets
+    unsigned  m_initLocalsBase = 0;       // byte offset of the first local to be zeroed at the entry
+    unsigned  m_initLocalsSize = 0;       // bytes to be zeroed from there
+    unsigned  m_tempVarBase    = 0;       // byte offset where temporaries begin
+    unsigned  m_tempVarCount   = 0;       // number of temporaries handed out
 
     // Bytecode buffer.
     int32_t* m_codeBuffer = nullptr;
